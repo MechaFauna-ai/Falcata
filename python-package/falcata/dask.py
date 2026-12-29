@@ -272,26 +272,75 @@ def _check_workers_have_rows(*, client: "distributed.Client", worker_map: Dict[s
         )
 
 
-def _find_classes_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[np.ndarray, List[np.ndarray]]:
-    """Find the distinct training labels of one worker, and those of each of its evaluation sets."""
+def _balanced_class_weight_dict(classes: np.ndarray, counts: np.ndarray) -> Dict[Any, float]:
+    """Compute scikit-learn's ``class_weight='balanced'`` mapping from global class counts."""
+    present = np.flatnonzero(counts > 0)
+    if present.size == 0:
+        return {}
+    total = float(counts[present].sum())
+    n_classes = int(present.size)
+    return {classes[i]: total / (n_classes * float(counts[i])) for i in present}
+
+
+def _resolve_class_weight(
+    cw: Any,
+    *,
+    class_set: set,
+    classes: np.ndarray,
+    counts: Optional[np.ndarray],
+) -> Any:
+    """Validate one ``class_weight`` entry and resolve ``'balanced'`` from global counts."""
+    if cw is None:
+        return None
+    if isinstance(cw, dict):
+        for k in cw:
+            if k not in class_set:
+                raise KeyError(k)
+        return cw
+    if cw == "balanced":
+        return _balanced_class_weight_dict(classes, counts) if counts is not None else cw
+    raise ValueError(f"class_weight must be dict, 'balanced', or None. Got {cw!r} instead.")
+
+
+def _find_classes_part(
+    list_of_parts: List[Dict[str, _DaskPart]],
+    *,
+    need_train_counts: bool = False,
+    balanced_eval_indices: Tuple[int, ...] = (),
+) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]]]:
+    """Find the distinct training labels (and counts when requested) of one worker and its evaluation sets."""
     label = _concat([part["label"] for part in list_of_parts])
     _FalcataAssertAllFinite(label)
     _FalcataCheckClassificationTargets(label)
-    classes = _FalcataLabelEncoder().fit(np.ravel(label) if isinstance(label, np.ndarray) else label).classes_
+    flat_label = np.ravel(label) if isinstance(label, np.ndarray) else label
+    le = _FalcataLabelEncoder()
+    counts: Optional[np.ndarray]
+    if need_train_counts:
+        encoded = le.fit_transform(flat_label)
+        classes = le.classes_
+        counts = np.bincount(encoded, minlength=len(classes)).astype(np.int64, copy=False)
+    else:
+        classes = le.fit(flat_label).classes_
+        counts = None
+    balanced_eval_set = set(balanced_eval_indices)
     eval_chunks: Dict[int, List[_DaskPart]] = defaultdict(list)
     for part in list_of_parts:
         for i, eval_set in enumerate(part.get("eval_set", [])):
             if eval_set is not _DatasetNames.TRAINSET:
                 eval_chunks[i].extend(y for y in eval_set[1] if y is not None and y.shape[0] > 0)
-    eval_labels = []
-    for chunks in eval_chunks.values():
+    eval_label_counts: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
+    for i, chunks in eval_chunks.items():
         if chunks:
             eval_label = _concat(chunks)
             if getattr(eval_label, "ndim", 1) > 1 and (eval_label.ndim != 2 or eval_label.shape[1] != 1):
                 raise ValueError(f"y should be a 1d array, got an array of shape {eval_label.shape} instead.")
             _FalcataAssertAllFinite(eval_label)
-            eval_labels.append(np.unique(np.ravel(eval_label)))
-    return classes, eval_labels
+            if i in balanced_eval_set:
+                eval_vals, eval_cnts = np.unique(np.ravel(eval_label), return_counts=True)
+                eval_label_counts[i] = (eval_vals, eval_cnts.astype(np.int64, copy=False))
+            else:
+                eval_label_counts[i] = (np.unique(np.ravel(eval_label)), None)
+    return classes, counts, eval_label_counts
 
 
 def _find_classes(
@@ -299,38 +348,102 @@ def _find_classes(
     client: "distributed.Client",
     worker_map: Dict[str, List[Any]],
     class_weight: Any = None,
-    eval_class_weight: Optional[List[Any]] = None,
-) -> np.ndarray:
-    """Find the classes of the whole training data. Only distinct labels leave the workers.
+    eval_class_weight: Any = None,
+    eval_is_trainset: Optional[List[bool]] = None,
+) -> Tuple[np.ndarray, Optional[Dict[Any, float]], Any]:
+    """Find the classes and global balanced class weights of the whole data.
 
-    Labels that a worker would refuse are refused here, before the workers start to wait for each other.
+    Only distinct labels (and per-class counts when ``'balanced'`` is requested) leave the workers.
+    Labels and class weights that a worker would refuse are refused here, before the workers start
+    to wait for each other.
     """
+    if eval_class_weight is not None and not isinstance(eval_class_weight, (list, tuple, dict)):
+        raise TypeError("eval_class_weight should be dict or list")
+
+    need_train_counts = class_weight == "balanced"
+    balanced_eval_indices_list: List[int] = []
+    if eval_class_weight is not None:
+        eval_cw_items = (
+            eval_class_weight.items() if isinstance(eval_class_weight, dict) else enumerate(eval_class_weight)
+        )
+        for i, cw in eval_cw_items:
+            if cw == "balanced":
+                if eval_is_trainset and isinstance(i, int) and 0 <= i < len(eval_is_trainset) and eval_is_trainset[i]:
+                    need_train_counts = True
+                elif isinstance(i, int):
+                    balanced_eval_indices_list.append(i)
+    balanced_eval_indices = tuple(balanced_eval_indices_list)
+
     workers = list(worker_map.keys())
     found = client.gather(
         [
             client.submit(
-                _find_classes_part, worker_map[worker], workers=[worker], allow_other_workers=False, pure=False
+                _find_classes_part,
+                worker_map[worker],
+                need_train_counts=need_train_counts,
+                balanced_eval_indices=balanced_eval_indices,
+                workers=[worker],
+                allow_other_workers=False,
+                pure=False,
             )
             for worker in workers
         ]
     )
     model = FalcataClassifier()
-    model._le = _FalcataLabelEncoder().fit(_merge_worker_classes([classes for classes, _ in found]))
-    for _, eval_labels in found:
-        for labels in eval_labels:
-            model._encode_eval_labels(labels)
+    model._le = _FalcataLabelEncoder().fit(_merge_worker_classes([classes for classes, _, _ in found]))
+    n_classes = len(model._le.classes_)
+    train_counts: Optional[np.ndarray] = np.zeros(n_classes, dtype=np.int64) if need_train_counts else None
+    if train_counts is not None:
+        for classes, counts, _ in found:
+            assert counts is not None
+            np.add.at(train_counts, model._le.transform(classes), counts)
+
+    eval_counts: Dict[int, np.ndarray] = {}
+    for _, _, eval_label_counts in found:
+        for i, (labels, counts) in eval_label_counts.items():
+            encoded = model._encode_eval_labels(labels)
+            if counts is not None:
+                if i not in eval_counts:
+                    eval_counts[i] = np.zeros(n_classes, dtype=np.int64)
+                np.add.at(eval_counts[i], encoded, counts)
+    if eval_is_trainset and train_counts is not None:
+        for i, is_trainset in enumerate(eval_is_trainset):
+            if is_trainset:
+                eval_counts[i] = train_counts
+
     class_set = set(model._le.classes_.tolist())
-    if isinstance(class_weight, dict):
-        for k in class_weight:
-            if k not in class_set:
-                raise KeyError(k)
-    if eval_class_weight:
-        for cw in eval_class_weight:
-            if isinstance(cw, dict):
-                for k in cw:
-                    if k not in class_set:
-                        raise KeyError(k)
-    return model._le.classes_
+    validated_cw = _resolve_class_weight(
+        class_weight,
+        class_set=class_set,
+        classes=model._le.classes_,
+        counts=train_counts,
+    )
+    resolved_class_weight: Optional[Dict[Any, float]] = validated_cw if class_weight == "balanced" else None
+
+    resolved_eval_class_weight: Any = eval_class_weight
+    if eval_class_weight is not None:
+        if isinstance(eval_class_weight, dict):
+            resolved_eval_class_weight = {
+                i: _resolve_class_weight(
+                    cw,
+                    class_set=class_set,
+                    classes=model._le.classes_,
+                    counts=eval_counts.get(i),
+                )
+                for i, cw in eval_class_weight.items()
+            }
+        else:
+            resolved_eval_class_weight = [
+                _resolve_class_weight(
+                    cw,
+                    class_set=class_set,
+                    classes=model._le.classes_,
+                    counts=eval_counts.get(i),
+                )
+                for i, cw in enumerate(eval_class_weight)
+            ]
+
+    return model._le.classes_, resolved_class_weight, resolved_eval_class_weight
 
 
 def _train_part(
@@ -345,6 +458,7 @@ def _train_part(
     time_out: int,
     remote_socket: _RemoteSocket,
     all_classes: Optional[np.ndarray] = None,
+    resolved_class_weight: Optional[Dict[Any, float]] = None,
     **kwargs: Any,
 ) -> Optional[FalcataModel]:
     network_params = {
@@ -478,7 +592,12 @@ def _train_part(
         if eval_names:
             local_eval_names = [eval_names[i] for i in eval_component_idx]
         if eval_class_weight:
-            kwargs["eval_class_weight"] = [eval_class_weight[i] for i in eval_component_idx]
+            if isinstance(eval_class_weight, dict):
+                kwargs["eval_class_weight"] = [eval_class_weight.get(i) for i in eval_component_idx]
+            else:
+                kwargs["eval_class_weight"] = [
+                    eval_class_weight[i] if i < len(eval_class_weight) else None for i in eval_component_idx
+                ]
 
     if local_eval_set is None:
         local_eval_X = None
@@ -487,6 +606,9 @@ def _train_part(
         local_eval_X = tuple(X for X, _ in local_eval_set)
         local_eval_y = tuple(y for _, y in local_eval_set)
 
+    orig_class_weight = params.get("class_weight")
+    if resolved_class_weight is not None:
+        params["class_weight"] = resolved_class_weight
     model = model_factory(**params)
     if all_classes is not None:
         model._all_classes = all_classes  # type: ignore[attr-defined]
@@ -529,6 +651,9 @@ def _train_part(
         raise
     finally:
         model.__dict__.pop("_all_classes", None)
+        if resolved_class_weight is not None:
+            model.class_weight = orig_class_weight
+            model._class_weight = orig_class_weight
         if getattr(model, "fitted_", False):
             model.booster_.free_network()
 
@@ -609,7 +734,13 @@ def _train(
     eval_X: Optional[Union[_DaskMatrixLike, Tuple[_DaskMatrixLike]]] = None,
     eval_y: Optional[Union[_DaskCollection, Tuple[_DaskCollection]]] = None,
     eval_sample_weight: Optional[List[_DaskVectorLike]] = None,
-    eval_class_weight: Optional[List[Union[dict, str]]] = None,
+    eval_class_weight: Optional[
+        Union[
+            List[Optional[Union[dict, str]]],
+            Tuple[Optional[Union[dict, str]], ...],
+            Dict[int, Optional[Union[dict, str]]],
+        ]
+    ] = None,
     eval_init_score: Optional[List[_DaskCollection]] = None,
     eval_group: Optional[List[_DaskVectorLike]] = None,
     eval_metric: Optional[_FALCATA_ScikitEvalMetricType] = None,
@@ -654,8 +785,8 @@ def _train(
         Target values or tuple thereof, e.g. ``(y_val0, y_val1)``, to use as validation sets.
     eval_sample_weight : list of Dask Array or Dask Series, or None, optional (default=None)
         Weights for each validation set in eval_set. Weights should be non-negative.
-    eval_class_weight : list of dict or str, or None, optional (default=None)
-        Class weights, one dict or str for each validation set in eval_set.
+    eval_class_weight : list, tuple or dict of dict, str or None, or None, optional (default=None)
+        Class weights, one dict, str or None for each validation set in eval_set.
     eval_init_score : list of Dask Array, Dask Series or Dask DataFrame (for multi-class task), or None, optional (default=None)
         Initial model score for each validation set in eval_set.
     eval_group : list of Dask Array or Dask Series, or None, optional (default=None)
@@ -768,9 +899,11 @@ def _train(
             parts[i]["init_score"] = init_score_parts[i]
 
     eval_set = _validate_eval_set_Xy(eval_set=eval_set, eval_X=eval_X, eval_y=eval_y)
+    eval_is_trainset: Optional[List[bool]] = None
     # evals_set will to be re-constructed into smaller lists of (X, y) tuples, where
     # X and y are each delayed sub-lists of original eval dask Collections.
     if eval_set:
+        eval_is_trainset = [X_eval is data and y_eval is label for X_eval, y_eval in eval_set]
         # find maximum number of parts in an individual eval set so that we can
         # pad eval sets when they come in different sizes.
         n_largest_eval_parts = max(x[0].npartitions for x in eval_set)
@@ -893,11 +1026,10 @@ def _train(
             part.result()  # type: ignore[attr-defined]
 
     # Find locations of all parts and map them to particular Dask workers
-    key_to_part_dict = {part.key: part for part in parts}  # type: ignore
     who_has = client.who_has(parts)
     worker_map = defaultdict(list)
-    for key, workers in who_has.items():
-        worker_map[next(iter(workers))].append(key_to_part_dict[key])
+    for part in parts:
+        worker_map[min(who_has[part.key])].append(part)  # type: ignore[attr-defined]
     _check_workers_have_rows(client=client, worker_map=worker_map)
 
     # Check that all workers were provided some of eval_set. Otherwise warn user that validation
@@ -925,13 +1057,20 @@ def _train(
         kwargs["eval_at"] = eval_at
 
     if issubclass(model_factory, FalcataClassifier) and not params.get("soft_labels", False):
-        # every worker has to give a class the same number, whichever classes its own rows have
-        kwargs["all_classes"] = _find_classes(
+        # every worker has to give a class the same number, whichever classes its own rows have,
+        # and balanced class weights must reflect the whole dataset rather than each worker's slice
+        all_classes, resolved_class_weight, resolved_eval_class_weight = _find_classes(
             client=client,
             worker_map=worker_map,
             class_weight=params.get("class_weight"),
             eval_class_weight=eval_class_weight,
+            eval_is_trainset=eval_is_trainset,
         )
+        kwargs["all_classes"] = all_classes
+        if resolved_class_weight is not None:
+            kwargs["resolved_class_weight"] = resolved_class_weight
+        if resolved_eval_class_weight:
+            kwargs["eval_class_weight"] = resolved_eval_class_weight
 
     master_worker = next(iter(worker_map))
     worker_ncores = client.ncores()
@@ -1268,6 +1407,8 @@ def _predict(
 
 
 class _DaskFalcataModel:
+    client: Optional["distributed.Client"]
+
     @property
     def client_(self) -> "distributed.Client":
         """:obj:`distributed.Client`: Dask client.
@@ -1282,12 +1423,12 @@ class _DaskFalcataModel:
 
     def _lgb_dask_getstate(self) -> Dict[Any, Any]:
         """Remove un-picklable attributes before serialization."""
-        client = self.__dict__.pop("client", None)
-        self._other_params.pop("client", None)  # type: ignore[attr-defined]
-        out = deepcopy(self.__dict__)
-        out.update({"client": None})
-        self.client = client
-        return out
+        state = FalcataModel.__getstate__(self)  # type: ignore[arg-type]
+        state["client"] = None
+        other_params = state.get("_other_params")
+        if isinstance(other_params, dict):
+            state["_other_params"] = {k: v for k, v in other_params.items() if k != "client"}
+        return state
 
     def _lgb_dask_fit(
         self,
@@ -1303,7 +1444,13 @@ class _DaskFalcataModel:
         eval_X: Optional[Union[_DaskMatrixLike, Tuple[_DaskMatrixLike]]] = None,
         eval_y: Optional[Union[_DaskCollection, Tuple[_DaskCollection]]] = None,
         eval_sample_weight: Optional[List[_DaskVectorLike]] = None,
-        eval_class_weight: Optional[List[Union[dict, str]]] = None,
+        eval_class_weight: Optional[
+            Union[
+                List[Optional[Union[dict, str]]],
+                Tuple[Optional[Union[dict, str]], ...],
+                Dict[int, Optional[Union[dict, str]]],
+            ]
+        ] = None,
         eval_init_score: Optional[List[_DaskCollection]] = None,
         eval_group: Optional[List[_DaskVectorLike]] = None,
         eval_metric: Optional[_FALCATA_ScikitEvalMetricType] = None,
@@ -1438,6 +1585,14 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
     def __getstate__(self) -> Dict[Any, Any]:
         return self._lgb_dask_getstate()
 
+    def set_params(self, **params: Any) -> "DaskFalcataClassifier":
+        """Docstring is inherited from the falcata.FalcataClassifier.set_params."""
+        if "client" in params:
+            self.client = params.pop("client")
+            self._other_params.pop("client", None)
+        super().set_params(**params)
+        return self
+
     def fit(  # type: ignore[override]
         self,
         X: _DaskMatrixLike,
@@ -1447,7 +1602,13 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
         eval_set: Optional[List[Tuple[_DaskMatrixLike, _DaskCollection]]] = None,
         eval_names: Optional[List[str]] = None,
         eval_sample_weight: Optional[List[_DaskVectorLike]] = None,
-        eval_class_weight: Optional[List[Union[dict, str]]] = None,
+        eval_class_weight: Optional[
+            Union[
+                List[Optional[Union[dict, str]]],
+                Tuple[Optional[Union[dict, str]], ...],
+                Dict[int, Optional[Union[dict, str]]],
+            ]
+        ] = None,
         eval_init_score: Optional[List[_DaskCollection]] = None,
         eval_metric: Optional[_FALCATA_ScikitEvalMetricType] = None,
         *,
@@ -1668,6 +1829,14 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
     def __getstate__(self) -> Dict[Any, Any]:
         return self._lgb_dask_getstate()
 
+    def set_params(self, **params: Any) -> "DaskFalcataRegressor":
+        """Docstring is inherited from the falcata.FalcataRegressor.set_params."""
+        if "client" in params:
+            self.client = params.pop("client")
+            self._other_params.pop("client", None)
+        super().set_params(**params)
+        return self
+
     def fit(  # type: ignore[override]
         self,
         X: _DaskMatrixLike,
@@ -1864,6 +2033,14 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
 
     def __getstate__(self) -> Dict[Any, Any]:
         return self._lgb_dask_getstate()
+
+    def set_params(self, **params: Any) -> "DaskFalcataRanker":
+        """Docstring is inherited from the falcata.FalcataRanker.set_params."""
+        if "client" in params:
+            self.client = params.pop("client")
+            self._other_params.pop("client", None)
+        super().set_params(**params)
+        return self
 
     def fit(  # type: ignore[override]
         self,

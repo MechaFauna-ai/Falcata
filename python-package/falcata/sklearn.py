@@ -1408,6 +1408,14 @@ class FalcataModel(_FalcataModelBase):
         self._compression_spec = (method, saved_kw)
         return self._compressed_model
 
+    def __copy__(self) -> "FalcataModel":
+        cls = type(self)
+        copied = cls.__new__(cls)
+        copied.__dict__.update(self.__dict__)
+        if isinstance(self._other_params, dict):
+            copied._other_params = self._other_params.copy()
+        return copied
+
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
         cm = state.get("_compressed_model")

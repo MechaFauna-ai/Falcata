@@ -1,7 +1,9 @@
 # coding: utf-8
 """Tests for falcata.dask module"""
 
+import copy
 import inspect
+import pickle
 import re
 import socket
 import time
@@ -10,6 +12,7 @@ from itertools import groupby
 from sys import platform
 from urllib.parse import urlparse
 
+import cloudpickle
 import pytest
 from sklearn.metrics import accuracy_score, r2_score
 
@@ -1973,3 +1976,455 @@ def test_regressor_refuses_an_offset_in_fit(name):
     y = da.ones(10, chunks=5)
     with pytest.raises(ValueError, match="init_score"):
         lgb.DaskFalcataRegressor().fit(da.ones((10, 2), chunks=(5, 2)), y, **{name: [y] if "eval" in name else y})
+
+
+class _UnpicklableSentinel:
+    def __getstate__(self):
+        raise RuntimeError("unpicklable attribute")
+
+
+@pytest.mark.parametrize("task", ["binary-classification", "regression", "ranking"])
+@pytest.mark.parametrize("compression", ["quickscorer", "rapidscorer"])
+def test_compressed_quickscorer_dask_estimators_predict_and_pickle(task, compression, cluster):
+    with Client(cluster) as client:
+        X, y, _, _, dX, dy, _, dg = _create_data(objective=task, output="array", n_samples=400, chunk_size=200)
+        if task == "ranking":
+            dX, dy, dg = client.persist([dX, dy, dg])
+            wait([dX, dy, dg])
+            client.rebalance()
+
+        model_factory = task_to_dask_factory[task]
+        model = model_factory(
+            client=client,
+            n_estimators=5,
+            num_leaves=7,
+            device_type="cpu",
+            compression=compression,
+            time_out=5,
+            verbose=-1,
+        )
+        model.fit(dX, dy, group=dg)
+        assert model._compressed_model is not None
+
+        preds = model.predict(dX).compute()
+        local_preds = model.to_local().predict(X)
+        np.testing.assert_allclose(preds, local_preds)
+        if task == "binary-classification":
+            proba = model.predict_proba(dX).compute()
+            local_proba = model.to_local().predict_proba(X)
+            np.testing.assert_allclose(proba, local_proba)
+
+        # pickle, cloudpickle, copy, and deepcopy all preserve .client on the live model and restore compression
+        raw = pickle.dumps(model)
+        assert model.client is client
+        restored = pickle.loads(raw)
+        assert restored.client is None
+        assert restored._compressed_model is not None
+        np.testing.assert_allclose(restored.predict(dX).compute(), preds)
+        if task == "binary-classification":
+            np.testing.assert_allclose(restored.predict_proba(dX).compute(), proba)
+
+        cp_restored = cloudpickle.loads(cloudpickle.dumps(model))
+        assert model.client is client
+        assert cp_restored.client is None
+        assert cp_restored._compressed_model is not None
+        np.testing.assert_allclose(cp_restored.predict(dX).compute(), preds)
+
+        copied = copy.deepcopy(model)
+        assert model.client is client
+        assert copied.client is None
+        assert copied._compressed_model is not None
+        np.testing.assert_allclose(copied.predict(dX).compute(), preds)
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [
+        "quickscorer",
+        "v-quickscorer",
+        "rapidscorer",
+        "auto",
+        "add",
+        "entropy",
+        "optimal",
+        "born-again",
+        "compiler-tensor",
+    ],
+)
+def test_classifier_all_compression_modes_pickle_and_predict(compression, cluster):
+    with Client(cluster) as client:
+        X, _, _, _, dX, dy, _, _ = _create_data(
+            objective="binary-classification", output="array", n_samples=400, chunk_size=200
+        )
+        model = lgb.DaskFalcataClassifier(
+            client=client,
+            n_estimators=5,
+            num_leaves=7,
+            device_type="cpu",
+            compression=compression,
+            time_out=5,
+            verbose=-1,
+        ).fit(dX, dy)
+        preds = model.predict(dX).compute()
+        proba = model.predict_proba(dX).compute()
+        np.testing.assert_allclose(preds, model.to_local().predict(X))
+        np.testing.assert_allclose(proba, model.to_local().predict_proba(X))
+
+        restored = pickle.loads(pickle.dumps(model))
+        assert model.client is client
+        assert restored.client is None
+        assert restored._compressed_model is not None
+        np.testing.assert_allclose(restored.predict(dX).compute(), preds)
+        np.testing.assert_allclose(restored.predict_proba(dX).compute(), proba)
+
+
+def test_post_fit_compress_copy_isolation_and_failed_pickle_preserve_client(cluster, monkeypatch):
+    with Client(cluster) as client:
+        X, _, _, _, dX, dy, _, _ = _create_data(
+            objective="binary-classification", output="array", n_samples=400, chunk_size=200
+        )
+        model = lgb.DaskFalcataClassifier(n_estimators=5, num_leaves=7, device_type="cpu", time_out=5, verbose=-1)
+        model.set_params(client=client)
+        assert model.get_params()["client"] is client
+        # Direct reassignment after set_params(client=...) must be reflected by get_params()
+        model.client = None
+        assert model.get_params()["client"] is None
+        model.set_params(client=client)
+
+        model.fit(dX, dy)
+        model.compress("quickscorer")
+
+        # Shallow copy must keep _other_params independent and avoid recompressing during parameter inspection
+        shallow = copy.copy(model)
+        shallow.set_params(num_leaves=19)
+        assert model.get_params()["num_leaves"] == 7
+
+        compress_calls = 0
+        orig_compress = lgb.compressor.compress
+
+        def _counting_compress(*args, **kwargs):
+            nonlocal compress_calls
+            compress_calls += 1
+            return orig_compress(*args, **kwargs)
+
+        monkeypatch.setattr(lgb.compressor, "compress", _counting_compress)
+        _ = model.get_params()
+        _ = model.to_local()
+        assert compress_calls == 0
+
+        preds = model.predict(dX).compute()
+        np.testing.assert_allclose(preds, model.to_local().predict(X))
+        restored = pickle.loads(pickle.dumps(model))
+        assert model.client is client
+        assert restored.client is None
+        assert restored.get_params()["client"] is None
+        assert restored._compressed_model is not None
+        np.testing.assert_allclose(restored.predict(dX).compute(), preds)
+
+        # A failed serialization must not strip .client from the live estimator
+        model._unpicklable_extra = _UnpicklableSentinel()
+        with pytest.raises(RuntimeError, match="unpicklable attribute"):
+            pickle.dumps(model)
+        assert model.client is client
+        assert model.get_params()["client"] is client
+        del model._unpicklable_extra
+        np.testing.assert_allclose(model.predict(dX).compute(), preds)
+
+
+@pytest.fixture(scope="module")
+def cluster_no_steal():
+    with dask.config.set({"distributed.scheduler.work-stealing": False}):
+        dask_cluster = LocalCluster(n_workers=2, threads_per_worker=1, dashboard_address=None)
+    yield dask_cluster
+    dask_cluster.close()
+
+
+def _pin_splits_to_workers(client, arrays, index_splits, output="array"):
+    workers = list(client.scheduler_info(n_workers=-1)["workers"])
+    pinned = []
+    for arr in arrays:
+        parts = []
+        for idx, w in zip(index_splits, workers, strict=True):
+            chunk = arr[idx]
+            if output == "dataframe":
+                if chunk.ndim == 2:
+                    df_chunk = pd.DataFrame(chunk, columns=[f"f{i}" for i in range(chunk.shape[1])])
+                    part = dd.from_pandas(df_chunk, npartitions=1)
+                else:
+                    part = dd.from_pandas(pd.Series(chunk, name="v"), npartitions=1)
+            else:
+                part = da.from_array(chunk, chunks=-1)
+            parts.append(client.persist(part, workers=[w], allow_other_workers=False))
+        wait(parts)
+        pinned.append(dd.concat(parts) if output == "dataframe" else da.concatenate(parts))
+    return pinned
+
+
+def _global_balanced_weights(y):
+    classes, counts = np.unique(y, return_counts=True)
+    total = float(counts.sum())
+    n_classes = len(classes)
+    return {c: total / (n_classes * float(cnt)) for c, cnt in zip(classes, counts, strict=True)}
+
+
+@pytest.mark.parametrize("output", ["array", "dataframe"])
+@pytest.mark.parametrize(
+    ("names", "scenario"),
+    [
+        ([0, 1], "binary_skewed"),
+        (["neg", "pos"], "binary_missing_on_worker"),
+        ([3, 7, 11], "multiclass_missing_on_workers"),
+    ],
+)
+@pytest.mark.parametrize("with_sample_weight", [False, True])
+def test_classifier_balanced_class_weight_uses_global_counts(
+    output, names, scenario, with_sample_weight, cluster_no_steal, monkeypatch
+):
+    worker_counts_seen = []
+    orig_find_classes = lgb.dask._find_classes
+
+    def _spy_find_classes(*args, **kwargs):
+        worker_counts_seen.append(len(kwargs["worker_map"]))
+        return orig_find_classes(*args, **kwargs)
+
+    monkeypatch.setattr(lgb.dask, "_find_classes", _spy_find_classes)
+
+    names = np.array(names)
+    rng = np.random.default_rng(1440)
+    n_samples = 2000
+    X = rng.normal(size=(n_samples, 4))
+    score = X[:, 0] + 0.8 * X[:, 1] * X[:, 2] + rng.normal(scale=0.5, size=n_samples)
+    if len(names) == 2:
+        codes = (score > np.quantile(score, 0.8)).astype(int)
+        pos, neg = np.flatnonzero(codes == 1), np.flatnonzero(codes == 0)
+        if scenario == "binary_skewed":
+            splits = [np.r_[pos[:390], neg[:610]], np.r_[pos[390:], neg[610:]]]
+        else:
+            # worker 0 has ONLY class 0; worker 1 has both classes
+            splits = [neg[:1000], np.r_[neg[1000:], pos]]
+    else:
+        qs = np.quantile(score, [0.5, 0.85])
+        codes = np.digitize(score, qs)
+        c0, c1, c2 = (np.flatnonzero(codes == k) for k in range(3))
+        # worker 0 lacks class 2; worker 1 lacks class 0
+        splits = [np.r_[c0, c1[: len(c1) // 2]], np.r_[c1[len(c1) // 2 :], c2]]
+
+    y = names[codes]
+    sw = rng.uniform(0.2, 2.0, size=n_samples) if with_sample_weight else None
+    global_cw = _global_balanced_weights(y)
+
+    params = {
+        "n_estimators": 20,
+        "num_leaves": 15,
+        "device_type": "cpu",
+        "verbose": -1,
+        "time_out": 5,
+        "seed": 42,
+        "deterministic": True,
+        "force_col_wise": True,
+    }
+    with Client(cluster_no_steal) as client:
+        if sw is not None:
+            dX, dy, dsw = _pin_splits_to_workers(client, [X, y, sw], splits, output=output)
+        else:
+            dX, dy = _pin_splits_to_workers(client, [X, y], splits, output=output)
+            dsw = None
+
+        m_balanced = lgb.DaskFalcataClassifier(client=client, class_weight="balanced", **params).fit(
+            dX, dy, sample_weight=dsw
+        )
+        m_explicit = lgb.DaskFalcataClassifier(client=client, class_weight=global_cw, **params).fit(
+            dX, dy, sample_weight=dsw
+        )
+        assert worker_counts_seen[:2] == [2, 2]
+
+        # Hyperparameter must remain "balanced" (not mutated to resolved dict)
+        assert m_balanced.class_weight == "balanced"
+        assert m_balanced.get_params()["class_weight"] == "balanced"
+        assert m_balanced.to_local().class_weight == "balanced"
+
+        X_eval = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])]) if output == "dataframe" else X
+        p_balanced = m_balanced.to_local().predict_proba(X_eval)
+        p_explicit = m_explicit.to_local().predict_proba(X_eval)
+        np.testing.assert_allclose(p_balanced, p_explicit, rtol=1e-12, atol=1e-12)
+
+        # Re-fitting the same estimator on a differently imbalanced dataset recomputes balanced weights
+        if not with_sample_weight and scenario == "binary_skewed" and output == "array":
+            codes2 = (score > np.quantile(score, 0.5)).astype(int)
+            y2 = names[codes2]
+            pos2, neg2 = np.flatnonzero(codes2 == 1), np.flatnonzero(codes2 == 0)
+            splits2 = [np.r_[pos2[:950], neg2[:50]], np.r_[pos2[950:], neg2[50:]]]
+            dX2, dy2 = _pin_splits_to_workers(client, [X, y2], splits2, output="array")
+            m_balanced.fit(dX2, dy2)
+            m_explicit2 = lgb.DaskFalcataClassifier(
+                client=client, class_weight=_global_balanced_weights(y2), **params
+            ).fit(dX2, dy2)
+            np.testing.assert_allclose(
+                m_balanced.to_local().predict_proba(X), m_explicit2.to_local().predict_proba(X), rtol=1e-12, atol=1e-12
+            )
+
+
+@pytest.mark.parametrize("output", ["array", "dataframe"])
+def test_classifier_balanced_eval_class_weight_uses_global_counts(output, cluster_no_steal, monkeypatch):
+    worker_counts_seen = []
+    orig_find_classes = lgb.dask._find_classes
+
+    def _spy_find_classes(*args, **kwargs):
+        worker_counts_seen.append(len(kwargs["worker_map"]))
+        return orig_find_classes(*args, **kwargs)
+
+    monkeypatch.setattr(lgb.dask, "_find_classes", _spy_find_classes)
+
+    rng = np.random.default_rng(1441)
+    n_samples = 1200
+    X = rng.normal(size=(n_samples, 4))
+    score = X[:, 0] + X[:, 1] + rng.normal(scale=0.5, size=n_samples)
+    y = np.digitize(score, np.quantile(score, [0.5, 0.85]))  # 3 classes: 0, 1, 2
+    c0, c1, c2 = (np.flatnonzero(y == k) for k in range(3))
+    splits = [np.r_[c0[:450], c1[:100], c2[:50]], np.r_[c0[450:], c1[100:], c2[50:]]]
+
+    # Second eval set: only classes 0 and 2 (200 each globally -> {0: 1.0, 2: 1.0}).
+    # Worker 0 (the master worker returning evals_result_) has 190 of class 0 and 10 of class 2
+    # (local balanced weights {0: 0.526, 2: 10.0}), while worker 1 has the reverse skew (10 and 190),
+    # so worker-local balancing produces a distinctly different valid_1 multi_logloss.
+    c0_sub, c2_sub = c0[:200], c2[:200]
+    if len(c2_sub) < 200:
+        c2_sub = np.resize(c2, 200)
+    idx_sub = np.r_[c0_sub[:190], c2_sub[:10], c0_sub[190:], c2_sub[10:]]
+    X_sub, y_sub = X[idx_sub], y[idx_sub]
+    sub_splits = [np.arange(200), np.arange(200, 400)]
+
+    global_cw_train = _global_balanced_weights(y)
+    global_cw_sub = _global_balanced_weights(y_sub)
+    worker0_local_cw_sub = _global_balanced_weights(y_sub[:200])
+
+    params = {
+        "n_estimators": 10,
+        "num_leaves": 7,
+        "device_type": "cpu",
+        "verbose": -1,
+        "time_out": 5,
+        "seed": 7,
+        "deterministic": True,
+        "force_col_wise": True,
+    }
+    with Client(cluster_no_steal) as client:
+        dX, dy = _pin_splits_to_workers(client, [X, y], splits, output=output)
+        dX_sub, dy_sub = _pin_splits_to_workers(client, [X_sub, y_sub], sub_splits, output=output)
+
+        # Include both TRAINSET reuse (dX, dy) and a separate skewed eval set with a class subset
+        caller_ecw = ["balanced", "balanced"]
+        m_balanced = lgb.DaskFalcataClassifier(client=client, class_weight="balanced", **params).fit(
+            dX,
+            dy,
+            eval_X=(dX, dX_sub),
+            eval_y=(dy, dy_sub),
+            eval_class_weight=caller_ecw,
+        )
+        # Caller's list must not be mutated
+        assert caller_ecw == ["balanced", "balanced"]
+
+        m_explicit = lgb.DaskFalcataClassifier(client=client, class_weight=global_cw_train, **params).fit(
+            dX,
+            dy,
+            eval_X=(dX, dX_sub),
+            eval_y=(dy, dy_sub),
+            eval_class_weight=[global_cw_train, global_cw_sub],
+        )
+        m_wrong_local = lgb.DaskFalcataClassifier(client=client, class_weight=global_cw_train, **params).fit(
+            dX,
+            dy,
+            eval_X=(dX, dX_sub),
+            eval_y=(dy, dy_sub),
+            eval_class_weight=[global_cw_train, worker0_local_cw_sub],
+        )
+        assert worker_counts_seen[:3] == [2, 2, 2]
+        for name in ("valid_0", "valid_1"):
+            np.testing.assert_allclose(
+                m_balanced.evals_result_[name]["multi_logloss"],
+                m_explicit.evals_result_[name]["multi_logloss"],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+        # Prove valid_1 would actually fail if worker-local weights were used
+        assert not np.allclose(
+            m_balanced.evals_result_["valid_1"]["multi_logloss"],
+            m_wrong_local.evals_result_["valid_1"]["multi_logloss"],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+        # Dict-typed, tuple-typed, short-list, mixed, and TRAINSET-only balanced eval_class_weight
+        m_dict = lgb.DaskFalcataClassifier(client=client, class_weight="balanced", **params).fit(
+            dX,
+            dy,
+            eval_X=(dX, dX_sub),
+            eval_y=(dy, dy_sub),
+            eval_class_weight={0: "balanced", 1: "balanced"},
+        )
+        for name in ("valid_0", "valid_1"):
+            np.testing.assert_allclose(
+                m_dict.evals_result_[name]["multi_logloss"],
+                m_explicit.evals_result_[name]["multi_logloss"],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
+        if output == "array":
+            # class_weight=None + TRAINSET eval_class_weight=("balanced",) must still count training rows
+            m_tuple = lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX,
+                dy,
+                eval_X=(dX, dX_sub),
+                eval_y=(dy, dy_sub),
+                eval_class_weight=("balanced",),
+            )
+            m_tuple_exp = lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX,
+                dy,
+                eval_X=(dX, dX_sub),
+                eval_y=(dy, dy_sub),
+                eval_class_weight=[global_cw_train, None],
+            )
+            for name in ("valid_0", "valid_1"):
+                np.testing.assert_allclose(
+                    m_tuple.evals_result_[name]["multi_logloss"],
+                    m_tuple_exp.evals_result_[name]["multi_logloss"],
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+            # Mixed eval_class_weight=["balanced", None, dict]
+            m_mixed = lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX,
+                dy,
+                eval_X=(dX_sub, dX, dX_sub),
+                eval_y=(dy_sub, dy, dy_sub),
+                eval_class_weight=["balanced", None, {0: 1.0, 2: 4.0}],
+            )
+            m_mixed_exp = lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX,
+                dy,
+                eval_X=(dX_sub, dX, dX_sub),
+                eval_y=(dy_sub, dy, dy_sub),
+                eval_class_weight=[global_cw_sub, None, {0: 1.0, 2: 4.0}],
+            )
+            for name in ("valid_0", "valid_1", "valid_2"):
+                np.testing.assert_allclose(
+                    m_mixed.evals_result_[name]["multi_logloss"],
+                    m_mixed_exp.evals_result_[name]["multi_logloss"],
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+        # Invalid class_weight and eval_class_weight refused before training
+        with pytest.raises(TypeError, match="eval_class_weight should be dict or list"):
+            lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX, dy, eval_X=dX_sub, eval_y=dy_sub, eval_class_weight="balanced"
+            )
+        with pytest.raises(ValueError, match="class_weight must be dict, 'balanced', or None"):
+            lgb.DaskFalcataClassifier(client=client, class_weight="balancd", **params).fit(dX, dy)
+        with pytest.raises(ValueError, match="class_weight must be dict, 'balanced', or None"):
+            lgb.DaskFalcataClassifier(client=client, **params).fit(
+                dX, dy, eval_X=dX_sub, eval_y=dy_sub, eval_class_weight=["balancd"]
+            )
