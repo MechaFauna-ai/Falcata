@@ -177,18 +177,23 @@ inline void FlushTreeStartMetaBatch() {
 class PrefillMetaBatch {
  public:
   PrefillMetaBatch() { segments_.count = 0; }
-  ~PrefillMetaBatch() {
-    Drain();
+  ~PrefillMetaBatch() noexcept {
+    const bool drained = DrainNoThrow();
     if (h2d_done_event_ != nullptr) {
-      gpuAssert(cudaEventDestroy(h2d_done_event_), __FILE__, __LINE__);
+      CUDA_CLEANUP_NOTHROW(cudaEventDestroy(h2d_done_event_));
+      h2d_done_event_ = nullptr;
     }
     for (int i = 0; i < 2; ++i) {
       if (scatter_done_event_[i] != nullptr) {
-        gpuAssert(cudaEventDestroy(scatter_done_event_[i]), __FILE__, __LINE__);
+        CUDA_CLEANUP_NOTHROW(cudaEventDestroy(scatter_done_event_[i]));
+        scatter_done_event_[i] = nullptr;
       }
     }
     if (pinned_host_ != nullptr) {
-      gpuAssert(FreePinnedHost(pinned_host_), __FILE__, __LINE__);
+      if (drained) {
+        CUDA_CLEANUP_NOTHROW(FreePinnedHost(pinned_host_));
+      }
+      pinned_host_ = nullptr;
     }
   }
 
@@ -257,9 +262,13 @@ class PrefillMetaBatch {
       return false;
     }
     if (h2d_done_event_ == nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&h2d_done_event_, cudaEventDisableTiming));
-      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&scatter_done_event_[0], cudaEventDisableTiming));
-      CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&scatter_done_event_[1], cudaEventDisableTiming));
+      h2d_done_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+    }
+    if (scatter_done_event_[0] == nullptr) {
+      scatter_done_event_[0] = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+    }
+    if (scatter_done_event_[1] == nullptr) {
+      scatter_done_event_[1] = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
     }
     const int slot = write_slot_;
     if (device_arena_[slot].Size() < host_size_) {
@@ -312,6 +321,31 @@ class PrefillMetaBatch {
     }
     host_size_ = 0;
     segments_.count = 0;
+  }
+
+  bool DrainNoThrow() noexcept {
+    bool drained = true;
+    if (h2d_pending_ && h2d_done_event_ != nullptr) {
+      const cudaError_t err = cudaEventSynchronize(h2d_done_event_);
+      if (err != cudaSuccess) {
+        drained = false;
+        CUDA_CLEANUP_NOTHROW(err);
+      }
+      h2d_pending_ = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (scatter_pending_[i] && scatter_done_event_[i] != nullptr) {
+        const cudaError_t err = cudaEventSynchronize(scatter_done_event_[i]);
+        if (err != cudaSuccess) {
+          drained = false;
+          CUDA_CLEANUP_NOTHROW(err);
+        }
+        scatter_pending_[i] = false;
+      }
+    }
+    host_size_ = 0;
+    segments_.count = 0;
+    return drained;
   }
 
  private:

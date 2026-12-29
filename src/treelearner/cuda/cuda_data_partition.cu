@@ -3585,24 +3585,31 @@ void LaunchSeqEvalDispatch(
 
 }  // namespace
 
-void CUDADataPartition::ReleaseSeqEvalStaging() {
+void CUDADataPartition::ReleaseSeqEvalStagingNoThrow() noexcept {
   for (int i = 0; i < kSeqEvalStagingSlots; ++i) {
+    bool slot_drained = true;
     if (seq_eval_events_[i] != nullptr) {
       if (seq_eval_event_pending_[i]) {
-        (void)cudaEventSynchronize(seq_eval_events_[i]);
+        const cudaError_t sync_err = cudaEventSynchronize(seq_eval_events_[i]);
+        if (sync_err != cudaSuccess) {
+          slot_drained = false;
+          CUDA_CLEANUP_NOTHROW(sync_err);
+        }
         seq_eval_event_pending_[i] = false;
       }
-      CUDASUCCESS_OR_FATAL(cudaEventDestroy(seq_eval_events_[i]));
+      CUDA_CLEANUP_NOTHROW(cudaEventDestroy(seq_eval_events_[i]));
       seq_eval_events_[i] = nullptr;
     }
     if (seq_eval_host_slots_[i] != nullptr) {
-      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[i]));
+      if (slot_drained) {
+        CUDA_CLEANUP_NOTHROW(FreePinnedHost(seq_eval_host_slots_[i]));
+      }
       seq_eval_host_slots_[i] = nullptr;
     }
     seq_eval_host_caps_[i] = 0;
   }
   seq_eval_next_slot_ = 0;
-  cuda_seq_eval_nodes_.Clear();
+  cuda_seq_eval_nodes_.ClearNoThrow();
 }
 
 bool CUDADataPartition::UpdateTrainScoreSeqEval(
@@ -3656,12 +3663,13 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
     seq_eval_event_pending_[slot] = false;
   }
   if (seq_eval_host_caps_[slot] < static_cast<size_t>(num_nodes)) {
+    const size_t new_cap = std::max<size_t>(static_cast<size_t>(num_nodes),
+                                            std::max<size_t>(seq_eval_host_caps_[slot] * 2, 1024));
     if (seq_eval_host_slots_[slot] != nullptr) {
       CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[slot]));
       seq_eval_host_slots_[slot] = nullptr;
+      seq_eval_host_caps_[slot] = 0;
     }
-    const size_t new_cap = std::max<size_t>(static_cast<size_t>(num_nodes),
-                                            std::max<size_t>(seq_eval_host_caps_[slot] * 2, 1024));
     CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
                                        new_cap * sizeof(CUDASeqEvalNode)));
     seq_eval_host_caps_[slot] = new_cap;
@@ -3719,12 +3727,22 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
     }
     cuda_seq_eval_nodes_.ResizeDiscard(std::max<size_t>(static_cast<size_t>(num_nodes), 1024));
   }
+  if (seq_eval_events_[slot] == nullptr) {
+    seq_eval_events_[slot] = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  }
   CopyFromHostToCUDADeviceAsync<CUDASeqEvalNode>(
       cuda_seq_eval_nodes_.RawData(), host_nodes, static_cast<size_t>(num_nodes), exec_stream_, __FILE__, __LINE__);
-  if (seq_eval_events_[slot] == nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&seq_eval_events_[slot], cudaEventDisableTiming));
+  const cudaError_t rec_err = cudaEventRecord(seq_eval_events_[slot], exec_stream_);
+  if (rec_err != cudaSuccess) {
+    const cudaError_t sync_err = cudaStreamSynchronize(exec_stream_);
+    if (sync_err != cudaSuccess) {
+      // Quarantine the pinned host slot so neither the destructor nor a retry can free or overwrite it
+      // while the asynchronous H2D upload may still be reading from it.
+      seq_eval_host_slots_[slot] = nullptr;
+      seq_eval_host_caps_[slot] = 0;
+    }
+    gpuAssert(rec_err, __FILE__, __LINE__);
   }
-  CUDASUCCESS_OR_FATAL(cudaEventRecord(seq_eval_events_[slot], exec_stream_));
   seq_eval_event_pending_[slot] = true;
   seq_eval_next_slot_ = (slot + 1) % kSeqEvalStagingSlots;
   const int blocks_needed = (num_data_ + kSeqEvalBlockSize - 1) / kSeqEvalBlockSize;

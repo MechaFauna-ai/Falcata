@@ -27,7 +27,7 @@ class CUDALazyVector {
   CUDALazyVector(CUDALazyVector&&) = delete;
   CUDALazyVector& operator=(CUDALazyVector&&) = delete;
 
-  ~CUDALazyVector() { ClearDevice(); }
+  ~CUDALazyVector() noexcept { ClearDeviceNoThrow(); }
 
   void Set(const T* values, size_t size, int device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -49,6 +49,7 @@ class CUDALazyVector {
       // Pageable H2D cudaMemcpy may return after staging. Complete the upload
       // before publishing a pointer that can be used on any caller stream.
       SynchronizeCUDADevice(__FILE__, __LINE__);
+      scope.Restore();
     }
     return device_.RawData();
   }
@@ -62,21 +63,54 @@ class CUDALazyVector {
         CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id_));
       }
     }
-    ~DeviceScope() {
-      if (previous_ != device_id_) {
-        CUDASUCCESS_OR_FATAL(cudaSetDevice(previous_));
+    void Restore() {
+      if (!restored_) {
+        restored_ = true;
+        if (previous_ != device_id_) {
+          CUDASUCCESS_OR_FATAL(cudaSetDevice(previous_));
+        }
+      }
+    }
+    ~DeviceScope() noexcept {
+      if (!restored_ && previous_ != device_id_) {
+        CUDA_CLEANUP_NOTHROW(cudaSetDevice(previous_));
       }
     }
 
    private:
     int previous_;
     int device_id_;
+    bool restored_ = false;
   };
 
   void ClearDevice() {
     if (device_.Size() != 0) {
       DeviceScope scope(device_id_);
       device_.Clear();
+      scope.Restore();
+    }
+  }
+
+  void ClearDeviceNoThrow() noexcept {
+    if (device_.Size() != 0) {
+      int previous = -1;
+      const cudaError_t get_err = cudaGetDevice(&previous);
+      if (get_err != cudaSuccess) {
+        CUDA_CLEANUP_NOTHROW(get_err);
+      }
+      bool switched = false;
+      if (get_err == cudaSuccess && previous != device_id_) {
+        const cudaError_t set_err = cudaSetDevice(device_id_);
+        if (set_err == cudaSuccess) {
+          switched = true;
+        } else {
+          CUDA_CLEANUP_NOTHROW(set_err);
+        }
+      }
+      device_.ClearNoThrow();
+      if (switched) {
+        CUDA_CLEANUP_NOTHROW(cudaSetDevice(previous));
+      }
     }
   }
 

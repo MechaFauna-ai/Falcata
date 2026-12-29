@@ -704,6 +704,11 @@ class CUDABestSplitFinder {
   int num_tasks() const { return num_tasks_; }
 
   cudaStream_t find_stream() const { return cuda_streams_[0]; }
+  void QuarantinePinnedLeafBestSplitsNoThrow() noexcept {
+    pinned_leaf_best_split_info_ = nullptr;
+    pinned_leaf_best_split_info_device_ = nullptr;
+    pinned_leaf_best_split_info_size_ = 0;
+  }
 
   /*! \brief cuda_plan key device_levels: the device level state the level find and sync launches read while the
    *  learner enqueues a device-driven level's search (nullptr otherwise) */

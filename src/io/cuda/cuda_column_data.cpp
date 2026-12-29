@@ -145,10 +145,19 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
   }
   int prev_device = -1;
   bool switched_device = false;
+  bool drained = true;
   if (device_id >= 0) {
-    if (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_id) {
-      if (cudaSetDevice(device_id) == cudaSuccess) {
+    const cudaError_t get_err = cudaGetDevice(&prev_device);
+    if (get_err != cudaSuccess) {
+      drained = false;
+      CUDA_CLEANUP_NOTHROW(get_err);
+    } else if (prev_device != device_id) {
+      const cudaError_t set_err = cudaSetDevice(device_id);
+      if (set_err == cudaSuccess) {
         switched_device = true;
+      } else {
+        drained = false;
+        CUDA_CLEANUP_NOTHROW(set_err);
       }
     }
   }
@@ -156,35 +165,41 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
   for (int i = 0; i < kNumSlots; ++i) {
     if (event_pending[i] && events[i] != nullptr) {
       had_pending = true;
-      (void)cudaEventSynchronize(events[i]);
+      const cudaError_t sync_err = cudaEventSynchronize(events[i]);
+      if (sync_err != cudaSuccess) {
+        drained = false;
+        CUDA_CLEANUP_NOTHROW(sync_err);
+      }
       event_pending[i] = false;
     }
   }
   if (device_scratch.Size() > 0 || had_pending) {
-    if (used_custom_stream) {
-      (void)cudaDeviceSynchronize();
-    } else {
-      (void)cudaStreamSynchronize(nullptr);
+    const cudaError_t sync_err = used_custom_stream ? cudaDeviceSynchronize() : cudaStreamSynchronize(nullptr);
+    if (sync_err != cudaSuccess) {
+      drained = false;
+      CUDA_CLEANUP_NOTHROW(sync_err);
     }
   }
   for (int i = 0; i < kNumSlots; ++i) {
     event_pending[i] = false;
     if (events[i] != nullptr) {
-      (void)cudaEventDestroy(events[i]);
+      CUDA_CLEANUP_NOTHROW(cudaEventDestroy(events[i]));
       events[i] = nullptr;
     }
     if (host_slots[i] != nullptr) {
-      if (host_pinned[i]) {
-        (void)FreePinnedHost(host_slots[i]);
-      } else {
-        ::operator delete[](host_slots[i], std::align_val_t{16});
+      if (drained) {
+        if (host_pinned[i]) {
+          CUDA_CLEANUP_NOTHROW(FreePinnedHost(host_slots[i]));
+        } else {
+          ::operator delete[](host_slots[i], std::align_val_t{16});
+        }
       }
       host_slots[i] = nullptr;
       host_caps[i] = 0;
       host_pinned[i] = false;
     }
   }
-  device_scratch.Clear();
+  device_scratch.ClearNoThrow();
   any_allocated = false;
   used_custom_stream = false;
   next_slot = 0;

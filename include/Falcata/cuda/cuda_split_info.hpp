@@ -93,10 +93,12 @@ class CUDASplitInfo {
 #ifndef __CUDA_ARCH__
     if (num_cat_threshold > 0) {
       if (cat_threshold != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFree(cat_threshold));
+        CUDA_CLEANUP_NOTHROW(cudaFree(cat_threshold));
+        cat_threshold = nullptr;
       }
       if (cat_threshold_real != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFree(cat_threshold_real));
+        CUDA_CLEANUP_NOTHROW(cudaFree(cat_threshold_real));
+        cat_threshold_real = nullptr;
       }
     }
 #endif

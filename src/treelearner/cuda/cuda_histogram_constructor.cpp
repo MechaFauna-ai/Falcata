@@ -107,39 +107,51 @@ CUDAHistogramConstructor::CUDAHistogramConstructor(
 
 CUDAHistogramConstructor::~CUDAHistogramConstructor() {
   // Drain any in-flight non-blocking prefill before destroying streams, events, or buffers it reads/writes.
-  InvalidateCompactPrefill();
+  // Destructors must never throw: stack unwinding after a CUDA OOM or partial Init() would call std::terminate().
+  const bool prefill_drained = DrainCompactPrefillNoThrow();
   // Init created every pipeline's stream and events; pipeline_streams_[0] is the stream it created as cuda_stream_
   // (cuda_stream_ itself may be on loan to the device levels, see ExchangeHistStream). Nothing to release when Init
   // never ran.
   for (int p = 0; p < kNumHistPipelines; ++p) {
     if (construct_done_events_[p] != nullptr) {
-      gpuAssert(cudaEventDestroy(construct_done_events_[p]), __FILE__, __LINE__);
+      CUDA_CLEANUP_NOTHROW(cudaEventDestroy(construct_done_events_[p]));
+      construct_done_events_[p] = nullptr;
     }
     if (subtract_done_events_[p] != nullptr) {
-      gpuAssert(cudaEventDestroy(subtract_done_events_[p]), __FILE__, __LINE__);
+      CUDA_CLEANUP_NOTHROW(cudaEventDestroy(subtract_done_events_[p]));
+      subtract_done_events_[p] = nullptr;
     }
-    cudaStream_t to_destroy = exec_stream_active_ ? owned_pipeline_streams_[p] : pipeline_streams_[p];
+    cudaStream_t& to_destroy = exec_stream_active_ ? owned_pipeline_streams_[p] : pipeline_streams_[p];
     if (to_destroy != nullptr) {
-      gpuAssert(cudaStreamDestroy(to_destroy), __FILE__, __LINE__);
+      CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(to_destroy));
+      to_destroy = nullptr;
     }
   }
   if (pipeline_fanout_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(pipeline_fanout_event_), __FILE__, __LINE__);
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(pipeline_fanout_event_));
+    pipeline_fanout_event_ = nullptr;
   }
   if (prefetch_stream_ != nullptr) {
-    gpuAssert(cudaStreamDestroy(prefetch_stream_), __FILE__, __LINE__);
+    CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(prefetch_stream_));
+    prefetch_stream_ = nullptr;
   }
   if (fill_done_event_alt_ != nullptr) {
-    gpuAssert(cudaEventDestroy(fill_done_event_alt_), __FILE__, __LINE__);
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(fill_done_event_alt_));
+    fill_done_event_alt_ = nullptr;
   }
   if (prefill_meta_done_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(prefill_meta_done_event_), __FILE__, __LINE__);
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(prefill_meta_done_event_));
+    prefill_meta_done_event_ = nullptr;
   }
   if (prev_tree_done_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(prev_tree_done_event_), __FILE__, __LINE__);
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(prev_tree_done_event_));
+    prev_tree_done_event_ = nullptr;
   }
   if (prefill_pinned_ != nullptr) {
-    gpuAssert(FreePinnedHost(prefill_pinned_), __FILE__, __LINE__);
+    if (prefill_drained) {
+      CUDA_CLEANUP_NOTHROW(FreePinnedHost(prefill_pinned_));
+    }
+    prefill_pinned_ = nullptr;
   }
 }
 
@@ -2547,6 +2559,37 @@ void CUDAHistogramConstructor::InvalidateCompactPrefill() {
   compact_view_from_prefill_ = false;
 }
 
+bool CUDAHistogramConstructor::DrainCompactPrefillNoThrow() noexcept {
+  bool drained = true;
+  if (prefetch_stream_ != nullptr &&
+      (prefill_in_flight_ || prefill_meta_pending_ || prefill_pinned_ != nullptr)) {
+    // Synchronize the owned prefetch stream directly so even a partially submitted prefill
+    // (where metadata copies were queued before fill_done_event_alt_ was recorded) is drained.
+    const cudaError_t err = cudaStreamSynchronize(prefetch_stream_);
+    if (err != cudaSuccess) {
+      drained = false;
+      CUDA_CLEANUP_NOTHROW(err);
+    }
+  } else if (prefill_in_flight_ && fill_done_event_alt_ != nullptr) {
+    const cudaError_t err = cudaEventSynchronize(fill_done_event_alt_);
+    if (err != cudaSuccess) {
+      drained = false;
+      CUDA_CLEANUP_NOTHROW(err);
+    }
+  } else if (prefill_meta_pending_ && prefill_meta_done_event_ != nullptr) {
+    const cudaError_t err = cudaEventSynchronize(prefill_meta_done_event_);
+    if (err != cudaSuccess) {
+      drained = false;
+      CUDA_CLEANUP_NOTHROW(err);
+    }
+  }
+  prefill_in_flight_ = false;
+  prefill_meta_pending_ = false;
+  prefill_valid_ = false;
+  compact_view_from_prefill_ = false;
+  return drained;
+}
+
 void CUDAHistogramConstructor::RecordPrevTreeDone() {
   if (prev_tree_done_event_ == nullptr) return;
   CUDASUCCESS_OR_FATAL(cudaEventRecord(prev_tree_done_event_, 0));
@@ -2684,29 +2727,31 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
   CUDASUCCESS_OR_FATAL(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
   if (FalcataPlan::Get().compact_prefill_dt && low_prio > high_prio) {
     // Higher scheduling priority for active histogram constructs than low-priority background prefill.
-    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_stream_, cudaStreamDefault, low_prio - 1));
+    cuda_stream_ = CUDACreateStreamWithPriorityOrFatal(cudaStreamDefault, low_prio - 1, __FILE__, __LINE__);
   } else {
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_stream_));
+    cuda_stream_ = CUDACreateStreamOrFatal(__FILE__, __LINE__);
   }
+  // Register pipeline_streams_[0] immediately so ~CUDAHistogramConstructor() owns and releases
+  // cuda_stream_ even if a subsequent stream/event creation throws (e.g. CUDA OOM).
+  pipeline_streams_[0] = cuda_stream_;
   // Low-priority non-blocking side stream for the next-tree compact-view prefill: must not
   // synchronize with the legacy default stream or starve active tree kernels.
-  CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&prefetch_stream_, cudaStreamNonBlocking, low_prio));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&fill_done_event_alt_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&prefill_meta_done_event_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&prev_tree_done_event_, cudaEventDisableTiming));
+  prefetch_stream_ = CUDACreateStreamWithPriorityOrFatal(cudaStreamNonBlocking, low_prio, __FILE__, __LINE__);
+  fill_done_event_alt_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  prefill_meta_done_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  prev_tree_done_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
   compact_partition_hist_offsets_uploaded_ = false;
   // Lightweight (timing-disabled) events used to order the best split finder's
   // per-leaf kernels after histogram construction/subtraction without a device sync.
   // One (stream, event-pair) pipeline per concurrently-processed sibling pair.
-  pipeline_streams_[0] = cuda_stream_;
   for (int p = 1; p < kNumHistPipelines; ++p) {
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&pipeline_streams_[p]));
+    pipeline_streams_[p] = CUDACreateStreamOrFatal(__FILE__, __LINE__);
   }
   for (int p = 0; p < kNumHistPipelines; ++p) {
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&construct_done_events_[p], cudaEventDisableTiming));
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&subtract_done_events_[p], cudaEventDisableTiming));
+    construct_done_events_[p] = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+    subtract_done_events_[p] = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
   }
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&pipeline_fanout_event_, cudaEventDisableTiming));
+  pipeline_fanout_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
 
   cuda_need_fix_histogram_features_.InitFromHostVector(need_fix_histogram_features_);
   cuda_need_fix_histogram_features_num_bin_aligned_.InitFromHostVector(need_fix_histogram_features_num_bin_aligend_);

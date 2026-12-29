@@ -7,6 +7,19 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: CUDA learner, trainer, objective, and container destructors
+  (`CUDAHistogramConstructor`, `CUDABestSplitFinder`, `CUDADataPartition`,
+  `PrefillMetaBatch`, `CUDAMulticlassTrainer`, `CUDAEnsembleTrainer`,
+  `CUDAColumnData::ScoreNodeStaging`, `CUDASurvivalCoxLoss`,
+  `CUDADenseBinnerCtx`, `CUDATree`, `CUDASplitInfo`, `CUDAVector`,
+  `CUDALazyVector`, and `CHAllocator`) could throw via `gpuAssert` /
+  `CUDASUCCESS_OR_FATAL` during stack unwinding after a CUDA error such as
+  out-of-memory, aborting the process with `std::terminate()`. Destructor
+  cleanup is now no-throw (and quarantines pinned buffers whose async drain
+  failed), and stream/event creation in `CUDAHistogramConstructor`,
+  `CUDABestSplitFinder`, `CUDADataPartition`, `PrefillMetaBatch`, `CUDATree`,
+  and `CUDADenseBinnerCtx` assigns member handles only after `cudaSuccess`
+  (#1513).
 - Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
   `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
   and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted

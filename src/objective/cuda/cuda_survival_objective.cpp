@@ -46,7 +46,7 @@ CUDASurvivalCoxLoss::~CUDASurvivalCoxLoss() {
     nccl_ready_event_ = nullptr;
   }
   if (nccl_cox_stream_ != nullptr) {
-    CUDAStreamDestroy(nccl_cox_stream_);
+    CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(nccl_cox_stream_));
     nccl_cox_stream_ = nullptr;
   }
 }

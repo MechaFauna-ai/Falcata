@@ -461,7 +461,12 @@ class CUDADataPartition: public NCCLInfo {
   bool UpdateTrainScoreSeqEval(const Tree* tree, const CUDARowData* row_data,
                                const CUDAColumnData* column_data, double* cuda_scores);
 
-  void ReleaseSeqEvalStaging();
+  void ReleaseSeqEvalStagingNoThrow() noexcept;
+  void QuarantinePinnedSplitInfoNoThrow() noexcept {
+    pinned_split_info_ = nullptr;
+    pinned_split_info_device_ = nullptr;
+    pinned_split_info_size_ = 0;
+  }
 
   /*! \brief The bag's rows back in bag order in the index array (the next bagged tree starts from that order) */
   void RestoreBagOrder();
