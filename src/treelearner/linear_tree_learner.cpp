@@ -130,9 +130,9 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
   // leaf's constant, at fit and at score time, as NaN always did.
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int feat = 0; feat < train_data->num_features(); ++feat) {
-    auto bin_mapper = this->train_data_->FeatureBinMapper(feat);
+    auto bin_mapper = train_data->FeatureBinMapper(feat);
     if (bin_mapper->bin_type() == BinType::NumericalBin) {
-      const float* feat_ptr = this->train_data_->raw_index(feat);
+      const float* feat_ptr = train_data->raw_index(feat);
       for (int i = 0; i < train_data->num_data(); ++i) {
         if (!std::isfinite(feat_ptr[i])) {
           contains_nan_[feat] = 1;

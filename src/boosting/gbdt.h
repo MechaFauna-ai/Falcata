@@ -1962,6 +1962,7 @@ class GBDT : public GBDTBase {
   static uint64_t NextRowMultVersion();
   void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
   uint64_t row_mult_version_ = 0;
+  bool in_refit_ = false;
   bool in_gbdt_refit_ = false;
   void CheckResetObliviousHessians(const Dataset* train_data) const;
   static void ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
