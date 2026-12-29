@@ -739,7 +739,8 @@ def test_cuda_wide_deterministic_preserves_unit_hessian_at_power_of_two_n():
         "split_select_weights": [1.0] * p,
         "feature_fraction_bynode": 1.0,
         "num_leaves": 7,
-        "min_data_in_leaf": 20,
+        # Leaf counts are estimated from the hessian share, so the one huge weight makes every other leaf count 0.
+        "min_data_in_leaf": 0,
         "min_sum_hessian_in_leaf": 100.0,
         "learning_rate": 0.2,
         "seed": 42,
@@ -749,3 +750,7 @@ def test_cuda_wide_deterministic_preserves_unit_hessian_at_power_of_two_n():
     bst = flc.train(params, dtr, num_boost_round=5)
     # Ordinary rows (all except row 0) must still form valid splits with non-zero unit hessians.
     assert int(np.sum(bst.feature_importance(importance_type="split"))) >= 5
+    # Splits alone prove little: the side with row 0 gets the lost hessians back by subtraction. The leaf values do not.
+    dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "max_bin": 255})
+    float_sums = flc.train({**params, "deterministic": False}, dtr, num_boost_round=5)
+    np.testing.assert_allclose(bst.predict(X[1:]), float_sums.predict(X[1:]), rtol=0, atol=1e-5)
