@@ -1129,7 +1129,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     bool selected;          // in the current greedy selection (scratch)
     double gain;
     data_size_t data_start;  // the split node's window in the main index array
-    data_size_t num_data;
+    data_size_t num_data;    // this rank's rows
+    data_size_t global_num_data;  // the rows of all ranks (num_data on a single GPU)
     // captured host copy of the device CUDASplitInfo at apply time (categorical
     // pointers scrubbed by SyncAllLeafBestSplitsToHost)
     CUDASplitInfo info;

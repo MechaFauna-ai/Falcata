@@ -2231,6 +2231,9 @@ void CUDADataPartition::CollapseLeafWindows(const std::vector<CUDACollapseWindow
   for (const CUDACollapseWindow& w : windows) {
     max_count = std::max(max_count, w.count);
   }
+  if (max_count <= 0) {
+    return;  // multi-GPU: none of the collapsed leaves' rows are on this rank
+  }
   const int max_blocks = (max_count + SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) /
     SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION;
   const dim3 grid(static_cast<unsigned int>(max_blocks), static_cast<unsigned int>(num_windows));

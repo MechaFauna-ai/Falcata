@@ -1967,13 +1967,12 @@ bool CUDASingleGPUTreeLearner::HybridGrowthUsable() const {
   // trampled the staging (>256-bin features trained garbage). The batched
   // level kernels are excluded for global memory anyway, so hybrid offers no
   // upside on these shapes: route them to the classic flow.
-  // Multi-GPU rides the hybrid TWO-SYNC batched flow only: that is the flow
-  // whose per-level structure allows ONE grouped all-reduce per level instead
-  // of one per split, which is the dominant multi-GPU cost. The one-sync,
-  // device tree and selective flows derive leaf counts on-device or reorder the
-  // readback, and their rank-visible decisions have not been made global, so
-  // they stay single-GPU (see UseOneSyncPrefix / NonquantDeviceTreeShape /
-  // UseSelectiveGrowth).
+  // Multi-GPU rides the hybrid TWO-SYNC batched flows (the exact-fit prefix and
+  // selective grow-then-prune): their per-level structure allows ONE grouped
+  // all-reduce per level instead of one per split, which is the dominant
+  // multi-GPU cost, and every host decision reads values all ranks share. The
+  // one-sync flow and the selective device levels derive leaf counts on-device,
+  // so they stay single-GPU (see UseOneSyncPrefix / SelectiveDeviceTree).
   const bool nccl_ok = nccl_communicator_ == nullptr ||
       (cuda_histogram_constructor_ != nullptr && cuda_best_split_finder_ != nullptr &&
        cuda_histogram_constructor_->SupportsBatchedLevel() &&
@@ -2009,14 +2008,9 @@ bool CUDASingleGPUTreeLearner::UseSelectiveGrowth() const {
   if (cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback()) {
     return false;
   }
-  // multi-GPU: selective grow-then-prune keeps its own host-side leaf bookkeeping, none of which is global
-  if (nccl_communicator_ != nullptr) {
-    return false;
-  }
-  // feature-parallel: the per-level winner merge lives in the two-sync loop
-  if (fp_merge_state_ != nullptr) {
-    return false;
-  }
+  // Multi-GPU: the greedy simulation reads only the best splits, which every rank holds alike (data-parallel: found
+  // on globally reduced histograms; feature-parallel: merged per level), so all ranks select, prune and number leaves
+  // identically. Each rank keeps its own row windows; the global row counts travel with them.
   const bool depth_limited = GrowthMaxDepth() > 0 && GrowthMaxDepth() < 31 &&
       (1LL << GrowthMaxDepth()) <= static_cast<int64_t>(config_->num_leaves) + 1;
   if (depth_limited) {
@@ -2026,7 +2020,6 @@ bool CUDASingleGPUTreeLearner::UseSelectiveGrowth() const {
   // Selective growth runs on the batched apply phase (host-assigned, recyclable right-child leaf indices). Linear
   // trees renumber leaves through their own device paths, so they keep the classic loop.
   return !config_->linear_tree &&
-         nccl_communicator_ == nullptr &&
          (!select_features_by_node_ || LevelFlowsTakeNodeMasks()) &&
          (forced_split_json_ == nullptr || forced_split_json_->is_null()) &&
          config_->num_leaves > 2;
@@ -5408,7 +5401,9 @@ bool CUDASingleGPUTreeLearner::SelectiveDeviceTree() const {
   // sequential routes.
   const bool leaf_id_seeded_rng = config_->extra_trees || config_->cat_random_search > 0 ||
                                   config_->missing_value_policy == std::string("random");
-  return plan.device_tree && plan.device_levels && !DeviceTreeRequested() && config_->use_quantized_grad &&
+  // multi-GPU: the host's selective loop, whose level search does the exchange between the ranks
+  return nccl_communicator_ == nullptr && fp_merge_state_ == nullptr &&
+    plan.device_tree && plan.device_levels && !DeviceTreeRequested() && config_->use_quantized_grad &&
     UseSelectiveGrowth() && !UseOneSyncPrefix() && !leaf_id_seeded_rng;
 }
 
@@ -7193,13 +7188,14 @@ void CUDASingleGPUTreeLearner::SelectiveDiscoverFrontier(const std::vector<int>&
     // signature of the stale-slot resurrection bug the sync kernels guard
     // against (see SyncBestSplitForLevelKernel). Kept as a canary; counts
     // are hessian-derived estimates off-L2, so this only warns.
-    if (FalcataDebug().diag &&
-        info.left_count + info.right_count != leaf_num_data_[leaf]) {
+    const data_size_t actual_num_data =
+      nccl_communicator_ != nullptr ? global_num_data_in_leaf_[leaf] : leaf_num_data_[leaf];
+    if (FalcataDebug().diag && info.left_count + info.right_count != actual_num_data) {
       fprintf(stderr,
               "[selective-diag] stale candidate? tree=%" PRId64 " leaf=%d "
               "actual_n=%d finder_n=%d feat=%d thr=%u gain=%.17g\n",
               static_cast<int64_t>(sel_stat_trees_), leaf,
-              static_cast<int>(leaf_num_data_[leaf]),
+              static_cast<int>(actual_num_data),
               static_cast<int>(info.left_count + info.right_count),
               info.inner_feature_index, info.threshold, info.gain);
     }
@@ -7398,6 +7394,9 @@ int CUDASingleGPUTreeLearner::RunSelectiveLevel() {
     sel_leaf_parent_[node.left_leaf] = node.parent;
     leaf_num_data_[node.left_leaf] = node.num_data;
     leaf_data_start_[node.left_leaf] = node.data_start;
+    if (nccl_communicator_ != nullptr) {
+      global_num_data_in_leaf_[node.left_leaf] = node.global_num_data;
+    }
     sel_collapse_windows_.push_back({node.data_start, node.num_data, node.left_leaf});
   }
   if (!sel_collapse_windows_.empty()) {
@@ -7440,6 +7439,7 @@ int CUDASingleGPUTreeLearner::RunSelectiveLevel() {
     node.gain = f.gain;
     node.data_start = leaf_data_start_[f.leaf];
     node.num_data = leaf_num_data_[f.leaf];
+    node.global_num_data = nccl_communicator_ != nullptr ? global_num_data_in_leaf_[f.leaf] : node.num_data;
     node.info = host_leaf_best_splits_[f.leaf];
     if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
       // snapshot the per-target child sums/outputs now, for the same reason
@@ -8006,6 +8006,9 @@ void CUDASingleGPUTreeLearner::TrainSelectiveTwoSync(CUDATree* tree) {
       }
       SelectiveR3ShadowMark(0);
       cuda_best_split_finder_->SyncAllLeafBestSplitsToHost(sel_num_allocated_, &host_leaf_best_splits_);
+      if (fp_merge_state_ != nullptr) {
+        FeatureParallelMergeLevel(sel_num_allocated_);
+      }
       if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
         cuda_best_split_finder_->CopyLeafVecPayloadsToHost(sel_num_allocated_, &sel_leaf_vec_payloads_);
       }
@@ -8851,6 +8854,7 @@ void CUDASingleGPUTreeLearner::SelectiveFinalize(CUDATree* tree) {
   std::vector<int> remap(sel_num_allocated_, 0);
   std::vector<data_size_t> final_num(final_num_leaves, 0);
   std::vector<data_size_t> final_start(final_num_leaves, 0);
+  std::vector<data_size_t> final_global_num(nccl_communicator_ != nullptr ? final_num_leaves : 0, 0);
   int live_count = 0;
   for (int leaf = 0; leaf < sel_num_allocated_; ++leaf) {
     if (!sel_leaf_live_[leaf]) {
@@ -8860,6 +8864,9 @@ void CUDASingleGPUTreeLearner::SelectiveFinalize(CUDATree* tree) {
     remap[leaf] = classic;
     final_num[classic] = leaf_num_data_[leaf];
     final_start[classic] = leaf_data_start_[leaf];
+    if (nccl_communicator_ != nullptr) {
+      final_global_num[classic] = global_num_data_in_leaf_[leaf];
+    }
     ++live_count;
   }
   CHECK_EQ(live_count, final_num_leaves);
@@ -8872,6 +8879,7 @@ void CUDASingleGPUTreeLearner::SelectiveFinalize(CUDATree* tree) {
     leaf_num_data_[i] = final_num[i];
     leaf_data_start_[i] = final_start[i];
   }
+  std::copy(final_global_num.begin(), final_global_num.end(), global_num_data_in_leaf_.begin());
   if (seq_eval_score_active_) {
     seq_eval_deferred_leaf_map_ = true;
     seq_eval_deferred_num_leaves_ = final_num_leaves;
