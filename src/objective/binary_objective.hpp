@@ -139,24 +139,67 @@ class BinaryLogloss: public ObjectiveFunction {
     // use -1 for negative class, and 1 for positive class
     label_val_[0] = -1;
     label_val_[1] = 1;
-    // weight for label
-    label_weights_[0] = 1.0f;
-    label_weights_[1] = 1.0f;
-    // if using unbalance, change the labels weight
-    if (is_unbalance_ && cnt_positive > 0 && cnt_negative > 0) {
-      if (cnt_positive > cnt_negative) {
-        label_weights_[1] = 1.0f;
-        label_weights_[0] = static_cast<double>(cnt_positive) / cnt_negative;
-      } else {
-        label_weights_[1] = static_cast<double>(cnt_negative) / cnt_positive;
-        label_weights_[0] = 1.0f;
+    RecomputeLabelWeights(static_cast<int64_t>(cnt_positive), static_cast<int64_t>(cnt_negative));
+    init_label_weights_[0] = label_weights_[0];
+    init_label_weights_[1] = label_weights_[1];
+    rm_is_full_dataset_ = true;
+    last_rm_owner_ = nullptr;
+    last_rm_version_ = 0;
+  }
+
+  bool is_unbalance() const { return is_unbalance_; }
+
+  void RestoreInitLabelWeights() const {
+    label_weights_[0] = init_label_weights_[0];
+    label_weights_[1] = init_label_weights_[1];
+    rm_is_full_dataset_ = true;
+    last_rm_owner_ = nullptr;
+    last_rm_version_ = 0;
+  }
+
+  void ApplyCountedLabelWeights(int64_t cnt_positive, int64_t cnt_negative,
+                                bool is_full_init, const void* owner, uint64_t version) const {
+    RecomputeLabelWeights(cnt_positive, cnt_negative);
+    if (is_full_init) {
+      init_label_weights_[0] = label_weights_[0];
+      init_label_weights_[1] = label_weights_[1];
+      rm_is_full_dataset_ = true;
+      last_rm_owner_ = nullptr;
+      last_rm_version_ = 0;
+    } else {
+      rm_is_full_dataset_ = false;
+      last_rm_owner_ = owner;
+      last_rm_version_ = version;
+    }
+  }
+
+  void UpdateRowMult(const uint8_t* host_row_mult,
+                     const uint8_t* /*cuda_row_mult*/ = nullptr,
+                     const void* owner = nullptr,
+                     uint64_t version = 0) const override {
+    if (!is_unbalance_) {
+      return;
+    }
+    if (host_row_mult == nullptr) {
+      if (!rm_is_full_dataset_) {
+        RestoreInitLabelWeights();
       }
+      return;
     }
-    label_weights_[1] *= scale_pos_weight_;
-    if (focal_alpha_ >= 0.0) {
-      label_weights_[1] = focal_alpha_;
-      label_weights_[0] = 1.0 - focal_alpha_;
+    if (owner != nullptr && !rm_is_full_dataset_ &&
+        last_rm_owner_ == owner && last_rm_version_ == version) {
+      return;
     }
+    int64_t cnt_positive = 0;
+    int64_t cnt_negative = 0;
+    CountPosNegWithRowMult(host_row_mult, &cnt_positive, &cnt_negative);
+    if (Network::num_machines() > 1) {
+      std::vector<int64_t> counts = {cnt_positive, cnt_negative};
+      counts = Network::GlobalSum(&counts);
+      cnt_positive = counts[0];
+      cnt_negative = counts[1];
+    }
+    ApplyCountedLabelWeights(cnt_positive, cnt_negative, /*is_full_init=*/false, owner, version);
   }
 
   // Exact analytical first derivative and convex-floored second derivative of Asymmetric Focal / LDAM Binary Loss.
@@ -482,6 +525,46 @@ class BinaryLogloss: public ObjectiveFunction {
     bool operator()(label_t label) const { return label > 0; }
   };
 
+  void CountPosNegWithRowMult(const uint8_t* row_mult, int64_t* out_pos, int64_t* out_neg) const {
+    int64_t cnt_positive = 0;
+    int64_t cnt_negative = 0;
+    if (label_ != nullptr && num_data_ > 0) {
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) \
+        reduction(+:cnt_positive, cnt_negative)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (row_mult != nullptr && row_mult[i] == 0u) {
+          continue;
+        }
+        if (is_pos_(label_[i])) {
+          ++cnt_positive;
+        } else {
+          ++cnt_negative;
+        }
+      }
+    }
+    *out_pos = cnt_positive;
+    *out_neg = cnt_negative;
+  }
+
+  void RecomputeLabelWeights(int64_t cnt_positive, int64_t cnt_negative) const {
+    label_weights_[0] = 1.0f;
+    label_weights_[1] = 1.0f;
+    if (is_unbalance_ && cnt_positive > 0 && cnt_negative > 0) {
+      if (cnt_positive > cnt_negative) {
+        label_weights_[1] = 1.0f;
+        label_weights_[0] = static_cast<double>(cnt_positive) / static_cast<double>(cnt_negative);
+      } else {
+        label_weights_[1] = static_cast<double>(cnt_negative) / static_cast<double>(cnt_positive);
+        label_weights_[0] = 1.0f;
+      }
+    }
+    label_weights_[1] *= scale_pos_weight_;
+    if (focal_alpha_ >= 0.0) {
+      label_weights_[1] = focal_alpha_;
+      label_weights_[0] = 1.0 - focal_alpha_;
+    }
+  }
+
   /*! \brief Number of data */
   data_size_t num_data_;
   /*! \brief Number of positive samples */
@@ -497,7 +580,12 @@ class BinaryLogloss: public ObjectiveFunction {
   /*! \brief Values for positive and negative labels */
   int label_val_[2];
   /*! \brief Weights for positive and negative labels */
-  double label_weights_[2];
+  mutable double label_weights_[2];
+  /*! \brief Unmasked full-dataset weights cached at Init (or global NCCL sync) for O(1) restore */
+  mutable double init_label_weights_[2] = {1.0, 1.0};
+  mutable bool rm_is_full_dataset_ = true;
+  mutable const void* last_rm_owner_ = nullptr;
+  mutable uint64_t last_rm_version_ = 0;
   /*! \brief Weights for data */
   const label_t* weights_;
   double scale_pos_weight_;

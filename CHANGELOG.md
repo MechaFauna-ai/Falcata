@@ -7,6 +7,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: labels of rows masked out with `set_row_mult` (`row_mult == 0`) could
+  still affect `is_unbalance` class weights (binary and one-vs-all), Nesterov
+  adaptive gradient restarts, divergence gradient-norm checks, stochastic
+  quantization imbalance detection, and absent-class constant trees in random
+  forests on CPU and CUDA. Masked rows are now excluded from those calculations.
 - Fixed: on CUDA with `boosting=rf`, updating `Dataset` labels or weights mid-training
   reused stale `forest_count_hist` gradient codes from the old labels, producing wrong
   trees. The count-histogram cache is now invalidated whenever training fields or RF

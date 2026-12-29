@@ -45,8 +45,83 @@ CUDAMulticlassOVA::~CUDAMulticlassOVA() {}
 
 void CUDAMulticlassOVA::Init(const Metadata& metadata, data_size_t num_data) {
   MulticlassOVA::Init(metadata, num_data);
+  cuda_raw_label_ = (metadata.cuda_metadata() != nullptr) ? metadata.cuda_metadata()->cuda_label() : nullptr;
+  nccl_init_weights_synced_ = false;
   for (int i = 0; i < num_class_; ++i) {
     cuda_binary_loss_[i]->Init(metadata, num_data);
+  }
+}
+
+void CUDAMulticlassOVA::UpdateRowMult(const uint8_t* host_row_mult,
+                                      const uint8_t* cuda_row_mult,
+                                      const void* owner,
+                                      uint64_t version) const {
+  if (num_class_ <= 0 || binary_loss_.empty() || !binary_loss_[0]->is_unbalance()) {
+    return;
+  }
+  const bool is_unmasked = (host_row_mult == nullptr && cuda_row_mult == nullptr);
+  if (is_unmasked && (nccl_communicator_ == nullptr || nccl_init_weights_synced_)) {
+    if (!rm_is_full_dataset_) {
+      for (int i = 0; i < num_class_; ++i) {
+        binary_loss_[i]->RestoreInitLabelWeights();
+        cuda_binary_loss_[i]->RestoreInitLabelWeightsCUDA();
+      }
+      rm_is_full_dataset_ = true;
+      last_rm_owner_ = nullptr;
+      last_rm_version_ = 0;
+    }
+    return;
+  }
+  if (!is_unmasked && owner != nullptr && !rm_is_full_dataset_ &&
+      last_rm_owner_ == owner && last_rm_version_ == version) {
+    return;
+  }
+  std::vector<int64_t> counts(static_cast<size_t>(num_class_) + 1u, 0);
+  if (cuda_raw_label_ != nullptr && (cuda_row_mult != nullptr || host_row_mult == nullptr)) {
+    LaunchCountActiveClassHistKernel(cuda_row_mult, &counts);
+  } else {
+    CountActiveClassHistHost(host_row_mult, &counts);
+    if (nccl_communicator_ != nullptr) {
+      for (size_t idx = 0; idx < counts.size(); ++idx) {
+        counts[idx] = NCCLAllReduce<int64_t>(counts[idx], ncclInt64, ncclSum, nccl_communicator_);
+      }
+    }
+  }
+  if (Network::num_machines() > 1) {
+    counts = Network::GlobalSum(&counts);
+  }
+  const int64_t total_active = counts[static_cast<size_t>(num_class_)];
+  for (int c = 0; c < num_class_; ++c) {
+    const int64_t pos = counts[static_cast<size_t>(c)];
+    const int64_t neg = total_active - pos;
+    binary_loss_[c]->ApplyCountedLabelWeights(pos, neg, /*is_full_init=*/is_unmasked, owner, version);
+    cuda_binary_loss_[c]->ApplyCountedLabelWeightsCUDA(pos, neg, /*is_full_init=*/is_unmasked, owner, version);
+  }
+  if (is_unmasked) {
+    if (nccl_communicator_ != nullptr) {
+      nccl_init_weights_synced_ = true;
+    }
+    rm_is_full_dataset_ = true;
+    last_rm_owner_ = nullptr;
+    last_rm_version_ = 0;
+  } else {
+    rm_is_full_dataset_ = false;
+    last_rm_owner_ = owner;
+    last_rm_version_ = version;
+  }
+}
+
+void CUDAMulticlassOVA::SetNCCLInfo(
+    ncclComm_t nccl_communicator,
+    int nccl_gpu_rank,
+    int local_gpu_rank,
+    int gpu_device_id,
+    data_size_t global_num_data) {
+  CUDAObjectiveInterface<MulticlassOVA>::SetNCCLInfo(
+      nccl_communicator, nccl_gpu_rank, local_gpu_rank, gpu_device_id, global_num_data);
+  for (int i = 0; i < num_class_; ++i) {
+    cuda_binary_loss_[i]->SetNCCLInfo(
+        nccl_communicator, nccl_gpu_rank, local_gpu_rank, gpu_device_id, global_num_data);
   }
 }
 

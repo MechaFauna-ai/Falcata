@@ -57,6 +57,18 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  void UpdateRowMult(const uint8_t* host_row_mult,
+                     const uint8_t* cuda_row_mult = nullptr,
+                     const void* owner = nullptr,
+                     uint64_t version = 0) const override;
+
+  void SetNCCLInfo(
+      ncclComm_t nccl_communicator,
+      int nccl_gpu_rank,
+      int local_gpu_rank,
+      int gpu_device_id,
+      data_size_t global_num_data) override;
+
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override;
 
   const double* ConvertOutputCUDA(const data_size_t num_data, const double* input, double* output) const override;
@@ -98,6 +110,12 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
  private:
   void LaunchGetGradientsKernel(const double* /*scores*/, score_t* /*gradients*/, score_t* /*hessians*/) const {}
 
+  void LaunchCountActiveClassHistKernel(const uint8_t* cuda_row_mult,
+                                        std::vector<int64_t>* out_counts) const;
+
+  const label_t* cuda_raw_label_ = nullptr;
+  mutable CUDAVector<unsigned long long> cuda_active_class_counts_;  // NOLINT(runtime/int)
+  mutable bool nccl_init_weights_synced_ = false;
   std::vector<std::unique_ptr<CUDABinaryLogloss>> cuda_binary_loss_;
 };
 

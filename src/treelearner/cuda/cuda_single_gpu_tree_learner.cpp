@@ -10543,8 +10543,20 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
     const int64_t depth_leaf_cap = (GrowthMaxDepth() > 0 && GrowthMaxDepth() < 31) ?
         (1LL << GrowthMaxDepth()) : std::numeric_limits<int64_t>::max();
     const int64_t effective_leaves = std::min<int64_t>(config_->num_leaves, depth_leaf_cap);
+    const bool use_rm = (!quant_row_mult_.empty() &&
+                         static_cast<data_size_t>(quant_row_mult_.size()) == num_data_);
+    data_size_t heuristic_rows = guard_rows;
+    if (quant_global_active_rows_ >= 0) {
+      heuristic_rows = quant_global_active_rows_;
+    } else if (use_rm && nccl_communicator_ == nullptr) {
+      data_size_t active_rows = 0;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        active_rows += (quant_row_mult_[static_cast<size_t>(i)] != 0u);
+      }
+      heuristic_rows = active_rows;
+    }
     const data_size_t rows_per_leaf = static_cast<data_size_t>(
-        guard_rows / std::max<int64_t>(1, effective_leaves));
+        heuristic_rows / std::max<int64_t>(1, effective_leaves));
     constexpr data_size_t kSmallLeafRows = 4096;
     // the raise needs BOTH conditions: on small datasets (gate-profile scale)
     // 4-bin stochastic noise acts as regularization and finer bins measurably
@@ -10558,22 +10570,31 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
     // mode fixedpoint guards against) -- keep the 4-bin default there. 50:1
     // matches the objective's imbalance-warning threshold.
     bool extreme_imbalance = false;
-    if (config_->objective == std::string("binary") && nccl_communicator_ == nullptr) {
-      if (stochastic_binary_imbalanced_ < 0) {
-        const Metadata& meta = LabelMetadata();
-        const label_t* labels = meta.label();
-        data_size_t pos = 0;
-        if (labels != nullptr) {
-          for (data_size_t i = 0; i < num_data_; ++i) pos += (labels[i] > 0);
+    if (config_->objective == std::string("binary")) {
+      if (quant_global_binary_imbalanced_ >= 0) {
+        extreme_imbalance = (quant_global_binary_imbalanced_ == 1);
+      } else if (nccl_communicator_ == nullptr) {
+        if (stochastic_binary_imbalanced_ < 0) {
+          const Metadata& meta = LabelMetadata();
+          const label_t* labels = meta.label();
+          data_size_t pos = 0;
+          data_size_t total = 0;
+          if (labels != nullptr) {
+            for (data_size_t i = 0; i < num_data_; ++i) {
+              if (use_rm && quant_row_mult_[static_cast<size_t>(i)] == 0u) continue;
+              pos += (labels[i] > 0);
+              ++total;
+            }
+          }
+          const data_size_t minority = std::min(pos, total - pos);
+          stochastic_binary_imbalanced_ =
+              ((minority == 0) || (static_cast<int64_t>(total - minority) >= 50LL * minority)) ? 1 : 0;
         }
-        const data_size_t minority = std::min(pos, num_data_ - pos);
-        stochastic_binary_imbalanced_ =
-            ((minority == 0) || (static_cast<int64_t>(num_data_ - minority) >= 50LL * minority)) ? 1 : 0;
+        extreme_imbalance = (stochastic_binary_imbalanced_ == 1);
       }
-      extreme_imbalance = (stochastic_binary_imbalanced_ == 1);
     }
     const bool multiclass = config_->num_class > 1;
-    if (guard_rows >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
+    if (heuristic_rows >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
         !extreme_imbalance && !multiclass) {
       const int target = is_constant_hessian ? 64 : 16;
       const int raised = static_cast<int>(std::min<uint64_t>(target, guard_cap));

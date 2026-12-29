@@ -502,9 +502,51 @@ class MulticlassOVA: public ObjectiveFunction {
   void Init(const Metadata& metadata, data_size_t num_data) override {
     metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
+    label_ = metadata.label();
     for (int i = 0; i < num_class_; ++i) {
       binary_loss_[i]->Init(metadata, num_data);
     }
+    rm_is_full_dataset_ = true;
+    last_rm_owner_ = nullptr;
+    last_rm_version_ = 0;
+  }
+
+  void UpdateRowMult(const uint8_t* host_row_mult,
+                     const uint8_t* /*cuda_row_mult*/ = nullptr,
+                     const void* owner = nullptr,
+                     uint64_t version = 0) const override {
+    if (num_class_ <= 0 || binary_loss_.empty() || !binary_loss_[0]->is_unbalance()) {
+      return;
+    }
+    if (host_row_mult == nullptr) {
+      if (!rm_is_full_dataset_) {
+        for (int i = 0; i < num_class_; ++i) {
+          binary_loss_[i]->RestoreInitLabelWeights();
+        }
+        rm_is_full_dataset_ = true;
+        last_rm_owner_ = nullptr;
+        last_rm_version_ = 0;
+      }
+      return;
+    }
+    if (owner != nullptr && !rm_is_full_dataset_ &&
+        last_rm_owner_ == owner && last_rm_version_ == version) {
+      return;
+    }
+    std::vector<int64_t> counts(static_cast<size_t>(num_class_) + 1u, 0);
+    CountActiveClassHistHost(host_row_mult, &counts);
+    if (Network::num_machines() > 1) {
+      counts = Network::GlobalSum(&counts);
+    }
+    const int64_t total_active = counts[static_cast<size_t>(num_class_)];
+    for (int c = 0; c < num_class_; ++c) {
+      const int64_t pos = counts[static_cast<size_t>(c)];
+      const int64_t neg = total_active - pos;
+      binary_loss_[c]->ApplyCountedLabelWeights(pos, neg, /*is_full_init=*/false, owner, version);
+    }
+    rm_is_full_dataset_ = false;
+    last_rm_owner_ = owner;
+    last_rm_version_ = version;
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
@@ -561,10 +603,46 @@ class MulticlassOVA: public ObjectiveFunction {
   }
 
  protected:
+  void CountActiveClassHistHost(const uint8_t* row_mult, std::vector<int64_t>* out_counts) const {
+    out_counts->assign(static_cast<size_t>(num_class_) + 1u, 0);
+    if (label_ == nullptr || num_data_ <= 0 || num_class_ <= 0) {
+      return;
+    }
+    const int n_threads = std::max(1, OMP_NUM_THREADS());
+    const size_t stride = static_cast<size_t>(num_class_) + 1u;
+    std::vector<int64_t> tls(static_cast<size_t>(n_threads) * stride, 0);
+    #pragma omp parallel num_threads(n_threads)
+    {
+      const int tid = omp_get_thread_num();
+      int64_t* local = tls.data() + static_cast<size_t>(tid) * stride;
+      #pragma omp for schedule(static)
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (row_mult != nullptr && row_mult[i] == 0u) {
+          continue;
+        }
+        const int c = static_cast<int>(label_[i]);
+        if (c >= 0 && c < num_class_) {
+          ++local[static_cast<size_t>(c)];
+        }
+        ++local[static_cast<size_t>(num_class_)];
+      }
+    }
+    for (int t = 0; t < n_threads; ++t) {
+      const int64_t* local = tls.data() + static_cast<size_t>(t) * stride;
+      for (size_t j = 0; j < stride; ++j) {
+        (*out_counts)[j] += local[j];
+      }
+    }
+  }
+
   /*! \brief Number of data */
-  data_size_t num_data_;
+  data_size_t num_data_ = 0;
   /*! \brief Number of classes */
-  int num_class_;
+  int num_class_ = 0;
+  const label_t* label_ = nullptr;
+  mutable bool rm_is_full_dataset_ = true;
+  mutable const void* last_rm_owner_ = nullptr;
+  mutable uint64_t last_rm_version_ = 0;
   std::vector<std::unique_ptr<BinaryLogloss>> binary_loss_;
   double sigmoid_;
 };

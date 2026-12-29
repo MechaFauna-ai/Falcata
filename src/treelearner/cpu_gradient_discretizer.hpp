@@ -77,7 +77,11 @@ class CpuGradientDiscretizer {
                                               const Dataset* train_data,
                                               data_size_t num_data,
                                               bool is_constant_hessian,
-                                              bool rare_binary_fixedpoint) {
+                                              bool rare_binary_fixedpoint,
+                                              const Metadata* label_meta = nullptr,
+                                              data_size_t label_num_data = -1,
+                                              const uint8_t* row_mult = nullptr,
+                                              data_size_t row_mult_len = 0) {
     int eff_bins = config->num_grad_quant_bins;
     const bool fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     if (!config->use_quantized_grad) {
@@ -94,24 +98,40 @@ class CpuGradientDiscretizer {
                                          ? (1LL << config->max_depth)
                                          : std::numeric_limits<int64_t>::max();
       const int64_t effective_leaves = std::min<int64_t>(config->num_leaves, depth_leaf_cap);
+      const Metadata* meta = (label_meta != nullptr)
+                                 ? label_meta
+                                 : (train_data != nullptr ? &train_data->metadata() : nullptr);
+      const data_size_t count_num = (label_num_data >= 0) ? label_num_data : num_data;
+      const bool use_row_mult = (row_mult != nullptr && row_mult_len == count_num);
+      data_size_t effective_rows = num_data;
+      if (use_row_mult && count_num == num_data) {
+        data_size_t active_rows = 0;
+        for (data_size_t i = 0; i < count_num; ++i) {
+          active_rows += (row_mult[i] != 0u);
+        }
+        effective_rows = active_rows;
+      }
       const data_size_t rows_per_leaf = static_cast<data_size_t>(
-          num_data / std::max<int64_t>(1, effective_leaves));
+          effective_rows / std::max<int64_t>(1, effective_leaves));
       constexpr data_size_t kSmallLeafRows = 4096;
       constexpr data_size_t kMinRowsForRaise = 100000;
       bool extreme_imbalance = false;
-      if (config->objective == std::string("binary") && train_data != nullptr &&
-          train_data->metadata().label() != nullptr) {
-        const label_t* labels = train_data->metadata().label();
+      if (config->objective == std::string("binary") && meta != nullptr &&
+          meta->label() != nullptr) {
+        const label_t* labels = meta->label();
         data_size_t pos = 0;
-        for (data_size_t i = 0; i < num_data; ++i) {
+        data_size_t total = 0;
+        for (data_size_t i = 0; i < count_num; ++i) {
+          if (use_row_mult && row_mult[i] == 0u) continue;
           pos += (labels[i] > 0);
+          ++total;
         }
-        const data_size_t minority = std::min(pos, num_data - pos);
+        const data_size_t minority = std::min(pos, total - pos);
         extreme_imbalance = (minority == 0) ||
-                            (static_cast<int64_t>(num_data - minority) >= 50LL * minority);
+                            (static_cast<int64_t>(total - minority) >= 50LL * minority);
       }
       const bool multiclass = (config->num_class > 1);
-      if (num_data >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
+      if (effective_rows >= kMinRowsForRaise && rows_per_leaf < kSmallLeafRows &&
           !extreme_imbalance && !multiclass) {
         const int target = is_constant_hessian ? 64 : 16;
         if (target > eff_bins) {
@@ -195,7 +215,8 @@ class CpuGradientDiscretizer {
     const bool rare_binary_fixedpoint =
         new_fixedpoint && is_binary_single && !is_distributed && (rare_binary_labels_ == 1);
     const int new_bins = ResolveEffectiveQuantBins(
-        config, train_data, num_data, is_constant_hessian, rare_binary_fixedpoint);
+        config, train_data, num_data, is_constant_hessian, rare_binary_fixedpoint,
+        count_meta, count_num, row_mult, row_mult_len);
     const FalcataPlan plan = FalcataPlan::FromConfig(*config);
     constexpr int kRobustScaleMaxBins = 256;
     // Match CUDA's robust-scale gate: only coarse fixedpoint on single-output objectives

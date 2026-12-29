@@ -9,6 +9,7 @@
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
+#include <vector>
 
 #include "cuda_label_mask.hpp"
 #include "cuda_multiclass_objective.hpp"
@@ -769,6 +770,146 @@ const double* CUDAMultiLabelBinaryLogloss::LaunchConvertOutputCUDAKernel(
   const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
   ConvertOutputKernel_MultiLabelSigmoid<<<grid, kBlockSize>>>(input, num_data, num_target_, sigmoid_, output);
   return output;
+}
+
+static_assert(sizeof(unsigned long long) == sizeof(uint64_t),  // NOLINT(runtime/int)
+              "NCCL uint64 class-hist reduction requires 64-bit unsigned long long");
+
+__global__ void CountActiveClassHistSharedKernel_OVA(
+    const label_t* __restrict__ cuda_labels,
+    const uint8_t* __restrict__ cuda_row_mult,
+    const data_size_t num_data,
+    const int num_class,
+    unsigned long long* __restrict__ out_counts) {  // NOLINT(runtime/int)
+  constexpr int kMaxSharedClasses = 256;
+  __shared__ unsigned long long s_counts[kMaxSharedClasses + 1];  // NOLINT(runtime/int)
+  const int slots = num_class + 1;
+  for (int c = static_cast<int>(threadIdx.x); c < slots; c += static_cast<int>(blockDim.x)) {
+    s_counts[c] = 0ULL;
+  }
+  __syncthreads();
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  if (cuda_row_mult == nullptr) {
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                       static_cast<int64_t>(threadIdx.x);
+         idx < n64;
+         idx += stride) {
+      const int c = static_cast<int>(cuda_labels[static_cast<data_size_t>(idx)]);
+      if (c >= 0 && c < num_class) {
+        atomicAdd(&s_counts[c], 1ULL);
+      }
+      atomicAdd(&s_counts[num_class], 1ULL);
+    }
+  } else {
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                       static_cast<int64_t>(threadIdx.x);
+         idx < n64;
+         idx += stride) {
+      const data_size_t i = static_cast<data_size_t>(idx);
+      if (cuda_row_mult[i] == 0u) {
+        continue;
+      }
+      const int c = static_cast<int>(cuda_labels[i]);
+      if (c >= 0 && c < num_class) {
+        atomicAdd(&s_counts[c], 1ULL);
+      }
+      atomicAdd(&s_counts[num_class], 1ULL);
+    }
+  }
+  __syncthreads();
+  for (int c = static_cast<int>(threadIdx.x); c < slots; c += static_cast<int>(blockDim.x)) {
+    const unsigned long long v = s_counts[c];  // NOLINT(runtime/int)
+    if (v != 0ULL) {
+      atomicAdd(out_counts + c, v);
+    }
+  }
+}
+
+__global__ void CountActiveClassHistGlobalKernel_OVA(
+    const label_t* __restrict__ cuda_labels,
+    const uint8_t* __restrict__ cuda_row_mult,
+    const data_size_t num_data,
+    const int num_class,
+    unsigned long long* __restrict__ out_counts) {  // NOLINT(runtime/int)
+  constexpr int kBlock = 256;
+  __shared__ unsigned long long s_tot[kBlock / 32];  // NOLINT(runtime/int)
+  unsigned long long loc_tot = 0ULL;  // NOLINT(runtime/int)
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
+    if (cuda_row_mult != nullptr && cuda_row_mult[i] == 0u) {
+      continue;
+    }
+    const int c = static_cast<int>(cuda_labels[i]);
+    if (c >= 0 && c < num_class) {
+      atomicAdd(out_counts + c, 1ULL);
+    }
+    ++loc_tot;
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    loc_tot += __shfl_down_sync(0xffffffffu, loc_tot, off);
+  }
+  if (lane == 0) {
+    s_tot[warp] = loc_tot;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    constexpr int kWarps = kBlock / 32;
+    unsigned long long vt = (lane < kWarps) ? s_tot[lane] : 0ULL;  // NOLINT(runtime/int)
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      vt += __shfl_down_sync(0xffffffffu, vt, off);
+    }
+    if (lane == 0 && vt != 0ULL) {
+      atomicAdd(out_counts + num_class, vt);
+    }
+  }
+}
+
+void CUDAMulticlassOVA::LaunchCountActiveClassHistKernel(const uint8_t* cuda_row_mult,
+                                                         std::vector<int64_t>* out_counts) const {
+  const size_t slots = static_cast<size_t>(num_class_) + 1u;
+  out_counts->assign(slots, 0);
+  if (num_class_ <= 0) {
+    return;
+  }
+  if (cuda_active_class_counts_.Size() < slots) {
+    cuda_active_class_counts_.Resize(slots);
+  }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_active_class_counts_.RawData(), 0,
+                                       slots * sizeof(unsigned long long), 0));  // NOLINT(runtime/int)
+  if (num_data_ > 0 && cuda_raw_label_ != nullptr) {
+    constexpr int kBlock = 256;
+    constexpr int kMaxBlocks = 512;
+    const int num_blocks = std::min(kMaxBlocks, CUDABlockCount(num_data_, kBlock));
+    if (num_class_ <= 256) {
+      CountActiveClassHistSharedKernel_OVA<<<num_blocks, kBlock>>>(
+          cuda_raw_label_, cuda_row_mult, num_data_, num_class_, cuda_active_class_counts_.RawData());
+    } else {
+      CountActiveClassHistGlobalKernel_OVA<<<num_blocks, kBlock>>>(
+          cuda_raw_label_, cuda_row_mult, num_data_, num_class_, cuda_active_class_counts_.RawData());
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  if (nccl_communicator_ != nullptr) {
+    NCCLAllReduce<unsigned long long>(  // NOLINT(runtime/int)
+        cuda_active_class_counts_.RawDataReadOnly(), cuda_active_class_counts_.RawData(),
+        slots, ncclUint64, ncclSum, nccl_communicator_);
+  }
+  std::vector<unsigned long long> host_counts(slots, 0ULL);  // NOLINT(runtime/int)
+  CopyFromCUDADeviceToHost<unsigned long long>(  // NOLINT(runtime/int)
+      host_counts.data(), cuda_active_class_counts_.RawDataReadOnly(), slots, __FILE__, __LINE__);
+  for (size_t i = 0; i < slots; ++i) {
+    (*out_counts)[i] = static_cast<int64_t>(host_counts[i]);
+  }
 }
 
 }  // namespace Falcata

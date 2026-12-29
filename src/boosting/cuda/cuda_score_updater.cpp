@@ -301,19 +301,37 @@ void CUDAScoreUpdater::NesterovUpdateLookahead(const ScoreUpdater& cur_f, const 
   }
 }
 
-double CUDAScoreUpdater::NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const {
+double CUDAScoreUpdater::NesterovGradDot(const ScoreUpdater& prev_f,
+                                         const score_t* gradients,
+                                         const uint8_t* row_mult) const {
   if (!boosting_on_cuda_) {
-    return ScoreUpdater::NesterovGradDot(prev_f, gradients);
+    return ScoreUpdater::NesterovGradDot(prev_f, gradients, row_mult);
   }
   const auto* prev_cuda = dynamic_cast<const CUDAScoreUpdater*>(&prev_f);
   CHECK_NOTNULL(prev_cuda);
   const size_t total_size = cuda_score_.Size();
   CHECK_EQ(prev_cuda->cuda_score_.Size(), total_size);
   CHECK_NOTNULL(gradients);
-  if (total_size == 0) {
+  if (total_size == 0 || (row_mult != nullptr && num_data_ <= 0)) {
     return 0.0;
   }
-  return LaunchNesterovGradDotKernel(cuda_score_.RawData(), prev_cuda->cuda_score_.RawData(), gradients, total_size);
+  return LaunchNesterovGradDotKernel(cuda_score_.RawData(), prev_cuda->cuda_score_.RawData(), gradients,
+                                     row_mult, static_cast<size_t>(num_data_), total_size);
+}
+
+bool CUDAScoreUpdater::DivergenceGradAbsSum(const score_t* gradients,
+                                            const uint8_t* cuda_row_mult,
+                                            size_t total_size,
+                                            double* out_sum,
+                                            size_t* out_count) const {
+  if (!boosting_on_cuda_ || gradients == nullptr || total_size == 0 ||
+      (cuda_row_mult != nullptr && num_data_ <= 0)) {
+    *out_sum = 0.0;
+    *out_count = 0;
+    return true;
+  }
+  return LaunchDivergenceGradAbsSumKernel(gradients, cuda_row_mult, static_cast<size_t>(num_data_),
+                                          total_size, out_sum, out_count);
 }
 
 void CUDAScoreUpdater::ResetToInitScore() {

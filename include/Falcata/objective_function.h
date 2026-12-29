@@ -173,6 +173,18 @@ class ObjectiveFunction {
   virtual void InvalidateConstHessCache() const {}
 
   /*!
+  * \brief Synchronize row-count-derived objective state (such as is_unbalance class weights)
+  *        with the caller's active row_mult (nullptr restores full-dataset weights).
+  *        Optional owner/version tags let objectives skip redundant recomputation when the
+  *        same booster calls again with an unchanged mask, while remaining safe when multiple
+  *        boosters share one ObjectiveFunction instance.
+  */
+  virtual void UpdateRowMult(const uint8_t* /*host_row_mult*/,
+                             const uint8_t* /*cuda_row_mult*/ = nullptr,
+                             const void* /*owner*/ = nullptr,
+                             uint64_t /*version*/ = 0) const {}
+
+  /*!
   * \brief Transactional lifecycle hooks invoked by GBDT for stateful objectives (such as FairGBM
   *        dual Lagrange multipliers): commit staged state when an iteration is kept, discard staged
   *        state when an iteration is rejected, roll back one committed iteration, reset state on

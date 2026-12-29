@@ -148,14 +148,25 @@ void CUDAScoreUpdater::LaunchNesterovLookaheadKernel(const double* cur_f,
 __global__ void NesterovGradDotStage1Kernel(const double* __restrict__ cur_f,
                                             const double* __restrict__ prev_f,
                                             const score_t* __restrict__ gradients,
+                                            const uint8_t* __restrict__ row_mult,
+                                            const size_t num_data,
                                             const size_t total_size,
                                             double* __restrict__ block_out) {
   __shared__ double smem[256];
   double acc = 0.0;
   const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
   const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
-  for (size_t i = idx; i < total_size; i += stride) {
-    acc += static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+  if (row_mult == nullptr) {
+    for (size_t i = idx; i < total_size; i += stride) {
+      acc += static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+    }
+  } else {
+    for (size_t i = idx; i < total_size; i += stride) {
+      const uint8_t m = row_mult[i % num_data];
+      if (m != 0u) {
+        acc += static_cast<double>(m) * static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+      }
+    }
   }
   smem[threadIdx.x] = acc;
   __syncthreads();
@@ -194,8 +205,10 @@ __global__ void NesterovGradDotStage2Kernel(const double* __restrict__ block_in,
 double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
                                                      const double* prev_f,
                                                      const score_t* gradients,
+                                                     const uint8_t* row_mult,
+                                                     const size_t num_data,
                                                      const size_t total_size) const {
-  if (total_size == 0) {
+  if (total_size == 0 || (row_mult != nullptr && num_data == 0)) {
     return 0.0;
   }
   const int threads = 256;
@@ -206,7 +219,7 @@ double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
   if (cuda_dot_out_.Size() < 1u) {
     cuda_dot_out_.Resize(1u);
   }
-  NesterovGradDotStage1Kernel<<<num_blocks, threads>>>(cur_f, prev_f, gradients, total_size,
+  NesterovGradDotStage1Kernel<<<num_blocks, threads>>>(cur_f, prev_f, gradients, row_mult, num_data, total_size,
                                                        cuda_dot_partial_.RawData());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   NesterovGradDotStage2Kernel<<<1, threads>>>(cuda_dot_partial_.RawData(), num_blocks, cuda_dot_out_.RawData());
@@ -214,6 +227,130 @@ double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
   double result = 0.0;
   CopyFromCUDADeviceToHost<double>(&result, cuda_dot_out_.RawData(), 1u, __FILE__, __LINE__);
   return result;
+}
+
+__global__ void DivergenceGradAbsSumStage1Kernel(const score_t* __restrict__ gradients,
+                                                 const uint8_t* __restrict__ row_mult,
+                                                 const size_t num_data,
+                                                 const size_t total_size,
+                                                 double* __restrict__ block_sum_out,
+                                                 unsigned long long* __restrict__ block_cnt_out) {  // NOLINT(runtime/int)
+  __shared__ double s_sum[256];
+  __shared__ unsigned long long s_cnt[256];  // NOLINT(runtime/int)
+  double acc = 0.0;
+  unsigned long long cnt = 0ULL;  // NOLINT(runtime/int)
+  const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+  if (row_mult == nullptr) {
+    for (size_t i = idx; i < total_size; i += stride) {
+      acc += fabs(static_cast<double>(gradients[i]));
+      ++cnt;
+    }
+  } else {
+    for (size_t i = idx; i < total_size; i += stride) {
+      if (row_mult[i % num_data] != 0u) {
+        acc += fabs(static_cast<double>(gradients[i]));
+        ++cnt;
+      }
+    }
+  }
+  s_sum[threadIdx.x] = acc;
+  s_cnt[threadIdx.x] = cnt;
+  __syncthreads();
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+      s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    block_sum_out[blockIdx.x] = s_sum[0];
+    block_cnt_out[blockIdx.x] = s_cnt[0];
+  }
+}
+
+__global__ void DivergenceGradAbsSumStage2Kernel(const double* __restrict__ block_sum_in,
+                                                 const unsigned long long* __restrict__ block_cnt_in,  // NOLINT(runtime/int)
+                                                 const int num_blocks,
+                                                 double* __restrict__ out_sum,
+                                                 unsigned long long* __restrict__ out_cnt) {  // NOLINT(runtime/int)
+  __shared__ double s_sum[256];
+  __shared__ unsigned long long s_cnt[256];  // NOLINT(runtime/int)
+  double acc = 0.0;
+  unsigned long long cnt = 0ULL;  // NOLINT(runtime/int)
+  for (int i = static_cast<int>(threadIdx.x); i < num_blocks; i += 256) {
+    acc += block_sum_in[i];
+    cnt += block_cnt_in[i];
+  }
+  s_sum[threadIdx.x] = acc;
+  s_cnt[threadIdx.x] = cnt;
+  __syncthreads();
+  for (int offset = 128; offset > 0; offset >>= 1) {
+    if (threadIdx.x < offset) {
+      s_sum[threadIdx.x] += s_sum[threadIdx.x + offset];
+      s_cnt[threadIdx.x] += s_cnt[threadIdx.x + offset];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    out_sum[0] = s_sum[0];
+    out_cnt[0] = s_cnt[0];
+  }
+}
+
+bool CUDAScoreUpdater::LaunchDivergenceGradAbsSumKernel(const score_t* gradients,
+                                                        const uint8_t* cuda_row_mult,
+                                                        const size_t num_data,
+                                                        const size_t total_size,
+                                                        double* out_sum,
+                                                        size_t* out_count) const {
+  *out_sum = 0.0;
+  *out_count = 0;
+  if (total_size == 0 || (cuda_row_mult != nullptr && num_data == 0)) {
+    return true;
+  }
+  const int threads = 256;
+  const int num_blocks = static_cast<int>(std::min<size_t>((total_size + threads - 1) / threads, 1024u));
+  if (cuda_dot_partial_.Size() < static_cast<size_t>(num_blocks) &&
+      !cuda_dot_partial_.TryResizeDiscard(static_cast<size_t>(num_blocks))) {
+    return false;
+  }
+  if (cuda_dot_out_.Size() < 1u && !cuda_dot_out_.TryResizeDiscard(1u)) {
+    return false;
+  }
+  if (cuda_div_cnt_partial_.Size() < static_cast<size_t>(num_blocks) &&
+      !cuda_div_cnt_partial_.TryResizeDiscard(static_cast<size_t>(num_blocks))) {
+    return false;
+  }
+  if (cuda_div_cnt_out_.Size() < 1u && !cuda_div_cnt_out_.TryResizeDiscard(1u)) {
+    return false;
+  }
+  DivergenceGradAbsSumStage1Kernel<<<num_blocks, threads>>>(
+      gradients, cuda_row_mult, num_data, total_size,
+      cuda_dot_partial_.RawData(), cuda_div_cnt_partial_.RawData());
+  if (cudaGetLastError() != cudaSuccess) {
+    return false;
+  }
+  DivergenceGradAbsSumStage2Kernel<<<1, threads>>>(
+      cuda_dot_partial_.RawDataReadOnly(), cuda_div_cnt_partial_.RawDataReadOnly(),
+      num_blocks, cuda_dot_out_.RawData(), cuda_div_cnt_out_.RawData());
+  if (cudaGetLastError() != cudaSuccess) {
+    return false;
+  }
+  double host_sum = 0.0;
+  unsigned long long host_cnt = 0ULL;  // NOLINT(runtime/int)
+  if (cudaMemcpy(&host_sum, cuda_dot_out_.RawDataReadOnly(), sizeof(double),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return false;
+  }
+  if (cudaMemcpy(&host_cnt, cuda_div_cnt_out_.RawDataReadOnly(), sizeof(unsigned long long),  // NOLINT(runtime/int)
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    return false;
+  }
+  *out_sum = host_sum;
+  *out_count = static_cast<size_t>(host_cnt);
+  return true;
 }
 
 }  // namespace Falcata

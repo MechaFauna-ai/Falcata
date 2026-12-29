@@ -25,6 +25,108 @@ namespace Falcata {
 static_assert(GET_GRADIENTS_BLOCK_SIZE_BINARY == ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize,
               "grad_minmax_fuse requires 1024-row blocks");
 
+static_assert(sizeof(unsigned long long) == sizeof(uint64_t),  // NOLINT(runtime/int)
+              "NCCL uint64 active-row count reduction requires 64-bit unsigned long long");
+
+__global__ void CountActivePosNegKernel_BinaryLogloss(
+    const label_t* __restrict__ cuda_labels,
+    const uint8_t* __restrict__ cuda_row_mult,
+    const data_size_t num_data,
+    unsigned long long* __restrict__ out_counts) {  // NOLINT(runtime/int)
+  constexpr int kBlock = 256;
+  __shared__ unsigned long long s_pos[kBlock / 32];  // NOLINT(runtime/int)
+  __shared__ unsigned long long s_neg[kBlock / 32];  // NOLINT(runtime/int)
+  unsigned long long loc_pos = 0ULL;  // NOLINT(runtime/int)
+  unsigned long long loc_neg = 0ULL;  // NOLINT(runtime/int)
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  if (cuda_row_mult == nullptr) {
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                       static_cast<int64_t>(threadIdx.x);
+         idx < n64;
+         idx += stride) {
+      if (cuda_labels[static_cast<data_size_t>(idx)] > 0) {
+        ++loc_pos;
+      } else {
+        ++loc_neg;
+      }
+    }
+  } else {
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                       static_cast<int64_t>(threadIdx.x);
+         idx < n64;
+         idx += stride) {
+      const data_size_t i = static_cast<data_size_t>(idx);
+      if (cuda_row_mult[i] == 0u) {
+        continue;
+      }
+      if (cuda_labels[i] > 0) {
+        ++loc_pos;
+      } else {
+        ++loc_neg;
+      }
+    }
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    loc_pos += __shfl_down_sync(0xffffffffu, loc_pos, off);
+    loc_neg += __shfl_down_sync(0xffffffffu, loc_neg, off);
+  }
+  if (lane == 0) {
+    s_pos[warp] = loc_pos;
+    s_neg[warp] = loc_neg;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    constexpr int kWarps = kBlock / 32;
+    unsigned long long vp = (lane < kWarps) ? s_pos[lane] : 0ULL;  // NOLINT(runtime/int)
+    unsigned long long vn = (lane < kWarps) ? s_neg[lane] : 0ULL;  // NOLINT(runtime/int)
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      vp += __shfl_down_sync(0xffffffffu, vp, off);
+      vn += __shfl_down_sync(0xffffffffu, vn, off);
+    }
+    if (lane == 0) {
+      if (vp != 0ULL) {
+        atomicAdd(out_counts, vp);
+      }
+      if (vn != 0ULL) {
+        atomicAdd(out_counts + 1, vn);
+      }
+    }
+  }
+}
+
+void CUDABinaryLogloss::LaunchCountActivePosNegKernel(const uint8_t* cuda_row_mult,
+                                                      int64_t* out_pos,
+                                                      int64_t* out_neg) const {
+  if (cuda_active_counts_.Size() < 2u) {
+    cuda_active_counts_.Resize(2u);
+  }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_active_counts_.RawData(), 0,
+                                       2u * sizeof(unsigned long long), 0));  // NOLINT(runtime/int)
+  if (num_data_ > 0 && cuda_label_ != nullptr) {
+    constexpr int kBlock = 256;
+    constexpr int kMaxBlocks = 512;
+    const int num_blocks = std::min(kMaxBlocks, CUDABlockCount(num_data_, kBlock));
+    CountActivePosNegKernel_BinaryLogloss<<<num_blocks, kBlock>>>(
+        cuda_label_, cuda_row_mult, num_data_, cuda_active_counts_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  if (nccl_communicator_ != nullptr) {
+    NCCLAllReduce<unsigned long long>(  // NOLINT(runtime/int)
+        cuda_active_counts_.RawDataReadOnly(), cuda_active_counts_.RawData(),
+        2u, ncclUint64, ncclSum, nccl_communicator_);
+  }
+  unsigned long long host_counts[2] = {0ULL, 0ULL};  // NOLINT(runtime/int)
+  CopyFromCUDADeviceToHost<unsigned long long>(  // NOLINT(runtime/int)
+      host_counts, cuda_active_counts_.RawDataReadOnly(), 2u, __FILE__, __LINE__);
+  *out_pos = static_cast<int64_t>(host_counts[0]);
+  *out_neg = static_cast<int64_t>(host_counts[1]);
+}
+
 // Exact integer positive count for unweighted binary init score (no superaccumulator needed).
 __global__ void BoostFromScorePosCountKernel_BinaryLogloss(
     const label_t* __restrict__ cuda_labels,

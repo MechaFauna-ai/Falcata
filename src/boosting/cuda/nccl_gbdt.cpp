@@ -563,6 +563,55 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
         });
   }
 
+  // GBDT and DART refit fit leaves and initial scores over all rows (unmasked). Temporarily sync
+  // full-dataset objective weights on coordinator and ranks during non-RF refit, and restore on exit.
+  const bool use_full_row_gbdt_refit =
+      (this->config_->boosting == std::string("gbdt") || this->config_->boosting == std::string("dart"));
+  struct NCCLRefitObjectiveScope {
+    NCCLGBDT<GBDT_T>* self;
+    bool active;
+    bool restore_rank_mask;
+    void RestoreNow() {
+      if (!active) return;
+      active = false;
+      self->in_gbdt_refit_ = false;
+      if (restore_rank_mask) {
+        restore_rank_mask = false;
+        self->nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+            &self->nccl_gbdt_components_,
+            [](NCCLGBDTComponent* thread_data) {
+              thread_data->SyncObjectiveRowMultForRefit(/*use_full_dataset=*/false);
+            });
+      }
+    }
+    ~NCCLRefitObjectiveScope() noexcept {
+      if (!active) return;
+      self->in_gbdt_refit_ = false;
+      try {
+        if (restore_rank_mask) {
+          self->nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+              &self->nccl_gbdt_components_,
+              [](NCCLGBDTComponent* thread_data) {
+                thread_data->SyncObjectiveRowMultForRefit(/*use_full_dataset=*/false);
+              });
+        }
+      } catch (...) {
+        // Never throw during stack unwinding.
+      }
+    }
+  } nccl_refit_obj_scope{this, use_full_row_gbdt_refit, use_full_row_gbdt_refit && nccl_has_row_mult_};
+  if (use_full_row_gbdt_refit) {
+    this->in_gbdt_refit_ = true;
+    this->SyncObjectiveRowMult();
+    if (nccl_has_row_mult_) {
+      nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+          &nccl_gbdt_components_,
+          [](NCCLGBDTComponent* thread_data) {
+            thread_data->SyncObjectiveRowMultForRefit(/*use_full_dataset=*/true);
+          });
+    }
+  }
+
   const int num_iterations = static_cast<int>(this->models_.size() / static_cast<size_t>(this->num_tree_per_iteration_));
   std::vector<double> init_scores(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
   std::vector<bool> rebuild_first_tree(static_cast<size_t>(this->num_tree_per_iteration_), false);
@@ -634,19 +683,19 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
       const bool rebuild_first = (iter == 0 && rebuild_first_tree[static_cast<size_t>(tree_id)]);
       const double init_score = init_scores[static_cast<size_t>(tree_id)];
       const double rf_bias = use_breiman_rf ? 0.0 : this->RefitTreeBias(tree_id);
-      const bool is_const_class_breiman =
-          use_breiman_rf &&
-          (breiman_const_class ||
-           (static_cast<size_t>(tree_id) < this->class_need_train_.size() && !this->class_need_train_[tree_id]));
+      const bool is_const_class_rf =
+          (std::is_same<GBDT_T, RF>::value &&
+           static_cast<size_t>(tree_id) < this->class_need_train_.size() && !this->class_need_train_[tree_id]) ||
+          (use_breiman_rf && breiman_const_class);
       const double const_class_val =
-          (is_const_class_breiman && this->objective_function_ != nullptr)
-              ? this->objective_function_->BoostFromScore(tree_id)
+          (is_const_class_rf && this->objective_function_ != nullptr)
+              ? this->ConstantClassScore(tree_id)
               : 0.0;
 
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
           &nccl_gbdt_components_,
           [tree_leaf_prediction, ncol, model_index, tree_id, old_tree, rebuild_first,
-           init_score, d_decay, shrinkage, fp, use_breiman_rf, is_const_class_breiman,
+           init_score, d_decay, shrinkage, fp, use_breiman_rf, is_const_class_rf,
            const_class_val, rf_bias,
            breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos](NCCLGBDTComponent* thread_data) {
             const data_size_t n_loc = thread_data->num_data_in_gpu();
@@ -678,7 +727,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                 thread_data->train_score_updater()->AddScore(-init_score, tree_id);
               }
             }
-            if (is_const_class_breiman) {
+            if (is_const_class_rf) {
               for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
                 new_tree->SetLeafOutput(leaf, d_decay * old_tree->LeafOutput(leaf) + (1.0 - d_decay) * const_class_val);
               }
@@ -747,6 +796,8 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
           thread_data->ResetRankModelsFromMaster(this->models_, init_start);
         });
   }
+  // Explicitly restore masked rank weights on the success path so any restoration failure propagates.
+  nccl_refit_obj_scope.RestoreNow();
   if (!this->config_->cegb_penalty_feature_coupled.empty() && !this->models_.empty()) {
     SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/false);
   }
@@ -1841,6 +1892,9 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
     nccl_bagging_active_ = false;
     nccl_need_rebag_ = false;
     nccl_has_row_mult_ = false;
+    this->row_mult_version_ = 0;
+    this->divergence_grad_floor_ = 0.0;
+    this->InvalidateConstClassCache();
     nccl_global_bag_cnt_ = 0;
     nccl_grad_batch_remaining_ = 0;
     if (this->config_->boosting == std::string("dart")) {
@@ -1863,7 +1917,37 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
     return;
   }
   this->objective_function_ = objective_function;
+  this->InvalidateConstClassCache();
   this->data_sample_strategy_->UpdateObjectiveFunction(objective_function);
+  if (this->objective_function_ != nullptr) {
+    int prev_dev = -1;
+    int coord_dev = nccl_topology_->master_gpu_device_id();
+    if (this->train_data_ != nullptr && this->train_data_->metadata().cuda_metadata() != nullptr &&
+        this->train_data_->metadata().cuda_metadata()->cuda_label() != nullptr) {
+      cudaPointerAttributes attr;
+      if (cudaPointerGetAttributes(&attr, this->train_data_->metadata().cuda_metadata()->cuda_label()) == cudaSuccess &&
+          attr.device >= 0) {
+        coord_dev = attr.device;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != coord_dev);
+    if (switched) {
+      (void)cudaSetDevice(coord_dev);
+    }
+    try {
+      this->SyncObjectiveRowMult(/*allow_cuda_row_mult=*/true);
+    } catch (...) {
+      if (switched) {
+        (void)cudaSetDevice(prev_dev);
+      }
+      throw;
+    }
+    if (switched) {
+      (void)cudaSetDevice(prev_dev);
+    }
+  }
   if (!this->vector_leaf_mode_ && this->objective_function_ != nullptr &&
       this->objective_function_->SkipEmptyClass()) {
     CHECK_EQ(this->num_tree_per_iteration_, this->num_class_);
@@ -1936,8 +2020,8 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
   if (Network::num_machines() > 1) {
     reset_obj = Network::GlobalSyncUpBySum(reset_obj ? 1.0 : 0.0) > 0.0;
   }
-  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
-      nccl_gbdt_components_,
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+      &nccl_gbdt_components_,
       [is_const_hess, clear_obj, reset_obj, &none_cfg, cfg, global_train, fp](NCCLGBDTComponent* thread_data) {
         if (reset_obj) {
           thread_data->ResetObjective(clear_obj ? &none_cfg : cfg, global_train, fp);
@@ -2041,15 +2125,26 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
       this->data_sample_strategy_->ResetSampleConfig(old_cfg_ptr, false);
     } catch (...) {}
     try {
+      // Worker exceptions in DispatchPerDevice above abort the topology dispatcher, so rollback
+      // must restore rank-local config pointers via RunPerDevice without running NCCL collectives.
       nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
           nccl_gbdt_components_,
           [old_cfg_ptr, global_train, fp, has_obj, prev_const_hess](NCCLGBDTComponent* thread_data) {
             if (has_obj) {
-              thread_data->ResetObjective(old_cfg_ptr, global_train, fp);
+              thread_data->ResetObjective(old_cfg_ptr, global_train, fp, /*sync_nccl_weights=*/false);
             }
             thread_data->ResetConfig(old_cfg_ptr);
             thread_data->ResetIsConstantHessian(prev_const_hess);
           });
+      // If the exception happened before DispatchPerDevice (e.g. ResetSampleConfig threw), the
+      // topology is still healthy; resync rank objective class weights so training can continue safely.
+      if (has_obj && !nccl_topology_->nccl_aborted()) {
+        nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+            &nccl_gbdt_components_,
+            [](NCCLGBDTComponent* thread_data) {
+              thread_data->SyncObjectiveRowMultForRefit(/*use_full_dataset=*/false);
+            });
+      }
     } catch (...) {}
     this->ridge_free_configs_.clear();
     this->config_ = std::move(old_config);
@@ -2226,23 +2321,100 @@ void NCCLGBDT<GBDT_T>::SetRowMult(const uint8_t* row_mult, data_size_t num_data)
     Log::Fatal("row_mult is not supported with pgbm_leaf_variance=true (row multiplicities distort leaf variance)");
   }
   nccl_grad_batch_remaining_ = 0;
-  this->data_sample_strategy_->SetRowMult(row_mult, num_data);
-  if (this->objective_function_ != nullptr) {
-    this->objective_function_->InvalidateConstHessCache();
+  const uint8_t* prev_rm = this->data_sample_strategy_->host_row_mult();
+  const bool mask_changed =
+      ((prev_rm == nullptr) != (row_mult == nullptr)) ||
+      (row_mult != nullptr && num_data > 0 &&
+       std::memcmp(prev_rm, row_mult, static_cast<size_t>(num_data)) != 0);
+  bool active_set_changed = false;
+  if (prev_rm != nullptr || row_mult != nullptr) {
+    for (data_size_t i = 0; i < this->num_data_; ++i) {
+      const bool prev_act = (prev_rm == nullptr) || (prev_rm[i] != 0u);
+      const bool next_act = (row_mult == nullptr) || (row_mult[i] != 0u);
+      if (prev_act != next_act) {
+        active_set_changed = true;
+        break;
+      }
+    }
+  }
+  data_size_t global_active_rows = -1;
+  int8_t global_binary_imbalanced = -1;
+  if (row_mult != nullptr) {
+    global_active_rows = 0;
+    const bool check_bin =
+        (this->config_ != nullptr && this->config_->objective == std::string("binary") &&
+         this->train_data_ != nullptr && this->train_data_->metadata().label() != nullptr);
+    const label_t* labels = check_bin ? this->train_data_->metadata().label() : nullptr;
+    data_size_t pos = 0;
+    for (data_size_t i = 0; i < num_data; ++i) {
+      if (row_mult[i] == 0u) continue;
+      ++global_active_rows;
+      if (labels != nullptr && labels[i] > 0) {
+        ++pos;
+      }
+    }
+    if (labels != nullptr) {
+      const data_size_t minority = std::min(pos, global_active_rows - pos);
+      global_binary_imbalanced =
+          ((minority == 0) || (static_cast<int64_t>(global_active_rows - minority) >= 50LL * minority)) ? 1 : 0;
+    }
+  }
+  {
+    int prev_dev = -1;
+    int coord_dev = nccl_topology_->master_gpu_device_id();
+    if (this->train_data_ != nullptr && this->train_data_->metadata().cuda_metadata() != nullptr &&
+        this->train_data_->metadata().cuda_metadata()->cuda_label() != nullptr) {
+      cudaPointerAttributes attr;
+      if (cudaPointerGetAttributes(&attr, this->train_data_->metadata().cuda_metadata()->cuda_label()) == cudaSuccess &&
+          attr.device >= 0) {
+        coord_dev = attr.device;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != coord_dev);
+    if (switched) {
+      (void)cudaSetDevice(coord_dev);
+    }
+    try {
+      this->data_sample_strategy_->SetRowMult(row_mult, num_data);
+      if (mask_changed) {
+        this->row_mult_version_ = (row_mult != nullptr) ? GBDT::NextRowMultVersion() : 0;
+      } else if (row_mult != nullptr && Network::num_machines() > 1) {
+        this->row_mult_version_ = GBDT::NextRowMultVersion();
+      }
+      if (active_set_changed) {
+        this->divergence_grad_floor_ = 0.0;
+      }
+      if (this->objective_function_ != nullptr) {
+        this->objective_function_->InvalidateConstHessCache();
+        this->SyncObjectiveRowMult(/*allow_cuda_row_mult=*/true);
+      }
+    } catch (...) {
+      if (switched) {
+        (void)cudaSetDevice(prev_dev);
+      }
+      throw;
+    }
+    if (switched) {
+      (void)cudaSetDevice(prev_dev);
+    }
   }
   nccl_has_row_mult_ = (row_mult != nullptr);
   nccl_need_rebag_ = true;
   const bool new_const_hess = this->GetIsConstHessian(this->objective_function_);
   const bool const_hess_changed = (new_const_hess != this->is_constant_hessian_);
+  const bool refresh_quant = (this->config_ != nullptr && this->config_->use_quantized_grad);
   this->is_constant_hessian_ = new_const_hess;
-  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
-      nccl_gbdt_components_,
-      [row_mult, new_const_hess, const_hess_changed](NCCLGBDTComponent* thread_data) {
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+      &nccl_gbdt_components_,
+      [row_mult, global_active_rows, global_binary_imbalanced, new_const_hess, const_hess_changed,
+       refresh_quant](NCCLGBDTComponent* thread_data) {
         const uint8_t* local_ptr =
             (row_mult != nullptr) ? (row_mult + thread_data->data_start_index()) : nullptr;
-        thread_data->SetRowMult(local_ptr);
+        thread_data->SetRowMult(local_ptr, global_active_rows, global_binary_imbalanced);
         thread_data->InvalidateConstHessCache();
-        if (const_hess_changed) {
+        if (const_hess_changed || refresh_quant) {
           thread_data->ResetIsConstantHessian(new_const_hess);
         }
       });
@@ -2304,24 +2476,102 @@ void NCCLGBDT<RF>::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (row_mult != nullptr && this->config_ != nullptr && this->config_->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with row_mult");
   }
-  this->data_sample_strategy_->SetRowMult(row_mult, num_data);
-  if (this->objective_function_ != nullptr) {
-    this->objective_function_->InvalidateConstHessCache();
+  const uint8_t* prev_rm = this->data_sample_strategy_->host_row_mult();
+  const bool mask_changed =
+      ((prev_rm == nullptr) != (row_mult == nullptr)) ||
+      (row_mult != nullptr && num_data > 0 &&
+       std::memcmp(prev_rm, row_mult, static_cast<size_t>(num_data)) != 0);
+  bool active_set_changed = false;
+  if (prev_rm != nullptr || row_mult != nullptr) {
+    for (data_size_t i = 0; i < this->num_data_; ++i) {
+      const bool prev_act = (prev_rm == nullptr) || (prev_rm[i] != 0u);
+      const bool next_act = (row_mult == nullptr) || (row_mult[i] != 0u);
+      if (prev_act != next_act) {
+        active_set_changed = true;
+        break;
+      }
+    }
+  }
+  data_size_t global_active_rows = -1;
+  int8_t global_binary_imbalanced = -1;
+  if (row_mult != nullptr) {
+    global_active_rows = 0;
+    const bool check_bin =
+        (this->config_ != nullptr && this->config_->objective == std::string("binary") &&
+         this->train_data_ != nullptr && this->train_data_->metadata().label() != nullptr);
+    const label_t* labels = check_bin ? this->train_data_->metadata().label() : nullptr;
+    data_size_t pos = 0;
+    for (data_size_t i = 0; i < num_data; ++i) {
+      if (row_mult[i] == 0u) continue;
+      ++global_active_rows;
+      if (labels != nullptr && labels[i] > 0) {
+        ++pos;
+      }
+    }
+    if (labels != nullptr) {
+      const data_size_t minority = std::min(pos, global_active_rows - pos);
+      global_binary_imbalanced =
+          ((minority == 0) || (static_cast<int64_t>(global_active_rows - minority) >= 50LL * minority)) ? 1 : 0;
+    }
+  }
+  {
+    int prev_dev = -1;
+    int coord_dev = nccl_topology_->master_gpu_device_id();
+    if (this->train_data_ != nullptr && this->train_data_->metadata().cuda_metadata() != nullptr &&
+        this->train_data_->metadata().cuda_metadata()->cuda_label() != nullptr) {
+      cudaPointerAttributes attr;
+      if (cudaPointerGetAttributes(&attr, this->train_data_->metadata().cuda_metadata()->cuda_label()) == cudaSuccess &&
+          attr.device >= 0) {
+        coord_dev = attr.device;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    const bool switched = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != coord_dev);
+    if (switched) {
+      (void)cudaSetDevice(coord_dev);
+    }
+    try {
+      this->data_sample_strategy_->SetRowMult(row_mult, num_data);
+      if (mask_changed) {
+        this->row_mult_version_ = (row_mult != nullptr) ? GBDT::NextRowMultVersion() : 0;
+      } else if (row_mult != nullptr && Network::num_machines() > 1) {
+        this->row_mult_version_ = GBDT::NextRowMultVersion();
+      }
+      if (active_set_changed) {
+        this->divergence_grad_floor_ = 0.0;
+      }
+      this->InvalidateConstClassCache();
+      if (this->objective_function_ != nullptr) {
+        this->objective_function_->InvalidateConstHessCache();
+        this->SyncObjectiveRowMult(/*allow_cuda_row_mult=*/true);
+      }
+    } catch (...) {
+      if (switched) {
+        (void)cudaSetDevice(prev_dev);
+      }
+      throw;
+    }
+    if (switched) {
+      (void)cudaSetDevice(prev_dev);
+    }
   }
   nccl_has_row_mult_ = (row_mult != nullptr);
   nccl_need_rebag_ = true;
   nccl_grad_batch_remaining_ = 0;
   const bool new_const_hess = this->GetIsConstHessian(this->objective_function_);
   const bool const_hess_changed = (new_const_hess != this->is_constant_hessian_);
+  const bool refresh_quant = (this->config_ != nullptr && this->config_->use_quantized_grad);
   this->is_constant_hessian_ = new_const_hess;
-  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
-      nccl_gbdt_components_,
-      [row_mult, new_const_hess, const_hess_changed](NCCLGBDTComponent* thread_data) {
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+      &nccl_gbdt_components_,
+      [row_mult, global_active_rows, global_binary_imbalanced, new_const_hess, const_hess_changed,
+       refresh_quant](NCCLGBDTComponent* thread_data) {
         const uint8_t* local_ptr =
             (row_mult != nullptr) ? (row_mult + thread_data->data_start_index()) : nullptr;
-        thread_data->SetRowMult(local_ptr);
+        thread_data->SetRowMult(local_ptr, global_active_rows, global_binary_imbalanced);
         thread_data->InvalidateConstHessCache();
-        if (const_hess_changed) {
+        if (const_hess_changed || refresh_quant) {
           thread_data->ResetIsConstantHessian(new_const_hess);
         }
       });
@@ -3201,8 +3451,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
           nccl_gbdt_components_,
           [&rank_dots, used_snapshot](NCCLGBDTComponent* thread_data) {
             const score_t* raw_g = used_snapshot ? thread_data->nesterov_raw_grad() : thread_data->gradients();
+            const uint8_t* rm = thread_data->has_row_mult() ? thread_data->cuda_row_mult() : nullptr;
             rank_dots[static_cast<size_t>(thread_data->local_gpu_rank())] =
-                thread_data->train_score_updater()->NesterovGradDot(*thread_data->nesterov_f_prev_train(), raw_g);
+                thread_data->train_score_updater()->NesterovGradDot(*thread_data->nesterov_f_prev_train(), raw_g, rm);
           });
       double grad_dot = 0.0;
       if (feature_parallel_) {
@@ -3426,7 +3677,7 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
           nccl_gbdt_components_,
           [](NCCLGBDTComponent* thread_data) { thread_data->clear_new_tree(); });
     } else {
-      const double c_val = this->objective_function_->BoostFromScore(cur_tree_id);
+      const double c_val = this->ConstantClassScore(cur_tree_id);
       std::unique_ptr<Tree> new_tree(new Tree(2, false, false));
       new_tree->AsConstantTree(c_val, this->num_data_);
       this->CheckTreeOutputsAreFinite(new_tree.get(), this->iter_, cur_tree_id);

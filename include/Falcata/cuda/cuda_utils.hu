@@ -32,7 +32,7 @@
 // fatal error if one is ever reached at runtime.
 typedef void* ncclComm_t;
 enum ncclResult_t { ncclSuccess = 0, ncclNoNCCLSupport = 1 };
-enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64, ncclUint8, ncclUint32 };
+enum ncclDataType_t { ncclFloat32, ncclFloat64, ncclInt32, ncclInt64, ncclUint8, ncclUint32, ncclUint64 };
 enum ncclRedOp_t { ncclSum, ncclMin, ncclMax };
 inline const char* ncclGetErrorString(ncclResult_t) {
   return "NCCL support was not compiled in; rebuild with -DUSE_NCCL=ON to use multi-GPU training";

@@ -76,6 +76,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief Under NCCL data-parallel row bagging, record the global in-bag row count across all ranks. */
   void SetNCCLGlobalBagCount(data_size_t global_bag_cnt) { nccl_global_bag_cnt_ = global_bag_cnt; }
 
+  /*! \brief Under NCCL row_mult, record the global active (row_mult > 0) row count and binary extreme-imbalance flag (-1 = unset). */
+  void SetQuantGlobalActiveRows(data_size_t global_active_rows, int8_t global_binary_imbalanced = -1) {
+    quant_global_active_rows_ = global_active_rows;
+    quant_global_binary_imbalanced_ = global_binary_imbalanced;
+  }
+
   void AddPredictionToScore(const Tree* tree, double* out_score) const override;
 
   void RestoreBagOrder() override;
@@ -1644,6 +1650,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   int8_t rare_binary_override_ = -1;
   // Lazy cache of stochastic 50:1 extreme binary imbalance (-1 = unknown, 0 = balanced, 1 = extreme).
   int8_t stochastic_binary_imbalanced_ = -1;
+  data_size_t quant_global_active_rows_ = -1;
+  int8_t quant_global_binary_imbalanced_ = -1;
   bool logged_rare_distributed_ = false;
 
   /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,
