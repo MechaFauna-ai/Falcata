@@ -1170,6 +1170,12 @@ class CUDAHistogramConstructor {
   bool sparse_row_data() const { return cuda_row_data_ != nullptr && cuda_row_data_->is_sparse(); }
   bool has_categorical_feature() const { return has_categorical_feature_; }
 
+  /*! \brief disable fp32 float-atomic histogram storage when missing_value_policy
+   *  uses local imputation (fp32 rounding in empty bins can perturb imputed-bin routing) */
+  void SetMissingValueImputation(const bool enabled) { missing_value_imputation_ = enabled; }
+  bool has_missing_numerical_feature() const { return has_missing_numerical_feature_; }
+  bool nq_fixed_supported() const { return nq_fixed_supported_; }
+
   /*! \brief cuda_plan key forest_count_hist: whether this constructor can run the count construct in place of the
    *  deterministic one (non-quantized dense row data, no large-bin partition, fp64 histograms, one plane, the
    *  shared table fits the device) */
@@ -1552,8 +1558,11 @@ class CUDAHistogramConstructor {
   /*! \brief dataset has categorical features (their find kernel reads hist_t;
    *  disables the fp32 histogram mode) */
   bool has_categorical_feature_ = false;
+  bool has_missing_numerical_feature_ = false;
   /*! \brief non-quantized global histograms stored as float pairs (see hist_fp32()) */
   bool hist_fp32_ = false;
+  /*! \brief true when missing_value_policy != default_direction (requires fp64 histograms) */
+  bool missing_value_imputation_ = false;
   /*! \brief cuda_plan key device_levels: see SetDeviceLevelState */
   const CUDADeviceLevelState* device_level_state_ = nullptr;
   bool device_level_whole_tree_ = false;

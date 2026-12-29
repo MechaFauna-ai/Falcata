@@ -285,6 +285,8 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_histogram_constructor_->SetKeepsLeafHistograms(!GrowsObliviousVectorTrees());
   // levels per tree for cuda_plan key nonquant_hist_cost (the non-quantized construct by measured cost)
   cuda_histogram_constructor_->SetMaxDepth(config_->max_depth);
+  cuda_histogram_constructor_->SetMissingValueImputation(
+      config_->missing_value_policy != std::string("default_direction"));
   if (forest_row_data_source_ != nullptr) {
     // cuda_plan key forest_batched: a slot reads the booster learner's bin matrix (same data, read-only after Init)
     cuda_histogram_constructor_->ShareRowData(forest_row_data_source_->cuda_histogram_constructor_->row_data_shared());
@@ -650,7 +652,9 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
   }
   if (cuda_histogram_constructor_->hist_fp32() &&
       (cuda_best_split_finder_->use_global_memory() ||
-       !config_->forcedsplits_filename.empty())) {
+       !config_->forcedsplits_filename.empty() ||
+       (config_->missing_value_policy != std::string("default_direction") &&
+        cuda_histogram_constructor_->has_missing_numerical_feature()))) {
     cuda_histogram_constructor_->DisableHistFP32();
   }
   if (nccl_communicator_ != nullptr) {
@@ -2162,6 +2166,14 @@ bool CUDASingleGPUTreeLearner::NonquantDeviceTreeShape() const {
   }
   // insufficient shared memory for the fixed-point table: the classic loop's deterministic per-pair kernels
   if (cuda_histogram_constructor_ != nullptr && cuda_histogram_constructor_->NonquantClassicFallback()) {
+    return false;
+  }
+  // If imputation needs double-precision batched shared histograms on a GPU without enough opt-in shared memory,
+  // keep det_batched (double global slab) eligible instead of falling back to float32 shared accumulators.
+  if (cuda_histogram_constructor_ != nullptr &&
+      config_->missing_value_policy != std::string("default_direction") &&
+      cuda_histogram_constructor_->has_missing_numerical_feature() &&
+      !config_->gpu_use_dp && !cuda_histogram_constructor_->nq_fixed_supported()) {
     return false;
   }
   const FalcataPlan& plan = FalcataPlan::Get();

@@ -458,3 +458,229 @@ def test_vector_leaf_multi_target_trains_with_imputation_policy(policy):
         assert bst.feature_importance().sum() > 0
         pred[device] = bst.predict(X)
     np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-4)
+
+
+@cuda_only
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+@pytest.mark.parametrize("plan", ["auto", "auto,nonquant_hist_cost:off"])
+@pytest.mark.parametrize("depth_cfg", [(-1, 31), (2, 4)])
+def test_cuda_fp32_local_imputation_weighted_constant_observed_no_split(policy, plan, depth_cfg):
+    """Regression test for #1448: weighted constant-observed + NaN never splits observed from missing."""
+    max_depth, num_leaves = depth_cfg
+    base_X = np.array([[-1.0], [-1.0], [np.nan], [np.nan]], dtype=np.float32)
+    base_y = np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float32)
+    base_w = np.array([0.4, 0.6, 0.5, 0.5], dtype=np.float32)
+
+    rng = np.random.default_rng(1448)
+    cases = [
+        ("exact_4", base_X, base_y, base_w),
+        ("repeated_8x", np.tile(base_X, (8, 1)), np.tile(base_y, 8), np.tile(base_w, 8)),
+        ("scaled_1e8", base_X, base_y, (base_w.astype(np.float64) * 1e8).astype(np.float32)),
+        (
+            "extreme_weights_512",
+            np.concatenate([np.full((256, 1), -5.0, np.float32), np.full((256, 1), np.nan, np.float32)]),
+            np.concatenate([np.ones(256, np.float32), -np.ones(256, np.float32)]),
+            (10.0 ** rng.uniform(-4.0, 4.0, size=512)).astype(np.float32),
+        ),
+        (
+            "positive_obs_64",
+            np.concatenate([np.full((32, 1), 2.5, np.float32), np.full((32, 1), np.nan, np.float32)]),
+            np.concatenate([np.ones(32, np.float32), -np.ones(32, np.float32)]),
+            rng.uniform(0.1, 10.0, size=64).astype(np.float32),
+        ),
+    ]
+
+    for name, X, y, w in cases:
+        preds = {}
+        for device, precision in (("cpu", "fp64"), ("cuda", "fp64"), ("cuda", "fp32")):
+            p = {
+                "objective": "regression",
+                "device_type": device,
+                "cuda_precision": precision,
+                "quant_mode": "none",
+                "cuda_plan": plan,
+                "missing_value_policy": policy,
+                "boost_from_average": False,
+                "max_depth": max_depth,
+                "num_leaves": num_leaves,
+                "min_data_in_leaf": 1,
+                "min_data_in_bin": 1,
+                "min_sum_hessian_in_leaf": 0,
+                "feature_pre_filter": False,
+                "learning_rate": 1.0,
+                "verbosity": -1,
+            }
+            bst = flc.train(p, flc.Dataset(X, y, weight=w, params=p), 1)
+            tree = bst.dump_model()["tree_info"][0]
+            assert tree["num_leaves"] == 1, (
+                f"{name} {device}/{precision}/{plan}/{policy}/{depth_cfg} split unexpectedly"
+            )
+            assert tree["tree_structure"].get("split_gain") is None
+            preds[(device, precision)] = bst.predict(X)
+        np.testing.assert_allclose(preds[("cuda", "fp32")], preds[("cpu", "fp64")], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(preds[("cuda", "fp64")], preds[("cpu", "fp64")], rtol=1e-5, atol=1e-5)
+
+
+@cuda_only
+def test_cuda_fp32_random_local_imputation_weighted_empty_bin_parity():
+    """Empty default 0.0 bin must not perturb random_local_imputation node_sig or routing under fp32."""
+    X = np.array([[-2.0], [-2.0], [-1.0], [-1.0], [np.nan], [np.nan]], dtype=np.float32)
+    y = np.array([1.0, 1.0, 0.0, 0.0, -1.0, -1.0], dtype=np.float32)
+    w = np.array([0.4, 0.6, 0.4, 0.6, 0.5, 0.5], dtype=np.float32)
+    for seed in range(20):
+        trees = {}
+        preds = {}
+        for device, prec in (("cpu", "fp64"), ("cuda", "fp64"), ("cuda", "fp32")):
+            p = {
+                "objective": "regression",
+                "device_type": device,
+                "cuda_precision": prec,
+                "quant_mode": "none",
+                "cuda_plan": "auto,nonquant_hist_cost:off",
+                "missing_value_policy": "random_local_imputation",
+                "missing_imputation_seed": seed,
+                "boost_from_average": False,
+                "min_data_in_leaf": 1,
+                "min_data_in_bin": 1,
+                "min_sum_hessian_in_leaf": 0,
+                "feature_pre_filter": False,
+                "learning_rate": 1.0,
+                "verbosity": -1,
+            }
+            bst = flc.train(p, flc.Dataset(X, y, weight=w, params=p), 1)
+            trees[(device, prec)] = bst.dump_model()["tree_info"][0]
+            preds[(device, prec)] = bst.predict(X)
+        for key in (("cuda", "fp32"), ("cuda", "fp64")):
+            assert trees[key]["num_leaves"] == trees[("cpu", "fp64")]["num_leaves"]
+            assert trees[key]["tree_structure"].get("default_left") == trees[("cpu", "fp64")]["tree_structure"].get(
+                "default_left"
+            )
+            assert trees[key]["tree_structure"].get("threshold") == trees[("cpu", "fp64")]["tree_structure"].get(
+                "threshold"
+            )
+            np.testing.assert_allclose(preds[key], preds[("cpu", "fp64")], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+def test_local_imputation_preserves_low_hessian_bin_gradients(device, quant_mode):
+    """A saturated binary bin (tiny or zero quantized Hessian, large gradient) must stay in its left child's sum."""
+    if device == "cpu" and quant_mode != "none":
+        pytest.skip("CPU test only exercises non-quantized local imputation")
+    X = np.array([[-2.0], [-1.0], [0.0], [np.nan]], dtype=np.float32)
+    y = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32)
+    init_score = np.array([-28.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    p = {
+        "objective": "binary",
+        "device_type": device,
+        "quant_mode": quant_mode,
+        "missing_value_policy": "local_imputation",
+        "boost_from_average": False,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0.0,
+        "max_delta_step": 0.0,
+        "feature_pre_filter": False,
+        "learning_rate": 1.0,
+        "verbosity": -1,
+    }
+    ds = flc.Dataset(X, y, init_score=init_score, params=p)
+    bst = flc.train(p, ds, 1)
+    tree = bst.dump_model()["tree_info"][0]["tree_structure"]
+    # Bin 0 (x=-2, g=-1, h~7e-13) goes left with bin 1 (x=-1, g=-0.5, h=0.25): left_value ~ 1.5 / 0.25 = 6.0.
+    # Right child has bin 2 (x=0, g=+0.5, h=0.25) and missing (g=+0.5, h=0.25): right_value ~ -1.0 / 0.5 = -2.0.
+    assert tree["left_child"]["leaf_value"] > 4.5, f"left child lost low-Hessian bin gradient: {tree}"
+    assert tree["right_child"]["leaf_value"] < -1.0, f"right child inherited left bin gradient: {tree}"
+
+
+@cuda_only
+def test_cuda_fp32_local_imputation_deep_subtraction_light_child_no_spurious_split():
+    """Histogram subtraction into a light child with constant-observed + NaN feature must not split observed vs NaN."""
+    rng = np.random.default_rng(144802)
+    # Col 0 cleanly separates a heavy child (weight ~1e3) from a light child (weight ~1.0).
+    # Col 1 has constant observed value -1.0 + NaN in the light child with target-correlated missingness.
+    n_heavy, n_light = 200, 32
+    x0 = np.concatenate([np.zeros(n_heavy, np.float32), np.ones(n_light, np.float32)])
+    x1_heavy = rng.choice([-2.0, -1.0, 0.0, 1.0, np.nan], size=n_heavy).astype(np.float32)
+    x1_light = np.tile(np.array([-1.0, -1.0, np.nan, np.nan], np.float32), n_light // 4)
+    X = np.column_stack([x0, np.concatenate([x1_heavy, x1_light])])
+    y = np.concatenate(
+        [
+            np.full(n_heavy, 10.0, np.float32),
+            np.tile(np.array([1.0, 1.0, -1.0, -1.0], np.float32), n_light // 4),
+        ]
+    )
+    w = np.concatenate(
+        [
+            rng.uniform(500.0, 1500.0, size=n_heavy).astype(np.float32),
+            np.tile(np.array([0.4, 0.6, 0.5, 0.5], np.float32), n_light // 4),
+        ]
+    )
+    for prec in ("fp64", "fp32"):
+        p = {
+            "objective": "regression",
+            "device_type": "cuda",
+            "cuda_precision": prec,
+            "quant_mode": "none",
+            "cuda_plan": "auto,nonquant_hist_cost:off",
+            "missing_value_policy": "local_imputation",
+            "max_depth": 2,
+            "num_leaves": 4,
+            "min_data_in_leaf": 1,
+            "min_data_in_bin": 1,
+            "min_sum_hessian_in_leaf": 0.0,
+            "feature_pre_filter": False,
+            "learning_rate": 1.0,
+            "verbosity": -1,
+        }
+        bst = flc.train(p, flc.Dataset(X, y, weight=w, params=p), 1)
+        # Light child (x0 == 1) must have identical predictions for x1=-1.0 and x1=NaN!
+        p_light = bst.predict(X[n_heavy:])
+        np.testing.assert_allclose(p_light, p_light[0], rtol=1e-6, atol=1e-6)
+
+
+@cuda_only
+def test_cuda_fp32_reset_parameter_and_heterogeneous_ensemble_local_imputation():
+    """Toggling missing_value_policy via reset_parameter and heterogeneous CUDA ensembles stays safe under fp32."""
+    X = np.tile(np.array([[-1.0], [-1.0], [np.nan], [np.nan]], np.float32), (4, 1))
+    y = np.tile(np.array([1.0, 1.0, -1.0, -1.0], np.float32), 4)
+    w = np.tile(np.array([0.4, 0.6, 0.5, 0.5], np.float32), 4)
+
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "cuda_precision": "fp32",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_hist_cost:off",
+        "boost_from_average": False,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "feature_pre_filter": False,
+        "learning_rate": 0.5,
+        "verbosity": -1,
+    }
+    # 1. reset_parameter from default_direction -> local_imputation -> default_direction
+    #    must switch histograms safely (no spurious split under local_imputation; splits under default_direction).
+    ds = flc.Dataset(X, y, weight=w, params=base).construct()
+    bst = flc.Booster(params={**base, "missing_value_policy": "default_direction"}, train_set=ds)
+    assert not bst.update()
+    assert bst.dump_model()["tree_info"][0]["num_leaves"] == 2
+    bst.reset_parameter({"missing_value_policy": "local_imputation"})
+    # With zero weighted mean residual and constant observed value, local_imputation cannot split
+    # so update() finishes the round without emitting a spurious 2-leaf tree.
+    assert bst.update()
+    assert len(bst.dump_model()["tree_info"]) == 1
+    bst.reset_parameter({"missing_value_policy": "default_direction"})
+    assert not bst.update()
+    assert bst.dump_model()["tree_info"][1]["num_leaves"] == 2
+
+    # 2. Heterogeneous CUDA Ensemble mixing default_direction and local_imputation under fp32.
+    ens = flc.Ensemble(
+        base,
+        members=flc.Bags(k=2, seeds="shared", base_seed=42),
+        overrides={"missing_value_policy": ["default_direction", "local_imputation"]},
+        num_boost_round=1,
+    ).fit(ds)
+    assert ens.boosters_[0].dump_model()["tree_info"][0]["num_leaves"] == 2
+    assert ens.boosters_[1].dump_model()["tree_info"][0]["num_leaves"] == 1

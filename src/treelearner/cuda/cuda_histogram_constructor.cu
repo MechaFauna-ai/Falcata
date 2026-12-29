@@ -3416,7 +3416,12 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernel(
     }
     return;
   }
-  if (cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE && gpu_use_dp_) {
+  // When missing_value_policy uses imputation on a dataset with missing numerical features,
+  // avoid float32 shared-memory accumulation (which leaves O(1e-7 * total_h) rounding residue
+  // in reconstructed empty bins even when global histograms are fp64). The batched kernels use
+  // dynamic shared memory (NqBatchedSmem), so double fits whenever nq_fixed_supported_ holds.
+  if ((cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE && gpu_use_dp_) ||
+      (missing_value_imputation_ && has_missing_numerical_feature_ && nq_fixed_supported_)) {
     LaunchConstructHistogramBatchedKernelInner<double, DP_SHARED_HIST_SIZE>(pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);
   } else if (cuda_row_data_->shared_hist_size() == SP_SHARED_HIST_SIZE && !gpu_use_dp_) {
     LaunchConstructHistogramBatchedKernelInner<float, SP_SHARED_HIST_SIZE>(pair_descs, num_pairs, max_num_data_in_smaller_leaf, level_smaller_num_data);

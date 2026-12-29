@@ -150,10 +150,13 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
   feature_num_bins_.clear();
   feature_most_freq_bins_.clear();
   has_categorical_feature_ = false;
+  has_missing_numerical_feature_ = false;
   for (int feature_index = 0; feature_index < train_data->num_features(); ++feature_index) {
     const BinMapper* bin_mapper = train_data->FeatureBinMapper(feature_index);
     if (bin_mapper->bin_type() == BinType::CategoricalBin) {
       has_categorical_feature_ = true;
+    } else if (bin_mapper->missing_type() != MissingType::None) {
+      has_missing_numerical_feature_ = true;
     }
     const uint32_t most_freq_bin = bin_mapper->GetMostFreqBin();
     if (most_freq_bin != 0) {
@@ -3657,8 +3660,13 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
     return;
   }
   const FalcataPlan& plan = FalcataPlan::Get();
-  // Float pairs are supported for dense, numerical shared-memory histograms.
+  // Float pairs are supported for dense, numerical shared-memory histograms
+  // without missing_value_policy imputation on missing-valued features (fp32
+  // atomicAdd and histogram subtraction can leave O(1e-7 * total_h) residue in
+  // empty bins, which local_imputation / random_local_imputation can misread as
+  // occupied observed bins).
   const bool fp32_layout = FalcataFP32HistRequested() && !gpu_use_dp_ &&
+    !(missing_value_imputation_ && has_missing_numerical_feature_) &&
     !cuda_row_data_->is_sparse() && cuda_row_data_->NumLargeBinPartition() == 0 && !has_categorical_feature_;
   // On pre-Ampere GPUs (sm < 80, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than
   // 64-bit integer shared atomics (nq_fixed_t) even at full occupancy; pass cc_major into FalcataPlan's
@@ -3718,8 +3726,15 @@ void CUDAHistogramConstructor::ResetConfig(const Config* config) {
   min_data_in_leaf_ = config->min_data_in_leaf;
   feature_fraction_ = config->feature_fraction;
   min_sum_hessian_in_leaf_ = config->min_sum_hessian_in_leaf;
+  const bool new_missing_value_imputation = (config->missing_value_policy != std::string("default_direction"));
+  const bool missing_value_imputation_changed = (new_missing_value_imputation != missing_value_imputation_);
+  missing_value_imputation_ = new_missing_value_imputation;
   ResizeLeafHistograms();
   num_dirty_leaves_ = -1;
+  if (missing_value_imputation_changed && cuda_row_data_ != nullptr) {
+    DecideNonquantHistograms();
+    InitCountConstruct();
+  }
   // (colmajor_direct: the tree learner re-chooses the regime when feature_fraction changed)
 }
 
