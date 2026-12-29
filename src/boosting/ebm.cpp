@@ -34,7 +34,24 @@ constexpr double kProbClampMin = 1e-12;
 constexpr double kProbClampMax = 1.0 - 1e-12;
 constexpr double kHessFloor = 1e-16;
 constexpr double kMinDenom = 1e-30;
-constexpr double kSplitGainEps = 1e-12;
+// Scale-invariant relative tolerances for split gain and early-stopping validation loss:
+// reject floating-point cancellation noise on constant/converged targets while preserving
+// identical learning across arbitrary target scales (e.g. 1e-12 to 1e+8).
+constexpr double kSplitGainRelEps = 1e-12;
+constexpr double kValLossRelTol = 1e-12;
+
+inline bool IsSignificantGain(double gain, double parent_obj, double child_obj) {
+  if (!std::isfinite(gain) || !(gain > 0.0)) return false;
+  const double scale = std::max(std::fabs(parent_obj), std::fabs(child_obj));
+  return gain > kSplitGainRelEps * scale;
+}
+
+inline bool IsValLossImproved(double val_loss, double best_val_loss) {
+  if (!std::isfinite(val_loss)) return false;
+  if (!std::isfinite(best_val_loss)) return true;
+  const double tol = kValLossRelTol * std::fabs(best_val_loss);
+  return val_loss < best_val_loss - tol;
+}
 constexpr int32_t kMaxCudaGridY = 65535;
 
 inline int32_t ResolveNumThreads(int32_t requested) {
@@ -386,7 +403,7 @@ void BuildFeatureBinningsAndMatrix(const float* data_row_major,
                          static_cast<double>(target_inter))
                       : (static_cast<double>(b + 1));
               const bool advance = (total_w > 0.0)
-                                       ? (cum_w >= target_cum - 1e-12 || rem_main < rem_inter)
+                                       ? (cum_w >= target_cum - 1e-12 * total_w || rem_main < rem_inter)
                                        : (((b + 1) * target_inter) >=
                                           ((cur_inter + 1) * valid_main));
               if (advance) {
@@ -726,7 +743,7 @@ void Fit1DTreeFromHistogram(const double* hist_g,
     int32_t best_leaf = -1;
     int32_t best_s = -1;
     int32_t best_miss_mode = 0;
-    double best_gain = kSplitGainEps;
+    double best_gain = 0.0;
     double best_vl = 0.0;
     double best_vr = 0.0;
     double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
@@ -772,9 +789,10 @@ void Fit1DTreeFromHistogram(const double* hist_g,
           if (monotone > 0 && vl > vr) continue;
           if (monotone < 0 && vl < vr) continue;
 
-          const double gain = LeafObjective(gl, hl, l2_reg, vl) +
-                              LeafObjective(gr, hr, l2_reg, vr) - parent_obj;
-          if (std::isfinite(gain) && gain > best_gain) {
+          const double child_obj = LeafObjective(gl, hl, l2_reg, vl) +
+                                   LeafObjective(gr, hr, l2_reg, vr);
+          const double gain = child_obj - parent_obj;
+          if (IsSignificantGain(gain, parent_obj, child_obj) && gain > best_gain) {
             best_gain = gain;
             best_leaf = li;
             best_s = s;
@@ -803,9 +821,10 @@ void Fit1DTreeFromHistogram(const double* hist_g,
           const double vl = ClampVal(-gl / (hl + l2_reg), lf.bound_lo, lf.bound_hi);
           const double vr = -gr / (hr + l2_reg);
           if (std::isfinite(vl) && std::isfinite(vr)) {
-            const double gain = LeafObjective(gl, hl, l2_reg, vl) +
-                                LeafObjective(gr, hr, l2_reg, vr) - parent_obj;
-            if (std::isfinite(gain) && gain > best_gain) {
+            const double child_obj = LeafObjective(gl, hl, l2_reg, vl) +
+                                     LeafObjective(gr, hr, l2_reg, vr);
+            const double gain = child_obj - parent_obj;
+            if (IsSignificantGain(gain, parent_obj, child_obj) && gain > best_gain) {
               best_gain = gain;
               best_leaf = li;
               best_s = lf.hi;
@@ -1003,7 +1022,7 @@ void Fit2DTreeFromHistogram(const double* hist_g,
     int32_t best_axis = -1;  // 0: split along a, 1: split along b, 2: joint 4-quadrant split
     int32_t best_cut_a = -1;
     int32_t best_cut_b = -1;
-    double best_gain = kSplitGainEps;
+    double best_gain = 0.0;
     double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
     int64_t best_cl = 0, best_cr = 0;
     double q_g[4] = {0.0, 0.0, 0.0, 0.0};
@@ -1048,9 +1067,9 @@ void Fit2DTreeFromHistogram(const double* hist_g,
           if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
           if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
-          const double gain = (gl * gl) / (hl + l2_reg) +
-                              (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (std::isfinite(gain) && gain > best_gain) {
+          const double child_obj = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg);
+          const double gain = child_obj - parent_obj;
+          if (IsSignificantGain(gain, parent_obj, child_obj) && gain > best_gain) {
             best_gain = gain; best_leaf = li; best_axis = 0; best_cut_a = a;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
@@ -1089,9 +1108,9 @@ void Fit2DTreeFromHistogram(const double* hist_g,
           if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
           if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
-          const double gain = (gl * gl) / (hl + l2_reg) +
-                              (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (std::isfinite(gain) && gain > best_gain) {
+          const double child_obj = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg);
+          const double gain = child_obj - parent_obj;
+          if (IsSignificantGain(gain, parent_obj, child_obj) && gain > best_gain) {
             best_gain = gain; best_leaf = li; best_axis = 1; best_cut_b = b;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
@@ -1164,11 +1183,12 @@ void Fit2DTreeFromHistogram(const double* hist_g,
                 h_bl + l2_reg <= kMinDenom || h_br + l2_reg <= kMinDenom) {
               continue;
             }
-            const double gain = (g_tl * g_tl) / (h_tl + l2_reg) +
-                                (g_tr * g_tr) / (h_tr + l2_reg) +
-                                (g_bl * g_bl) / (h_bl + l2_reg) +
-                                (g_br * g_br) / (h_br + l2_reg) - parent_obj;
-            if (std::isfinite(gain) && gain > best_gain) {
+            const double child_obj = (g_tl * g_tl) / (h_tl + l2_reg) +
+                                     (g_tr * g_tr) / (h_tr + l2_reg) +
+                                     (g_bl * g_bl) / (h_bl + l2_reg) +
+                                     (g_br * g_br) / (h_br + l2_reg);
+            const double gain = child_obj - parent_obj;
+            if (IsSignificantGain(gain, parent_obj, child_obj) && gain > best_gain) {
               best_gain = gain;
               best_leaf = li;
               best_axis = 2;
@@ -1474,7 +1494,7 @@ void FitEBMMainEffectsCPU(const uint8_t* x_main_col_major,
       if (use_early_stop) {
         double val_loss = 0.0;
         ComputeBagValLoss(config, C, scores.data(), labels, weights, is_train, nrow, &val_loss);
-        if (val_loss < best_val_loss - 1e-12) {
+        if (IsValLossImproved(val_loss, best_val_loss)) {
           best_val_loss = val_loss;
           best_round = round + 1;
           no_improve = 0;
@@ -1621,7 +1641,7 @@ void DetectFastInteractionsCPU(const uint8_t* x_inter_col_major,
                                (g_bl * g_bl) / (h_bl + l2) +
                                (g_br * g_br) / (h_br + l2);
           const double gain = q_obj - base_obj;
-          if (std::isfinite(gain) && gain > best_c_gain) {
+          if (IsSignificantGain(gain, base_obj, q_obj) && gain > best_c_gain) {
             best_c_gain = gain;
           }
         }
@@ -1777,7 +1797,7 @@ void FitEBMInteractionsCPU(const uint8_t* x_main_col_major,
       if (use_early_stop) {
         double val_loss = 0.0;
         ComputeBagValLoss(config, C, scores.data(), labels, weights, is_train, nrow, &val_loss);
-        if (val_loss < best_val_loss - 1e-12) {
+        if (IsValLossImproved(val_loss, best_val_loss)) {
           best_val_loss = val_loss;
           best_round = round + 1;
           no_improve = 0;
@@ -2445,6 +2465,32 @@ void FitEBM(const float* data_row_major,
                                   config, num_threads, &pair_scores);
       }
 
+      // Scale-invariant FAST pair selection floor: rejects residual FP64 roundoff on
+      // perfectly additive regression targets and balanced classification datasets while
+      // remaining invariant across arbitrary regression target scales.
+      double fast_pair_floor = kSplitGainRelEps;
+      if (config.objective == EBMObjective::kRegression) {
+        double sum_w = 0.0;
+        double sum_wy = 0.0;
+        for (int64_t r = 0; r < nrow; ++r) {
+          const double w = (weights != nullptr) ? weights[r] : 1.0;
+          if (w <= 0.0) continue;
+          sum_w += w;
+          sum_wy += w * labels[r];
+        }
+        double sum_w_dy2 = 0.0;
+        if (sum_w > 0.0) {
+          const double mean_y = sum_wy / sum_w;
+          for (int64_t r = 0; r < nrow; ++r) {
+            const double w = (weights != nullptr) ? weights[r] : 1.0;
+            if (w <= 0.0) continue;
+            const double dy = labels[r] - mean_y;
+            sum_w_dy2 += w * dy * dy;
+          }
+        }
+        fast_pair_floor = kSplitGainRelEps * sum_w_dy2;
+      }
+
       std::vector<size_t> order(candidate_pairs.size());
       std::iota(order.begin(), order.end(), size_t{0});
       std::stable_sort(order.begin(), order.end(),
@@ -2454,7 +2500,7 @@ void FitEBM(const float* data_row_major,
       const size_t top_k = std::min<size_t>(order.size(),
                                             static_cast<size_t>(config.max_interactions));
       for (size_t i = 0; i < top_k; ++i) {
-        if (pair_scores[order[i]] > kSplitGainEps) {
+        if (pair_scores[order[i]] > fast_pair_floor && pair_scores[order[i]] > 0.0) {
           selected_pairs.push_back(candidate_pairs[order[i]]);
         }
       }

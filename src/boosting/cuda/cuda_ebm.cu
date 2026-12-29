@@ -26,7 +26,24 @@ namespace {
 
 constexpr double kHessFloor = 1e-16;
 constexpr double kMinDenom = 1e-30;
-constexpr double kSplitGainEps = 1e-12;
+constexpr double kSplitGainRelEps = 1e-12;
+constexpr double kValLossRelTol = 1e-12;
+
+__device__ inline bool DevIsSignificantGain(double gain, double parent_obj, double child_obj,
+                                            double rel_eps) {
+  if (!isfinite(gain) || !(gain > 0.0)) return false;
+  const double pa = fabs(parent_obj);
+  const double ca = fabs(child_obj);
+  const double scale = (pa > ca) ? pa : ca;
+  return gain > rel_eps * scale;
+}
+
+__device__ inline bool DevIsValLossImproved(double val_loss, double best_val_loss) {
+  if (!isfinite(val_loss)) return false;
+  if (!isfinite(best_val_loss)) return true;
+  const double tol = kValLossRelTol * fabs(best_val_loss);
+  return val_loss < best_val_loss - tol;
+}
 constexpr int32_t kBlockThreads = 256;
 constexpr int32_t kPersistThreads = 512;
 constexpr int32_t kEarlyStopCheckInterval = 25;
@@ -183,20 +200,27 @@ bool CanUseFp32Hist(const double* labels,
                     const double* weights,
                     int64_t nrow,
                     EBMObjective obj) {
-  double y_min = labels[0];
-  double y_max = labels[0];
+  bool has_pos = false;
+  double y_min = 0.0;
+  double y_max = 0.0;
   for (int64_t r = 0; r < nrow; ++r) {
     const double w = (weights != nullptr) ? weights[r] : 1.0;
     if (w <= 0.0) continue;
     if (w < 1e-8 || w > 1e8) return false;
     if (obj == EBMObjective::kRegression) {
-      if (labels[r] < y_min) y_min = labels[r];
-      if (labels[r] > y_max) y_max = labels[r];
+      if (!has_pos) {
+        y_min = labels[r];
+        y_max = labels[r];
+        has_pos = true;
+      } else {
+        if (labels[r] < y_min) y_min = labels[r];
+        if (labels[r] > y_max) y_max = labels[r];
+      }
     }
   }
-  if (obj == EBMObjective::kRegression) {
+  if (obj == EBMObjective::kRegression && has_pos) {
     const double span = y_max - y_min;
-    if (!std::isfinite(span) || span > 1e10) return false;
+    if (!std::isfinite(span) || span == 0.0 || span > 1e10 || span < 1e-20) return false;
   }
   return true;
 }
@@ -361,7 +385,7 @@ __global__ void EBMCheckEarlyStopAndSnapshotKernel(const double* val_loss_sum,
         sh_do_copy = 1;
       } else {
         const double vl = val_loss_sum[bag] / w;
-        if (vl < best_val_loss[bag] - 1e-12) {
+        if (DevIsValLossImproved(vl, best_val_loss[bag])) {
           best_val_loss[bag] = vl;
           best_round[bag] = round_1based;
           no_improve[bag] = 0;
@@ -754,7 +778,7 @@ __global__ void EBMFit1DTreeKernel(const double* hist_g,
           int32_t best_leaf = -1;
           int32_t best_s = -1;
           int32_t best_miss_mode = 0;
-          double best_gain = kSplitGainEps;
+          double best_gain = 0.0;
           double best_vl = 0.0, best_vr = 0.0;
           double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
           int64_t best_cl = 0, best_cr = 0;
@@ -797,9 +821,11 @@ __global__ void EBMFit1DTreeKernel(const double* hist_g,
                 if (monotone > 0 && vl > vr) continue;
                 if (monotone < 0 && vl < vr) continue;
 
-                const double gain = DevLeafObj(gl, hl, l2_reg, vl) +
-                                    DevLeafObj(gr, hr, l2_reg, vr) - parent_obj;
-                if (isfinite(gain) && gain > best_gain) {
+                const double child_obj = DevLeafObj(gl, hl, l2_reg, vl) +
+                                         DevLeafObj(gr, hr, l2_reg, vr);
+                const double gain = child_obj - parent_obj;
+                if (DevIsSignificantGain(gain, parent_obj, child_obj, kSplitGainRelEps) &&
+                    gain > best_gain) {
                   best_gain = gain; best_leaf = li; best_s = s; best_miss_mode = mode;
                   best_vl = vl; best_vr = vr;
                   best_gl = gl; best_hl = hl; best_cl = cl;
@@ -822,9 +848,11 @@ __global__ void EBMFit1DTreeKernel(const double* hist_g,
                 const double vl = DevClamp(-gl / (hl + l2_reg), lf.bound_lo, lf.bound_hi);
                 const double vr = -gr / (hr + l2_reg);
                 if (isfinite(vl) && isfinite(vr)) {
-                  const double gain = DevLeafObj(gl, hl, l2_reg, vl) +
-                                      DevLeafObj(gr, hr, l2_reg, vr) - parent_obj;
-                  if (isfinite(gain) && gain > best_gain) {
+                  const double child_obj = DevLeafObj(gl, hl, l2_reg, vl) +
+                                           DevLeafObj(gr, hr, l2_reg, vr);
+                  const double gain = child_obj - parent_obj;
+                  if (DevIsSignificantGain(gain, parent_obj, child_obj, kSplitGainRelEps) &&
+                      gain > best_gain) {
                     best_gain = gain; best_leaf = li; best_s = lf.hi; best_miss_mode = 3;
                     best_vl = vl; best_vr = vr;
                     best_gl = gl; best_hl = hl; best_cl = cl;
@@ -1077,7 +1105,9 @@ __global__ void EBMFastInteractionKernel(const uint8_t* x_inter_col_major,
                              (g_bl * g_bl) / (h_bl + l2_reg) +
                              (g_br * g_br) / (h_br + l2_reg);
         const double gain = q_obj - base_obj;
-        if (isfinite(gain) && gain > local_best) local_best = gain;
+        if (DevIsSignificantGain(gain, base_obj, q_obj, kSplitGainRelEps) && gain > local_best) {
+          local_best = gain;
+        }
       }
     }
 
@@ -1406,12 +1436,13 @@ __device__ int32_t Solve2DTreeDevice(const HistValT* hg,
     *sg = g; *sh = h; *sc = c;
   };
 
+  const double gain_rel_eps = kSplitGainRelEps;
   while (num_leaves < max_leaves) {
     int32_t best_leaf = -1;
     int32_t best_axis = -1;
     int32_t best_cut_a = -1;
     int32_t best_cut_b = -1;
-    double best_gain = kSplitGainEps;
+    double best_gain = 0.0;
     double best_gl = 0.0, best_hl = 0.0, best_gr = 0.0, best_hr = 0.0;
     int64_t best_cl = 0, best_cr = 0;
     double q_g[4] = {0.0, 0.0, 0.0, 0.0};
@@ -1453,9 +1484,9 @@ __device__ int32_t Solve2DTreeDevice(const HistValT* hg,
           if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
           if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
-          const double gain = (gl * gl) / (hl + l2_reg) +
-                              (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (isfinite(gain) && gain > best_gain) {
+          const double child_obj = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg);
+          const double gain = child_obj - parent_obj;
+          if (DevIsSignificantGain(gain, parent_obj, child_obj, gain_rel_eps) && gain > best_gain) {
             best_gain = gain; best_leaf = li; best_axis = 0; best_cut_a = a;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
@@ -1491,9 +1522,9 @@ __device__ int32_t Solve2DTreeDevice(const HistValT* hg,
           if (cl < min_cnt_i64 || cr < min_cnt_i64) continue;
           if (hl < min_hessian_leaf || hr < min_hessian_leaf) continue;
           if (hl + l2_reg <= kMinDenom || hr + l2_reg <= kMinDenom) continue;
-          const double gain = (gl * gl) / (hl + l2_reg) +
-                              (gr * gr) / (hr + l2_reg) - parent_obj;
-          if (isfinite(gain) && gain > best_gain) {
+          const double child_obj = (gl * gl) / (hl + l2_reg) + (gr * gr) / (hr + l2_reg);
+          const double gain = child_obj - parent_obj;
+          if (DevIsSignificantGain(gain, parent_obj, child_obj, gain_rel_eps) && gain > best_gain) {
             best_gain = gain; best_leaf = li; best_axis = 1; best_cut_b = b;
             best_gl = gl; best_hl = hl; best_cl = cl;
             best_gr = gr; best_hr = hr; best_cr = cr;
@@ -1564,11 +1595,12 @@ __device__ int32_t Solve2DTreeDevice(const HistValT* hg,
                 h_bl + l2_reg <= kMinDenom || h_br + l2_reg <= kMinDenom) {
               continue;
             }
-            const double gain = (g_tl * g_tl) / (h_tl + l2_reg) +
-                                (g_tr * g_tr) / (h_tr + l2_reg) +
-                                (g_bl * g_bl) / (h_bl + l2_reg) +
-                                (g_br * g_br) / (h_br + l2_reg) - parent_obj;
-            if (isfinite(gain) && gain > best_gain) {
+            const double child_obj = (g_tl * g_tl) / (h_tl + l2_reg) +
+                                     (g_tr * g_tr) / (h_tr + l2_reg) +
+                                     (g_bl * g_bl) / (h_bl + l2_reg) +
+                                     (g_br * g_br) / (h_br + l2_reg);
+            const double gain = child_obj - parent_obj;
+            if (DevIsSignificantGain(gain, parent_obj, child_obj, gain_rel_eps) && gain > best_gain) {
               best_gain = gain; best_leaf = li; best_axis = 2;
               best_cut_a = ca; best_cut_b = cb;
               q_g[0] = g_tl; q_h[0] = h_tl; q_c[0] = c_tl;
@@ -2152,7 +2184,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void EBMPersistentMainEffectsSc
 
       while (sh_can_split != 0 && sh_num_leaves < max_leaves) {
         if (tid < 256) {
-          double best_g = kSplitGainEps;
+          double best_g = 0.0;
           uint64_t best_k = ~0ULL;
           double best_vl = 0.0;
           double best_vr = 0.0;
@@ -2204,12 +2236,13 @@ __global__ __launch_bounds__(kPersistThreads, 1) void EBMPersistentMainEffectsSc
                   if (!isfinite(vl) || !isfinite(vr)) continue;
                   if (mono > 0 && vl > vr) continue;
                   if (mono < 0 && vl < vr) continue;
-                  const double gain = DevLeafObj(gl, hl, l2_reg, vl) +
-                                      DevLeafObj(gr, hr, l2_reg, vr) - parent_obj;
+                  const double child_obj = DevLeafObj(gl, hl, l2_reg, vl) +
+                                           DevLeafObj(gr, hr, l2_reg, vr);
+                  const double gain = child_obj - parent_obj;
                   const uint64_t key = (static_cast<uint64_t>(li) << 12) |
                                        (static_cast<uint64_t>(tid) << 2) |
                                        static_cast<uint64_t>(mode);
-                  if (isfinite(gain) &&
+                  if (DevIsSignificantGain(gain, parent_obj, child_obj, kSplitGainRelEps) &&
                       (gain > best_g || (gain == best_g && key < best_k && best_k != ~0ULL))) {
                     best_g = gain; best_k = key; best_vl = vl; best_vr = vr;
                   }
@@ -2232,11 +2265,12 @@ __global__ __launch_bounds__(kPersistThreads, 1) void EBMPersistentMainEffectsSc
                   const double vl = DevClamp(-gl / (hl + l2_reg), lf.bound_lo, lf.bound_hi);
                   const double vr = -miss_g / (miss_h + l2_reg);
                   if (isfinite(vl) && isfinite(vr)) {
-                    const double gain = DevLeafObj(gl, hl, l2_reg, vl) +
-                                        DevLeafObj(miss_g, miss_h, l2_reg, vr) - parent_obj;
+                    const double child_obj = DevLeafObj(gl, hl, l2_reg, vl) +
+                                             DevLeafObj(miss_g, miss_h, l2_reg, vr);
+                    const double gain = child_obj - parent_obj;
                     const uint64_t key = (static_cast<uint64_t>(li) << 12) |
                                          (static_cast<uint64_t>(lf.hi) << 2) | 3ULL;
-                    if (isfinite(gain) &&
+                    if (DevIsSignificantGain(gain, parent_obj, child_obj, kSplitGainRelEps) &&
                         (gain > best_g || (gain == best_g && key < best_k && best_k != ~0ULL))) {
                       best_g = gain; best_k = key; best_vl = vl; best_vr = vr;
                     }
@@ -2444,7 +2478,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void EBMPersistentMainEffectsSc
         }
         if (tid == 0) {
           const double vl = sh_vl[0] / sh_val_w_sum;
-          if (vl < sh_best_val_loss - 1e-12) {
+          if (DevIsValLossImproved(vl, sh_best_val_loss)) {
             sh_best_val_loss = vl;
             sh_best_round = round + 1;
             sh_no_improve = 0;
@@ -2753,7 +2787,7 @@ __global__ __launch_bounds__(kPersistThreads, 1) void EBMPersistentInteractionsS
         }
         if (tid == 0) {
           const double vl = sh_vl[0] / sh_val_w_sum;
-          if (vl < sh_best_val_loss - 1e-12) {
+          if (DevIsValLossImproved(vl, sh_best_val_loss)) {
             sh_best_val_loss = vl;
             sh_best_round = round + 1;
             sh_no_improve = 0;
