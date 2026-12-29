@@ -1481,7 +1481,7 @@ def fit_multiclass_temperature_cv(
     }
 
 
-def select_multiclass_ensemble_weights_cv_calibrated(
+def _select_multiclass_weights_or_shares(
     X: Any,
     y: Any,
     *,
@@ -1497,8 +1497,16 @@ def select_multiclass_ensemble_weights_cv_calibrated(
     max_iter: int = 200,
     tol: float = 1e-8,
     num_threads: int = 0,
-) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
-    """Select multiclass ensemble weights with leak-free nested CV temperature calibration."""
+    forest_shares: bool = False,
+    min_rel_softmax_gain: float = -1.0,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool, bool]:
+    """Select weights as :func:`select_multiclass_ensemble_weights_cv_calibrated`, also for blended class shares.
+
+    With ``forest_shares=True``, ``X`` holds the class shares of random forests, and the result describes the better of
+    two formulas out of fold: the softmax, or the blended shares divided by their sum. The last value returned is
+    ``True`` for the shares. The softmax must have a loss that is lower by ``min_rel_softmax_gain`` (relative; negative:
+    the default of ``FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx``).
+    """
     X_arr = np.ascontiguousarray(X, dtype=np.float64)
     if X_arr.ndim != 3 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0 or X_arr.shape[2] < 2:
         raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_arr.shape}")
@@ -1530,8 +1538,9 @@ def select_multiclass_ensemble_weights_cv_calibrated(
     out_cv_loss = ctypes.c_double(0.0)
     out_temp = ctypes.c_double(1.0)
     out_temp_applied = ctypes.c_int(0)
+    out_class_shares = ctypes.c_int(0)
     _safe_call(
-        _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
+        _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
             X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             sw_ptr,
@@ -1550,12 +1559,15 @@ def select_multiclass_ensemble_weights_cv_calibrated(
             ctypes.c_int(int(max_iter)),
             ctypes.c_double(float(tol)),
             ctypes.c_int(int(num_threads)),
+            ctypes.c_int(int(forest_shares)),
+            ctypes.c_double(float(min_rel_softmax_gain)),
             out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             ctypes.byref(out_alpha),
             ctypes.byref(out_cv_loss),
             ctypes.byref(out_temp),
             ctypes.byref(out_temp_applied),
+            ctypes.byref(out_class_shares),
         )
     )
     return (
@@ -1565,7 +1577,44 @@ def select_multiclass_ensemble_weights_cv_calibrated(
         float(out_cv_loss.value),
         float(out_temp.value),
         bool(out_temp_applied.value != 0),
+        bool(out_class_shares.value != 0),
     )
+
+
+def select_multiclass_ensemble_weights_cv_calibrated(
+    X: Any,
+    y: Any,
+    *,
+    sample_weight: Optional[Any] = None,
+    fold_ids: Optional[Any] = None,
+    simplex: bool = False,
+    alphas: Sequence[float] = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0),
+    fit_intercept: bool = True,
+    calibrate_temperature: bool = True,
+    min_temperature: float = 0.25,
+    max_temperature: float = 4.0,
+    min_rel_improve: float = 1e-4,
+    max_iter: int = 200,
+    tol: float = 1e-8,
+    num_threads: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
+    """Select multiclass ensemble weights with leak-free nested CV temperature calibration."""
+    return _select_multiclass_weights_or_shares(
+        X,
+        y,
+        sample_weight=sample_weight,
+        fold_ids=fold_ids,
+        simplex=simplex,
+        alphas=alphas,
+        fit_intercept=fit_intercept,
+        calibrate_temperature=calibrate_temperature,
+        min_temperature=min_temperature,
+        max_temperature=max_temperature,
+        min_rel_improve=min_rel_improve,
+        max_iter=max_iter,
+        tol=tol,
+        num_threads=num_threads,
+    )[:6]
 
 
 def fit_non_negative_ridge(
@@ -1880,6 +1929,7 @@ _EVAL_OOF_METRIC_MAP = {
     "multiclass_logloss": 4,
     "multi_logloss": 4,
     "cross_entropy": 5,
+    "class_share_logloss": 6,
 }
 
 
@@ -1895,7 +1945,8 @@ def eval_oof_loss(
     """Evaluate an OOF prediction vector/matrix loss natively in C++ via ``FLC_EnsembleEvalOOFLoss``.
 
     ``metric="cross_entropy"`` is the binary log loss against soft labels in ``[0, 1]``; every other
-    binary metric treats a label ``> 0`` as positive.
+    binary metric treats a label ``> 0`` as positive. ``metric="class_share_logloss"`` is the multiclass log loss of the
+    raw outputs of random forests, which are clipped at 0 and divided by their sum instead of using a softmax.
     """
     if task not in _EVAL_OOF_TASK_MAP:
         raise ValueError(f"task must be 'regression', 'binary', or 'multiclass', got {task!r}")

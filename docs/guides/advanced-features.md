@@ -46,6 +46,7 @@ where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-cent
 Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objective="multiclass"`) use **unit hessians** so every leaf stores the smoothed empirical class share of its rows instead of `1 / (p_k (1 - p_k))`-scaled softmax Newton steps (which previously let rare classes outweigh common ones by >100×). Predictions are clipped at `0` and normalized to sum to `1` on the GPU.
 
 - Saved models record `class_share` in their objective line.
+- `DiverseEnsemble` with multiclass forests only compares normalized shares with a softmax of the shares out of fold, and its model predicts the better one. See [the ensemble guide](diverse-ensembles-automl.md).
 - `merge_boosters` merges these forests only with each other, unless `forest_shares_as_margins=True`. The class shares are then added to the raw scores of the other members, and the merged model applies a softmax to the sum.
 - Models saved by Falcata 1.2.0 or earlier continue to load and predict with their original softmax semantics, though continuing training or merging across modes is rejected.
 

@@ -3018,10 +3018,220 @@ inline void FitMulticlassNonNegativeLogisticCore(
   }
 }
 
+/*! \brief Log loss of one row of blended class shares, converted as a forest does it: clipped at 0, divided by their sum. */
+inline double ClassShareLogLoss(const double* z, size_t C, size_t y_cls) {
+  double sum = 0.0;
+  for (size_t c = 0; c < C; ++c) sum += std::max(0.0, z[c]);
+  const double p = (sum > 0.0) ? (std::max(0.0, z[y_cls]) / sum) : (1.0 / static_cast<double>(C));
+  return -std::log(std::max(p, 1e-15));
+}
+
+/*!
+ * \brief Fit weights and class intercepts of forests whose blended class shares are normalized:
+ *        ``p_c = max(0, z_c) / sum_k max(0, z_k)`` with ``z = b + sum_m w_m * X_m``, ``w >= 0``, ``b >= 0``.
+ *
+ * Minimizes the mean log loss plus ``alpha / 2 * ||w - 1/M||^2 + max(alpha, 1e-4) / 2 * ||b||^2`` over the rows
+ * [0, skip_start) U [skip_end, n_rows). The common scale of ``w`` and ``b`` does not change ``p``, so every trial point is
+ * rescaled to ``sum(w) = 1``. The intercepts keep a class without any share from getting probability 0. For that they are
+ * fitted with one more row of average weight, in which the forests give no share to the true class, and every class is
+ * equally likely. The Newton steps use the positive semidefinite part of the Hessian, without the terms between ``w``
+ * and ``b``.
+ */
+inline void FitClassShareWeightsCore(
+    const double* X,
+    const int* y_cls,
+    const double* sample_weight,
+    int64_t n_rows,
+    int64_t skip_start,
+    int64_t skip_end,
+    double sum_w,
+    int n_models,
+    int n_classes,
+    double alpha,
+    bool fit_intercept,
+    int max_iter,
+    double tol,
+    int nthreads,
+    const double* init_w,
+    const double* init_b,
+    double* out_weights,
+    double* out_class_intercepts) {
+  const size_t M = static_cast<size_t>(n_models);
+  const size_t C = static_cast<size_t>(n_classes);
+  const size_t row_stride = M * C;
+  const double equal = 1.0 / static_cast<double>(M);
+  const double alpha_b = std::max(alpha, 1e-4);
+  static constexpr double kMinIntercept = 1e-12;
+  auto rescale = [](std::vector<double>* w, std::vector<double>* b) {
+    double sum = 0.0;
+    for (double x : *w) sum += x;
+    if (!(sum > 1e-300) || !std::isfinite(sum)) return false;
+    for (double& x : *w) x /= sum;
+    for (double& x : *b) x = std::max(x / sum, kMinIntercept);
+    return true;
+  };
+  std::vector<double> w(M, equal);
+  std::vector<double> b(fit_intercept ? C : 0, 0.01 / static_cast<double>(C));
+  if (init_w != nullptr) {
+    std::vector<double> w0(init_w, init_w + M), b0(b);
+    if (fit_intercept && init_b != nullptr) std::copy_n(init_b, C, b0.begin());
+    if (rescale(&w0, &b0)) {
+      w.swap(w0);
+      b.swap(b0);
+    }
+  }
+  int64_t used_rows = 0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    used_rows += ((i < skip_start || i >= skip_end) && (sample_weight == nullptr || sample_weight[i] > 0.0)) ? 1 : 0;
+  }
+  const double extra_row = 1.0 / static_cast<double>(std::max<int64_t>(1, used_rows));
+  const int eff_threads = (n_rows >= 2048 && nthreads > 1) ? nthreads : 1;
+  // Sums over fixed blocks of rows, so that the result does not depend on the number of threads.
+  const int n_blocks = static_cast<int>(std::min<int64_t>(64, (n_rows + 1023) / 1024));
+  const size_t grad_w = 1, hess_w = grad_w + M, grad_b = hess_w + M * M, hess_b = grad_b + C, stats = hess_b + C;
+  std::vector<double> block_stats(static_cast<size_t>(n_blocks) * stats);
+  std::vector<double> total(stats);
+
+  // Returns the objective, and puts the derivatives of the mean log loss into ``total``.
+  auto evaluate = [&](const std::vector<double>& cw, const std::vector<double>& cb, bool derivatives) {
+    std::fill(block_stats.begin(), block_stats.end(), 0.0);
+    const int lt = eff_threads;
+    #pragma omp parallel for num_threads(lt) schedule(static) if (lt > 1)
+    for (int blk = 0; blk < n_blocks; ++blk) {
+      double* st = block_stats.data() + static_cast<size_t>(blk) * stats;
+      std::vector<double> z(C), hit(M), share_sum(M);
+      const int64_t end = n_rows * (blk + 1) / n_blocks;
+      for (int64_t i = n_rows * blk / n_blocks; i < end; ++i) {
+        if (i >= skip_start && i < skip_end) continue;
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double* row = X + static_cast<size_t>(i) * row_stride;
+        if (fit_intercept) {
+          std::copy(cb.begin(), cb.end(), z.begin());
+        } else {
+          std::fill(z.begin(), z.end(), 0.0);
+        }
+        for (size_t m = 0; m < M; ++m) {
+          if (cw[m] == 0.0) continue;
+          for (size_t c = 0; c < C; ++c) z[c] += cw[m] * row[m * C + c];
+        }
+        const size_t yc = static_cast<size_t>(y_cls[i]);
+        st[0] += wi * ClassShareLogLoss(z.data(), C, yc);
+        if (!derivatives) continue;
+        double best_share = z[yc];
+        for (size_t m = 0; m < M; ++m) best_share = std::max(best_share, row[m * C + yc]);
+        if (best_share <= 0.0) continue;  // no weights change the clipped loss of this row
+        double sum = 0.0;
+        for (size_t c = 0; c < C; ++c) sum += std::max(0.0, z[c]);
+        const double inv_sum = 1.0 / std::max(sum, 1e-15);
+        const double inv_hit = (z[yc] < 0.0) ? 0.0 : 1.0 / std::max(z[yc], 1e-15);
+        std::fill(share_sum.begin(), share_sum.end(), 0.0);
+        for (size_t c = 0; c < C; ++c) {
+          if (z[c] < 0.0) continue;  // clipped
+          for (size_t m = 0; m < M; ++m) share_sum[m] += row[m * C + c];
+          st[grad_b + c] += wi * inv_sum;
+        }
+        for (size_t m = 0; m < M; ++m) hit[m] = row[m * C + yc] * inv_hit;
+        for (size_t m = 0; m < M; ++m) {
+          st[grad_w + m] += wi * (share_sum[m] * inv_sum - hit[m]);
+          for (size_t m2 = m; m2 < M; ++m2) st[hess_w + m * M + m2] += wi * hit[m] * hit[m2];
+        }
+        st[grad_b + yc] -= wi * inv_hit;
+        st[hess_b + yc] += wi * inv_hit * inv_hit;
+      }
+    }
+    std::fill(total.begin(), total.end(), 0.0);
+    for (int blk = 0; blk < n_blocks; ++blk) {
+      const double* st = block_stats.data() + static_cast<size_t>(blk) * stats;
+      for (size_t k = 0; k < stats; ++k) total[k] += st[k];
+    }
+    for (double& v : total) v /= sum_w;
+    double reg_w = 0.0, reg_b = 0.0;
+    for (double v : cw) reg_w += (v - equal) * (v - equal);
+    double sum_b = 0.0, sum_log_b = 0.0;
+    for (double v : cb) {
+      reg_b += v * v;
+      sum_b += v;
+      sum_log_b += std::log(v);
+    }
+    const double extra_loss = extra_row * (std::log(1.0 + sum_b) - sum_log_b / static_cast<double>(C));
+    return total[0] + 0.5 * alpha * reg_w + 0.5 * alpha_b * reg_b + extra_loss;
+  };
+
+  std::vector<double> dw(M), db(b.size()), reg_grad_b(b.size()), w_try, b_try;
+  for (int it = 0; it < max_iter && (M > 1 || fit_intercept); ++it) {
+    const double cur_obj = evaluate(w, b, true);
+    std::fill(dw.begin(), dw.end(), 0.0);
+    const double sum_b = std::accumulate(b.begin(), b.end(), 0.0);
+    for (size_t c = 0; c < b.size(); ++c) {
+      const double extra_hit = 1.0 / b[c];
+      reg_grad_b[c] = alpha_b * b[c] + extra_row * (1.0 / (1.0 + sum_b) - extra_hit / static_cast<double>(C));
+      const double hess = total[hess_b + c] + alpha_b + extra_row * extra_hit * extra_hit / static_cast<double>(C);
+      db[c] = -(total[grad_b + c] + reg_grad_b[c]) / hess;
+    }
+    if (M > 1) {
+      // derivative of the terms next to the log loss along the common scale, which the rescaling removes
+      double along_scale = 0.0;
+      for (double v : w) along_scale += alpha * (v - equal) * v;
+      for (size_t c = 0; c < b.size(); ++c) along_scale += reg_grad_b[c] * b[c];
+      std::vector<size_t> free_idx;
+      std::vector<double> rhs;
+      for (size_t m = 0; m < M; ++m) {
+        const double g = total[grad_w + m] + alpha * (w[m] - equal) - along_scale;
+        if (w[m] > 0.0 || g < 0.0) {
+          free_idx.push_back(m);
+          rhs.push_back(-g);
+        }
+      }
+      const size_t F = free_idx.size();
+      std::vector<double> Hf(F * F), sol(F);
+      for (size_t r = 0; r < F; ++r) {
+        for (size_t c = r; c < F; ++c) {
+          Hf[r * F + c] = Hf[c * F + r] = total[hess_w + free_idx[r] * M + free_idx[c]];
+        }
+        Hf[r * F + r] += alpha + 1e-6;
+      }
+      if (!SolveCholeskySPD(Hf, F, rhs, &sol)) {
+        for (size_t r = 0; r < F; ++r) sol[r] = rhs[r] / Hf[r * F + r];
+      }
+      for (size_t r = 0; r < F; ++r) dw[free_idx[r]] = sol[r];
+    }
+    bool accepted = false;
+    double step = 1.0;
+    for (int ls = 0; ls < 25 && !accepted; ++ls, step *= 0.5) {
+      w_try = w;
+      b_try = b;
+      for (size_t m = 0; m < M; ++m) w_try[m] = std::max(0.0, w[m] + step * dw[m]);
+      if (*std::max_element(w_try.begin(), w_try.end()) <= 0.0) w_try = w;  // the intercepts can still improve
+      for (size_t c = 0; c < b.size(); ++c) b_try[c] = std::max(0.1 * b[c], b[c] + step * db[c]);
+      accepted = rescale(&w_try, &b_try) && evaluate(w_try, b_try, false) < cur_obj;
+    }
+    if (!accepted) break;
+    double max_delta = 0.0;
+    for (size_t m = 0; m < M; ++m) max_delta = std::max(max_delta, std::fabs(w_try[m] - w[m]));
+    for (size_t c = 0; c < b.size(); ++c) max_delta = std::max(max_delta, std::fabs(b_try[c] - b[c]));
+    w.swap(w_try);
+    b.swap(b_try);
+    if (max_delta <= tol) break;
+  }
+  for (double& v : w) {
+    if (v < 1e-6) v = 0.0;
+  }
+  rescale(&w, &b);
+  std::copy(w.begin(), w.end(), out_weights);
+  if (out_class_intercepts != nullptr) {
+    std::fill_n(out_class_intercepts, C, 0.0);
+    std::copy(b.begin(), b.end(), out_class_intercepts);
+  }
+}
+
 }  // namespace detail
 
 /*!
  * \brief Native OpenMP C++ CV multiclass softmax ensemble selector over (N, M, C) raw OOF logits.
+ *
+ * With ``class_shares`` the columns are class shares of forests. The probabilities are then the blended shares divided
+ * by their sum instead of a softmax. The weights then sum to 1, and the intercepts are not negative.
  */
 inline void SelectMulticlassEnsembleWeightsCV(
     const double* X,
@@ -3042,7 +3252,8 @@ inline void SelectMulticlassEnsembleWeightsCV(
     double* out_class_intercepts,
     double* out_best_alpha,
     double* out_cv_loss,
-    double* out_oof_logits = nullptr) {
+    double* out_oof_logits = nullptr,
+    bool class_shares = false) {
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(alphas);
@@ -3165,12 +3376,20 @@ inline void SelectMulticlassEnsembleWeightsCV(
         bool has_warm = false;
         for (int ord = 0; ord < num_alphas; ++ord) {
           const int ai = alpha_order[static_cast<size_t>(ord)];
-          detail::FitMulticlassNonNegativeLogisticCore(
-              X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
-              n_rows, v_start, v_end, tr_w, n_models, n_classes, alphas[ai], fit_intercept, simplex,
-              eff_max_iter, eff_tol, /*nthreads=*/1,
-              has_warm ? w_cur.data() : nullptr, has_warm ? b_cur.data() : nullptr,
-              w_cur.data(), b_cur.data());
+          if (class_shares) {
+            detail::FitClassShareWeightsCore(
+                X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+                n_rows, v_start, v_end, tr_w, n_models, n_classes, alphas[ai], fit_intercept, eff_max_iter, eff_tol,
+                /*nthreads=*/1, has_warm ? w_cur.data() : nullptr, has_warm ? b_cur.data() : nullptr,
+                w_cur.data(), b_cur.data());
+          } else {
+            detail::FitMulticlassNonNegativeLogisticCore(
+                X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+                n_rows, v_start, v_end, tr_w, n_models, n_classes, alphas[ai], fit_intercept, simplex,
+                eff_max_iter, eff_tol, /*nthreads=*/1,
+                has_warm ? w_cur.data() : nullptr, has_warm ? b_cur.data() : nullptr,
+                w_cur.data(), b_cur.data());
+          }
           has_warm = true;
           std::copy_n(w_cur.data(), M,
                       saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)) * M);
@@ -3190,10 +3409,14 @@ inline void SelectMulticlassEnsembleWeightsCV(
               z[c] = acc;
               if (acc > max_z) max_z = acc;
             }
+            sw += wi;
+            if (class_shares) {
+              sl += wi * detail::ClassShareLogLoss(z.data(), C, static_cast<size_t>(y_grp[static_cast<size_t>(p)]));
+              continue;
+            }
             double sum_exp = 0.0;
             for (size_t c = 0; c < C; ++c) sum_exp += std::exp(z[c] - max_z);
             sl += wi * ((max_z - z[static_cast<size_t>(y_grp[static_cast<size_t>(p)])]) + std::log(sum_exp));
-            sw += wi;
           }
           fold_alpha_loss[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sl;
           fold_alpha_w[fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)] = sw;
@@ -3235,11 +3458,18 @@ inline void SelectMulticlassEnsembleWeightsCV(
         for (size_t c = 0; c < C; ++c) warm_b[c] += sb_src[c] * inv_solved;
       }
       std::vector<double> cb_final(C, 0.0);
-      detail::FitMulticlassNonNegativeLogisticCore(
-          X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
-          n_rows, 0, 0, total_w, n_models, n_classes, chosen_alpha, fit_intercept, simplex,
-          eff_max_iter, eff_tol, nthreads, warm_w.data(), warm_b.data(),
-          out_weights, fit_intercept ? cb_final.data() : nullptr);
+      if (class_shares) {
+        detail::FitClassShareWeightsCore(
+            X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+            n_rows, 0, 0, total_w, n_models, n_classes, chosen_alpha, fit_intercept, eff_max_iter, eff_tol, nthreads,
+            warm_w.data(), warm_b.data(), out_weights, cb_final.data());
+      } else {
+        detail::FitMulticlassNonNegativeLogisticCore(
+            X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
+            n_rows, 0, 0, total_w, n_models, n_classes, chosen_alpha, fit_intercept, simplex,
+            eff_max_iter, eff_tol, nthreads, warm_w.data(), warm_b.data(),
+            out_weights, fit_intercept ? cb_final.data() : nullptr);
+      }
       if (out_class_intercepts != nullptr) {
         std::copy_n(cb_final.data(), C, out_class_intercepts);
       }
@@ -3270,10 +3500,17 @@ inline void SelectMulticlassEnsembleWeightsCV(
 
   if (!final_solved) {
     std::vector<double> cb_local(C, 0.0);
-    detail::FitMulticlassNonNegativeLogisticCore(
-        X, y_cls.data(), sample_weight, n_rows, 0, 0, total_w, n_models, n_classes,
-        chosen_alpha, fit_intercept, simplex, eff_max_iter, eff_tol, nthreads,
-        nullptr, nullptr, out_weights, fit_intercept ? cb_local.data() : nullptr);
+    if (class_shares) {
+      detail::FitClassShareWeightsCore(
+          X, y_cls.data(), sample_weight, n_rows, 0, 0, total_w, n_models, n_classes,
+          chosen_alpha, fit_intercept, eff_max_iter, eff_tol, nthreads, nullptr, nullptr, out_weights,
+          cb_local.data());
+    } else {
+      detail::FitMulticlassNonNegativeLogisticCore(
+          X, y_cls.data(), sample_weight, n_rows, 0, 0, total_w, n_models, n_classes,
+          chosen_alpha, fit_intercept, simplex, eff_max_iter, eff_tol, nthreads,
+          nullptr, nullptr, out_weights, fit_intercept ? cb_local.data() : nullptr);
+    }
     if (out_class_intercepts != nullptr) {
       std::copy_n(cb_local.data(), C, out_class_intercepts);
     }
@@ -3293,6 +3530,10 @@ inline void SelectMulticlassEnsembleWeightsCV(
           out_oof_logits[static_cast<size_t>(i) * C + c] = acc;
         }
         if (acc > max_z) max_z = acc;
+      }
+      if (class_shares) {
+        sl += wi * detail::ClassShareLogLoss(z.data(), C, static_cast<size_t>(y_cls[static_cast<size_t>(i)]));
+        continue;
       }
       double sum_exp = 0.0;
       for (size_t c = 0; c < C; ++c) sum_exp += std::exp(z[c] - max_z);
@@ -3771,6 +4012,82 @@ inline void SelectMulticlassEnsembleWeightsCVCalibrated(
 }
 
 /*!
+ * \brief Select the weights of a multiclass ensemble of forests, and how it makes probabilities from the blended shares.
+ *
+ * Fits two formulas and keeps the one with the lower CV log loss:
+ *   softmax:      softmax(class_intercepts + sum_m w_m * X_m), as ``SelectMulticlassEnsembleWeightsCVCalibrated``
+ *   class shares: class_intercepts + sum_m w_m * X_m, clipped at 0 and divided by its sum over the classes, with
+ *                 sum(w) = 1 and class_intercepts >= 0
+ * Softmax must be better by ``min_rel_softmax_gain``. Without two usable folds nothing can be compared out of fold, and
+ * the class shares are used.
+ */
+inline void SelectMulticlassForestWeightsCV(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    bool simplex,
+    const double* alphas,
+    int num_alphas,
+    bool fit_intercept,
+    bool calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    double min_rel_softmax_gain,
+    int max_iter,
+    double tol,
+    int num_threads,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied,
+    int* out_class_shares) {
+  double fold_w[256] = {0.0};
+  if (fold_ids != nullptr) {
+    for (int64_t i = 0; i < n_rows; ++i) fold_w[fold_ids[i]] += (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+  }
+  const bool has_cv = std::count_if(fold_w, fold_w + 256, [](double fw) { return fw > 0.0; }) >= 2;
+  double share_alpha = 0.0;
+  double share_loss = 0.0;
+  // also checks the arguments
+  SelectMulticlassEnsembleWeightsCV(
+      X, y, sample_weight, has_cv ? fold_ids : nullptr, n_rows, n_models, n_classes, simplex, alphas, num_alphas, fit_intercept,
+      max_iter, tol, num_threads, out_weights, out_class_intercepts, &share_alpha, &share_loss, nullptr, /*class_shares=*/true);
+
+  if (has_cv) {
+    std::vector<double> w(static_cast<size_t>(n_models));
+    std::vector<double> b(static_cast<size_t>(n_classes));
+    double alpha = 0.0, loss = 0.0, temperature = 1.0;
+    int temp_applied = 0;
+    SelectMulticlassEnsembleWeightsCVCalibrated(
+        X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex, alphas, num_alphas, fit_intercept,
+        calibrate_temperature, min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+        w.data(), b.data(), &alpha, &loss, &temperature, &temp_applied);
+    if (loss < share_loss * (1.0 - min_rel_softmax_gain)) {
+      std::copy(w.begin(), w.end(), out_weights);
+      if (out_class_intercepts != nullptr) std::copy(b.begin(), b.end(), out_class_intercepts);
+      if (out_best_alpha != nullptr) *out_best_alpha = alpha;
+      if (out_cv_loss != nullptr) *out_cv_loss = loss;
+      if (out_temperature != nullptr) *out_temperature = temperature;
+      if (out_temp_applied != nullptr) *out_temp_applied = temp_applied;
+      *out_class_shares = 0;
+      return;
+    }
+  }
+  if (out_best_alpha != nullptr) *out_best_alpha = share_alpha;
+  if (out_cv_loss != nullptr) *out_cv_loss = share_loss;
+  if (out_temperature != nullptr) *out_temperature = 1.0;
+  if (out_temp_applied != nullptr) *out_temp_applied = 0;
+  *out_class_shares = 1;
+}
+
+/*!
  * \brief Native OpenMP C++ Stage-1 OOF loss evaluator across all M candidate families.
  *
  * metric_kind:
@@ -3779,6 +4096,7 @@ inline void SelectMulticlassEnsembleWeightsCVCalibrated(
  *   2 = binary 1.0 - ROC-AUC (exact tie-aware)
  *   3 = binary 1.0 - PR-AUC / Average Precision (exact tie-aware)
  *   4 = multiclass raw-logit logloss (X shape (n_rows, n_models, n_classes))
+ *   6 = multiclass logloss of normalized class shares (same shape)
  */
 inline void ScoreStage1OOF(const double* oof,
                            const double* y,
@@ -3796,18 +4114,20 @@ inline void ScoreStage1OOF(const double* oof,
   if (n_rows <= 0 || n_models <= 0) {
     Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid dims n_rows=%" PRId64 ", n_models=%d", n_rows, n_models);
   }
-  if (metric_kind < 0 || metric_kind > 5) {
-    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid metric_kind=%d (expected 0..5)", metric_kind);
+  const bool is_multiclass = metric_kind == 4 || metric_kind == 6;
+  if (metric_kind < 0 || metric_kind > 6) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid metric_kind=%d (expected 0..6)", metric_kind);
   }
-  if (metric_kind == 4 && n_classes < 2) {
-    Log::Fatal("FLC_EnsembleScoreStage1OOF: multiclass metric_kind=4 requires n_classes >= 2, got %d", n_classes);
+  if (is_multiclass && n_classes < 2) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: multiclass metric_kind=%d requires n_classes >= 2, got %d", metric_kind,
+               n_classes);
   }
   if (!std::isfinite(sigmoid) || !(sigmoid > 0.0)) {
     Log::Fatal("FLC_EnsembleScoreStage1OOF: sigmoid (%g) must be finite and > 0", sigmoid);
   }
   double total_w = 0.0;
   std::vector<int> y_cls;
-  if (metric_kind == 4) y_cls.resize(static_cast<size_t>(n_rows), 0);
+  if (is_multiclass) y_cls.resize(static_cast<size_t>(n_rows), 0);
   for (int64_t i = 0; i < n_rows; ++i) {
     if (!std::isfinite(y[i])) {
       Log::Fatal("FLC_EnsembleScoreStage1OOF: non-finite y[%" PRId64 "]", i);
@@ -3820,7 +4140,7 @@ inline void ScoreStage1OOF(const double* oof,
     if (metric_kind == 5 && (y[i] < 0.0 || y[i] > 1.0)) {
       Log::Fatal("FLC_EnsembleScoreStage1OOF: soft label y[%" PRId64 "]=%g must be in [0, 1]", i, y[i]);
     }
-    if (metric_kind == 4) {
+    if (is_multiclass) {
       const double yv = y[i];
       if (yv < -1e-6 || yv > static_cast<double>(n_classes - 1) + 1e-6 || std::fabs(yv - std::round(yv)) > 1e-6) {
         Log::Fatal("FLC_EnsembleScoreStage1OOF: y[%" PRId64 "]=%g must be an integer in [0, %d)", i, yv, n_classes);
@@ -3833,7 +4153,7 @@ inline void ScoreStage1OOF(const double* oof,
   }
 
   const size_t M = static_cast<size_t>(n_models);
-  const size_t C = (metric_kind == 4) ? static_cast<size_t>(n_classes) : size_t{1};
+  const size_t C = is_multiclass ? static_cast<size_t>(n_classes) : size_t{1};
   const int nthreads = std::min<int>(detail::EffectiveSelectorThreads(num_threads), n_models);
 
   OMP_INIT_EX();
@@ -3841,7 +4161,7 @@ inline void ScoreStage1OOF(const double* oof,
   for (int m = 0; m < n_models; ++m) {
     OMP_LOOP_EX_BEGIN();
     const size_t ms = static_cast<size_t>(m);
-    if (metric_kind == 4) {
+    if (is_multiclass) {
       double loss_sum = 0.0;
       bool ok = true;
       for (int64_t i = 0; i < n_rows; ++i) {
@@ -3861,6 +4181,10 @@ inline void ScoreStage1OOF(const double* oof,
           if (row[c] > z_max) z_max = row[c];
         }
         if (!ok) break;
+        if (metric_kind == 6) {
+          loss_sum += wi * detail::ClassShareLogLoss(row, C, static_cast<size_t>(y_cls[static_cast<size_t>(i)]));
+          continue;
+        }
         double sum_exp = 0.0;
         for (size_t c = 0; c < C; ++c) {
           const double dc = row[c] - z_max;
@@ -4136,7 +4460,7 @@ inline void RankNormalizeCols(const double* X,
  * task_kind:
  *   0 = regression (requires metric_kind == 0, is_prob == 0)
  *   1 = binary     (requires metric_kind in {1, 2, 3, 5})
- *   2 = multiclass (requires metric_kind == 4, num_classes >= 2, is_prob == 0)
+ *   2 = multiclass (requires metric_kind in {4, 6}, num_classes >= 2, is_prob == 0)
  *
  * metric_kind:
  *   0 = regression RMSE
@@ -4145,6 +4469,7 @@ inline void RankNormalizeCols(const double* X,
  *   3 = binary 1.0 - PR-AUC / Average Precision (exact tie-aware)
  *   4 = multiclass raw-logit logloss (row-wise log-sum-exp over (n_rows, num_classes))
  *   5 = binary logloss against soft labels in [0, 1] (raw logit or probability, as for 1)
+ *   6 = multiclass logloss of class shares: clipped at 0 and divided by their sum over the classes
  *
  * Any non-finite element in ``preds`` (including on zero-weight rows) yields ``+inf`` in ``*out_loss``.
  */
@@ -4184,8 +4509,8 @@ inline void EvalOOFLoss(const double* preds,
                  metric_kind);
     }
   } else {
-    if (metric_kind != 4) {
-      Log::Fatal("FLC_EnsembleEvalOOFLoss: multiclass task_kind=2 requires metric_kind=4, got %d", metric_kind);
+    if (metric_kind != 4 && metric_kind != 6) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: multiclass task_kind=2 requires metric_kind in {4, 6}, got %d", metric_kind);
     }
     if (is_prob != 0) {
       Log::Fatal("FLC_EnsembleEvalOOFLoss: is_prob=1 is only valid for binary task_kind=1");
@@ -4201,7 +4526,7 @@ inline void EvalOOFLoss(const double* preds,
 
   double total_w = 0.0;
   std::vector<int> y_cls;
-  if (metric_kind == 4) {
+  if (task_kind == 2) {
     y_cls.resize(static_cast<size_t>(n_rows), 0);
   }
   for (int64_t i = 0; i < n_rows; ++i) {
@@ -4216,7 +4541,7 @@ inline void EvalOOFLoss(const double* preds,
     if (metric_kind == 5 && (y[i] < 0.0 || y[i] > 1.0)) {
       Log::Fatal("FLC_EnsembleEvalOOFLoss: soft label y[%" PRId64 "]=%g must be in [0, 1]", i, y[i]);
     }
-    if (metric_kind == 4) {
+    if (task_kind == 2) {
       const double yv = y[i];
       if (yv < -1e-6 || yv > static_cast<double>(num_classes - 1) + 1e-6 ||
           std::fabs(yv - std::round(yv)) > 1e-6) {
@@ -4297,7 +4622,7 @@ inline void EvalOOFLoss(const double* preds,
     return;
   }
 
-  // metric_kind == 4: multiclass raw-logit logloss
+  // metric_kind == 4: multiclass raw-logit logloss, 6: logloss of normalized class shares
   const size_t C = static_cast<size_t>(num_classes);
   double ll = 0.0;
   for (int64_t i = 0; i < n_rows; ++i) {
@@ -4316,6 +4641,10 @@ inline void EvalOOFLoss(const double* preds,
     }
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
     if (wi == 0.0) continue;
+    if (metric_kind == 6) {
+      ll += wi * detail::ClassShareLogLoss(row, C, static_cast<size_t>(y_cls[static_cast<size_t>(i)]));
+      continue;
+    }
     double sum_exp = 0.0;
     for (size_t c = 0; c < C; ++c) {
       const double dc = row[c] - z_max;

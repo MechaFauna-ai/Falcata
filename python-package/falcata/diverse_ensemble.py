@@ -38,6 +38,7 @@ from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
 from .engine import train as _train_booster
 from .ensemble import (
     _FOCAL_OBJECTIVES,
+    _MULTICLASS_OBJECTIVES,
     _VALID_METRIC_BINARY_AP,
     _VALID_METRIC_BINARY_FOCAL,
     _VALID_METRIC_BINARY_FOCAL_CALIBRATED,
@@ -46,6 +47,7 @@ from .ensemble import (
     _VALID_METRIC_CROSS_ENTROPY,
     _VALID_METRIC_L2,
     GroupKFold,
+    _select_multiclass_weights_or_shares,
     _stable_sigmoid,
     _validate_fold_ids_uint8,
     _validate_time_limit_sec,
@@ -54,7 +56,6 @@ from .ensemble import (
     optimize_binary_threshold,
     rank_normalize_cols,
     select_and_merge_ensemble,
-    select_multiclass_ensemble_weights_cv_calibrated,
 )
 from .feature_pool import FeaturePool, parse_datetime_column_native
 from .imbalance import (
@@ -319,10 +320,12 @@ def _eval_oof_loss(
     *,
     task: str,
     space: str,
+    metric: Optional[str] = None,
     sample_weight: Optional[np.ndarray] = None,
     soft_labels: bool = False,
 ) -> float:
-    metric = "cross_entropy" if soft_labels else None
+    if soft_labels:
+        metric = "cross_entropy"
     return eval_oof_loss(pred, y, task=task, space=space, metric=metric, sample_weight=sample_weight)
 
 
@@ -834,6 +837,13 @@ def _parse_bool_param(val: Any) -> bool:
     if isinstance(val, str):
         return val.strip().lower() in ("1", "true", "yes", "on")
     return bool(val)
+
+
+def _is_multiclass_forest_spec(spec: ModelSpec, base_params: Dict[str, Any]) -> bool:
+    """Whether the raw outputs of a family are the class shares of a random forest."""
+    own = {k: v for k, v in _canonicalize_params(spec.params).items() if v is not None}
+    objective = {**_canonicalize_params(base_params), **own}.get("objective", "multiclass")
+    return str(objective).strip().lower() in _MULTICLASS_OBJECTIVES and _resolve_boosting_kind(base_params, own) == "rf"
 
 
 def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
@@ -2531,6 +2541,9 @@ class DiverseEnsemble:
         self._l2_neural_entries: List[Tuple[int, List[NeuralTabularModel]]] = []
         self.multiclass_temperature_: float = 1.0
         self.multiclass_temperature_applied_: bool = False
+        # "softmax" or "class_shares" (random forests only): how the selection turns raw scores into probabilities
+        # how the selector made probabilities from the blend: "softmax" or, for forests only, maybe "class_shares"
+        self.multiclass_output_: Optional[str] = None
         self.n_repeats_: int = 1
         self.repeated_cv_mode_: str = "single"
         self.repeated_fold_ids_: Optional[np.ndarray] = None
@@ -4728,7 +4741,12 @@ class DiverseEnsemble:
             s1_use_fm = self.task == "multiclass"
             s1_nc = self.num_class_ if s1_use_fm else 1
             if s1_use_fm:
-                s1_metric_kind = 4
+                only_forests = (
+                    self.rff_kernel is not True
+                    and self.neural_tabular is not True
+                    and all(_is_multiclass_forest_spec(sp, base_params) for sp in self.specs_)
+                )
+                s1_metric_kind = 6 if only_forests else 4
             elif self._soft_labels:
                 s1_metric_kind = 5
             elif self.task == "regression":
@@ -5910,10 +5928,11 @@ class DiverseEnsemble:
 
         self.oof_raw_ = oof_raw
         oof_eval = self._regression_selection_oof() if self.task == "regression" else oof_raw
+        mc_metric = "class_share_logloss" if self.task == "multiclass" and self._has_only_forests() else None
         for si in range(m_total):
             fam_oof = oof_eval[:, si, :] if self.task == "multiclass" else (oof_eval[:, si] * sig_scale)
             self.family_stats_[si]["oof_metric"] = _eval_oof_loss(
-                fam_oof, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels
+                fam_oof, self.y_train_, task=self.task, space="raw", metric=mc_metric, soft_labels=self._soft_labels
             )
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
@@ -6875,15 +6894,15 @@ class DiverseEnsemble:
             oof_resp[:, idx] = self.family_boosters_[idx][0]._convert_output_scores(oof_resp[:, idx])
         return oof_resp
 
-    def _scores_forests_with_other_families(self) -> bool:
-        """Whether a multiclass selection had random forests and other families as candidates.
+    def _has_only_forests(self) -> bool:
+        """Whether every candidate is a multiclass random forest, whose raw outputs are class shares.
 
-        The selector scores a softmax of the blended raw outputs. This depends on the candidates and not on the selected
-        families, so that the prediction does not change its formula when the selection keeps only forests.
+        Only then can a selection predict the normalized shares. With other candidates it always uses the softmax, also
+        if it keeps only forests.
         """
-        n_forests = sum(boosters[0]._outputs_class_shares() for boosters in self.family_boosters_ if boosters)
         # RFF and neural candidates have no boosters
-        return 0 < n_forests < len(self.specs_)
+        n_forests = sum(boosters[0]._outputs_class_shares() for boosters in self.family_boosters_ if boosters)
+        return 0 < n_forests == len(self.specs_)
 
     def select(
         self,
@@ -6953,6 +6972,7 @@ class DiverseEnsemble:
         self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
+        self.multiclass_output_ = None
         self._hybrid_booster_ = None
         selected_trees = 0
 
@@ -6965,8 +6985,8 @@ class DiverseEnsemble:
             alpha_grid = tuple(alphas) if alphas is not None else (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
             use_mc_temp = self.multiclass_temperature is not False
             mc_min_rel = 0.0 if self.multiclass_temperature is True else 1e-4
-            w_mc, cb_mc, best_alpha_mc, cv_loss_mc, mc_temp, mc_temp_applied = (
-                select_multiclass_ensemble_weights_cv_calibrated(
+            w_mc, cb_mc, best_alpha_mc, cv_loss_mc, mc_temp, mc_temp_applied, class_shares = (
+                _select_multiclass_weights_or_shares(
                     self.oof_raw_,
                     self.y_train_,
                     simplex=(method == "nn_logistic_simplex"),
@@ -6975,8 +6995,10 @@ class DiverseEnsemble:
                     fit_intercept=True,
                     calibrate_temperature=use_mc_temp,
                     min_rel_improve=mc_min_rel,
+                    forest_shares=self._has_only_forests(),
                 )
             )
+            self.multiclass_output_ = "class_shares" if class_shares else "softmax"
             self.multiclass_temperature_ = float(mc_temp)
             self.multiclass_temperature_applied_ = bool(mc_temp_applied)
             dt_sel = float(time.perf_counter() - t0)
@@ -7035,8 +7057,7 @@ class DiverseEnsemble:
                     strided_members=False,
                     class_intercepts=cb_mc,
                     # without a selected forest there are no shares, and the other families merge as usual
-                    forest_shares_as_margins=any(b._outputs_class_shares() for b in sel_bsts)
-                    and self._scores_forests_with_other_families(),
+                    forest_shares_as_margins=not class_shares and any(b._outputs_class_shares() for b in sel_bsts),
                 )
                 selected_trees += self.unified_booster_.num_trees()
                 na_blocks = int(getattr(self, "na_summary_blocks_", 0))
@@ -8104,6 +8125,7 @@ class DiverseEnsemble:
         state.setdefault("multiclass_temperature", "auto")
         state.setdefault("multiclass_temperature_", 1.0)
         state.setdefault("multiclass_temperature_applied_", False)
+        state.setdefault("multiclass_output_", None)
         state.setdefault("successive_halving", "auto")
         state.setdefault("stage1_nfold", 3)
         state.setdefault("stage1_rounds", 200)

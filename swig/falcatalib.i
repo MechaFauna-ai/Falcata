@@ -109,6 +109,7 @@
 %ignore FLC_GeneralizedRIT;
 %ignore FLC_FitMulticlassTemperatureCV;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
+%ignore FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx;
 %ignore FLC_RFFKernelFitCV;
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;

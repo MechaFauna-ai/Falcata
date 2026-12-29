@@ -70,7 +70,10 @@ booster = mc.to_booster()            # single native multiclass Booster
 
 - With both kinds as candidates, the selector fits `softmax(intercepts + sum(weight * raw output))` to the out-of-fold outputs, with the shares as raw outputs of the forests. `predict`, `to_booster()`, `compress()` and saved models use the same formula. It depends on the candidates: if the selection keeps only the forests, the softmax stays.
 - With `selector="nn_logistic_simplex"` forests get little weight. Their shares lie between 0 and 1, and weights that sum to 1 cannot scale them up to softmax margins. Use `"nn_logistic"` if the forests should count.
-- With forests as the only candidates, `predict_proba` normalizes the blended shares and does not use a softmax, while the selection metric is that of a softmax (https://github.com/MechaFauna-ai/Falcata/issues/1413).
+- With forests as the only candidates, the selector fits two formulas and keeps the one with the lower cross-validated log loss: the softmax above, or the blended shares divided by their sum. `ens.multiclass_output_` says which one (`"softmax"` or `"class_shares"`). The out-of-fold metric, the weights and `predict_proba` always belong to the same formula, and the model stores it.
+    - The softmax can sharpen the shares, and usually wins when the forests are underconfident. The shares usually win when they are good probabilities already, and with `"nn_logistic_simplex"`. The softmax must be better by 0.5%, so a near tie goes to the shares.
+    - For the shares, the weights sum to 1, and small non-negative class intercepts keep a class without any share from getting probability 0. `multiclass_temperature` only applies to the softmax.
+    - `predict(..., raw_score=True)` returns the blended shares plus intercepts in both cases. An `offset` that is the same for all classes cancels in the softmax. With `"class_shares"` it is added to every share before the division, so it changes the probabilities.
 
 !!! note "Supported tasks & backends"
     `DiverseEnsemble` supports `task="binary"`, `task="regression"`, and `task="multiclass"` on CUDA, Apple Silicon Metal (`device_type="metal"` — note that Tomek cleaning inside `DiverseEnsemble` runs on CPU on Metal; see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)), and CPU, exporting a single compiled native `Booster` via `to_booster()`.
@@ -326,7 +329,7 @@ to the prediction of the whole ensemble, however many members it has:
 | Ensemble | Scale of the offset |
 |---|---|
 | Binary, multiclass | Margin (`raw_score=True`), before the sigmoid or softmax. A blend of probabilities uses the logit of the blend. An offset common to all classes cancels in the softmax |
-| Multiclass random forests only | Blended class shares (`raw_score=True`), before they are normalized to a sum of 1. There is no softmax, so an offset common to all classes does change the probabilities |
+| Multiclass random forests only, with `ens.multiclass_output_ == "class_shares"` | Blended class shares (`raw_score=True`), before they are normalized to a sum of 1. There is no softmax, so an offset common to all classes does change the probabilities |
 | L2 regression, including `linear_tree`, `log1p` and signed magnitude members | The target |
 | Only members with a log link (`poisson`, `gamma`, `tweedie`) | Logarithm of the prediction: it is multiplied by `exp(offset)` |
 | Only members with one other link (such as `reg_sqrt`) | That link scale of the prediction; probabilities that a blend moves outside `[0, 1]` count as 0 or 1 |
@@ -596,6 +599,7 @@ For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="
 
 - Only activates (`ens.multiclass_temperature_applied_ == True`) when CV multiclass logloss improves over `T = 1.0` (`>= 1e-4` relative for `"auto"`, `> 0` for `True`).
 - Folds `1 / T` directly into the compiled family weights and class intercepts — **zero format change**, so pure-tree selections still export **one flat native multiclass `Booster`** via `to_booster()` (and hybrid `rff_kernel`/`neural_tabular` selections apply the exact same calibrated weights without double-scaling; note that for `nn_logistic_simplex`, the compiled weights sum to `1 / T`). Set `multiclass_temperature=False` to disable.
+- Ensembles of random forests only that predict normalized class shares (`ens.multiclass_output_ == "class_shares"`) have no temperature.
 
 ---
 

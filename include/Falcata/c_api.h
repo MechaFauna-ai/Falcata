@@ -2613,6 +2613,79 @@ FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
     int* out_temp_applied);
 
 /*!
+ * \brief ``FLC_SelectMulticlassEnsembleWeightsCVCalibrated`` that can also select for the class shares of forests.
+ *
+ * The raw outputs of a multiclass random forest, averaged over its iterations, are class shares. If all members are such forests, two formulas can
+ * turn the blended shares into probabilities. With ``forest_shares != 0`` both are fitted and compared on the held-out
+ * folds, and the outputs describe the better one:
+ * - ``*out_class_shares == 0``: ``softmax(out_class_intercepts + sum_m out_weights[m] * X[:, m, :])``. Merge the members
+ *   with ``forest_shares_as_margins=1`` of ``FLC_EnsembleMergeBoostersWithClassInterceptsEx``.
+ * - ``*out_class_shares == 1``: ``out_class_intercepts + sum_m out_weights[m] * X[:, m, :]``, clipped at 0 and divided
+ *   by its sum over the classes. The weights sum to 1, the intercepts are not negative, and there is no temperature.
+ *   Merge the members with ``forest_shares_as_margins=0``.
+ *
+ * Softmax is only used if its CV log loss is lower by more than ``min_rel_softmax_gain``, relative to that of the class
+ * shares. Without two folds with positive weight the class shares are used, because nothing can be compared out of fold.
+ *
+ * \param X                      Row-major float64 OOF raw outputs of shape ``(n_rows, n_models, n_classes)``
+ * \param y                      Class labels in ``{0, ..., n_classes - 1}`` of length ``n_rows``
+ * \param sample_weight          Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
+ * \param fold_ids               Optional uint8 CV fold IDs of length ``n_rows`` (may be nullptr)
+ * \param n_rows                 Number of rows (>= 1)
+ * \param n_models               Number of candidate models (>= 1)
+ * \param n_classes              Number of classes (>= 2)
+ * \param simplex                Non-zero to constrain the uncalibrated weights of the softmax to sum to 1
+ * \param alphas                 L2 regularization strengths (>= 0) towards equal weights, tried for both formulas
+ * \param num_alphas             Number of entries in ``alphas`` (>= 1)
+ * \param fit_intercept          Non-zero to fit per-class intercepts (centered for the softmax, >= 0 for the class shares)
+ * \param calibrate_temperature  Non-zero to run CV-gated nested temperature calibration for the softmax
+ * \param min_temperature        Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature        Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve        Minimum relative CV logloss reduction by the temperature (< 0 defaults to 1e-4)
+ * \param max_iter               Maximum optimizer iterations (<= 0 defaults to 200)
+ * \param tol                    Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param num_threads            Number of OpenMP threads (<= 0 uses default)
+ * \param forest_shares          0: always softmax, like the function without ``Ex``. 1: see above
+ * \param min_rel_softmax_gain   Minimum relative advantage of the softmax, in [0, 1) (< 0 defaults to 0.005)
+ * \param[out] out_weights           Output model weights of length ``n_models``
+ * \param[out] out_class_intercepts  Optional (may be nullptr) per-class intercepts of length ``n_classes``
+ * \param[out] out_best_alpha        Optional (may be nullptr) selected L2 regularization strength
+ * \param[out] out_cv_loss           Optional (may be nullptr) CV multiclass logloss of the returned formula
+ * \param[out] out_temperature       Optional (may be nullptr) fitted temperature ``T`` (1.0 if not applied)
+ * \param[out] out_temp_applied      Optional (may be nullptr) 1 if temperature scaling activated, 0 otherwise
+ * \param[out] out_class_shares      Optional (may be nullptr if ``forest_shares == 0``) 1: class shares, 0: softmax
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    int forest_shares,
+    double min_rel_softmax_gain,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied,
+    int* out_class_shares);
+
+/*!
  * \brief Merge K single-output or multiclass GBDT boosters into ONE native Booster with optional per-class bias.
  */
 FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassIntercepts(
@@ -10902,14 +10975,15 @@ FALCATA_C_EXPORT int FLC_EnsembleFitGroupBalancedBlend(
  *
  * \param oof            Row-major float64 OOF predictions: shape ``(n_rows, n_models)`` for scalar tasks
  *                       (``metric_kind`` in ``{0, 1, 2, 3}``) or ``(n_rows, n_models, n_classes)`` for
- *                       multiclass (``metric_kind == 4``)
+ *                       multiclass (``metric_kind`` in ``{4, 6}``)
  * \param y              Target labels of length ``n_rows``
  * \param sample_weight  Optional non-negative sample weights of length ``n_rows`` (may be nullptr)
  * \param n_rows         Number of rows (>= 1)
  * \param n_models       Number of candidate families (>= 1)
- * \param n_classes      Number of classes (>= 2 when ``metric_kind == 4``, ignored otherwise)
+ * \param n_classes      Number of classes (>= 2 when ``metric_kind`` is 4 or 6, ignored otherwise)
  * \param metric_kind    0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss,
- *                       5 = binary logloss against soft labels in [0, 1]
+ *                       5 = binary logloss against soft labels in [0, 1], 6 = multiclass logloss of the class shares
+ *                       of forests, which are clipped at 0 and divided by their sum
  * \param sigmoid        Positive logit scale factor for binary tasks (1.0 default)
  * \param num_threads    Number of OpenMP threads (<= 0 uses default)
  * \param[out] out_losses Output Stage-1 OOF losses of length ``n_models`` (non-finite columns receive ``+inf``)
@@ -10956,7 +11030,8 @@ FALCATA_C_EXPORT int FLC_RankNormalizeCols(
  *
  * Supports regression RMSE, binary logloss (both raw logit via numerically stable softplus and
  * probability via ``[1e-15, 1 - 1e-15]`` clipped log), binary exact tie-aware ``1 - ROC-AUC`` and
- * ``1 - PR-AUC``, and multiclass raw-logit logloss (row-wise log-sum-exp over ``(n_rows, num_classes)``),
+ * ``1 - PR-AUC``, and multiclass logloss of raw logits (row-wise log-sum-exp over ``(n_rows, num_classes)``)
+ * or of the class shares of forests (clipped at 0 and divided by their sum),
  * all with optional non-negative ``sample_weight``. Any non-finite value in ``preds`` (including on
  * zero-weight rows) yields ``+inf`` in ``*out_loss``.
  *
@@ -10969,7 +11044,8 @@ FALCATA_C_EXPORT int FLC_RankNormalizeCols(
  * \param task_kind     0 = regression, 1 = binary, 2 = multiclass
  * \param is_prob       0 = raw margin / regression value, 1 = probability (binary ``task_kind == 1`` only)
  * \param metric_kind   0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss,
- *                       5 = binary logloss against soft labels in [0, 1]
+ *                       5 = binary logloss against soft labels in [0, 1], 6 = multiclass logloss of the class shares
+ *                       of forests, which are clipped at 0 and divided by their sum
  * \param[out] out_loss Output scalar loss value
  * \return 0 when succeed, -1 when failure happens
  */
@@ -11461,7 +11537,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx2(
  * \param seed_offset                   Stage-1 seed offset (typically 20011)
  * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
  * \param time_limit_sec                Stage-1 wall-clock time budget in seconds (0.0 = unlimited)
- * \param stage1_metric_kind            OOF metric kind matching ``FLC_EnsembleScoreStage1OOF`` (0..5)
+ * \param stage1_metric_kind            OOF metric kind matching ``FLC_EnsembleScoreStage1OOF`` (0..6)
  * \param sigmoid                       Sigmoid scale for binary scoring (> 0)
  * \param top_k                         Maximum number of families to promote (>= 1)
  * \param min_per_archetype             Minimum guaranteed promoted families per archetype (>= 0)
