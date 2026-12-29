@@ -213,10 +213,11 @@ class GBDT : public GBDTBase {
     FlushLazyShrinkage();
     other_gbdt->FlushLazyShrinkage();
 
-    // Preserve forest_tree_scales_ when prepending another merged forest or when other is empty.
+    // Preserve forest_tree_scales_ and merged_member_trees_ when prepending another merged model.
     if (!other_gbdt->models_.empty()) {
       if (models_.empty()) {
         forest_tree_scales_ = other_gbdt->forest_tree_scales_;
+        merged_member_trees_ = other_gbdt->merged_member_trees_;
       } else if (HasForestTreeScales() && other_gbdt->HasForestTreeScales()) {
         std::vector<ForestTreeScale> combined;
         combined.reserve(other_gbdt->forest_tree_scales_.size() + forest_tree_scales_.size());
@@ -224,8 +225,37 @@ class GBDT : public GBDTBase {
                         other_gbdt->forest_tree_scales_.end());
         combined.insert(combined.end(), forest_tree_scales_.begin(), forest_tree_scales_.end());
         forest_tree_scales_ = std::move(combined);
+        merged_member_trees_.clear();
+      } else if (HasMergedMemberTrees() && other_gbdt->HasMergedMemberTrees()) {
+        int next_member_id = 0;
+        for (const auto& m : other_gbdt->merged_member_trees_) {
+          next_member_id = std::max(next_member_id, m.member_id + 1);
+        }
+        std::vector<MergedMemberTree> combined;
+        combined.reserve(other_gbdt->merged_member_trees_.size() + merged_member_trees_.size());
+        combined.insert(combined.end(), other_gbdt->merged_member_trees_.begin(),
+                        other_gbdt->merged_member_trees_.end());
+        for (auto m : merged_member_trees_) {
+          m.member_id += next_member_id;
+          combined.push_back(m);
+        }
+        merged_member_trees_ = std::move(combined);
+        forest_tree_scales_.clear();
       } else {
         forest_tree_scales_.clear();
+        merged_member_trees_.clear();
+      }
+    }
+    // When a summing model (GBDT/DART) continues from an averaging random forest, fold 1 / num_init_iters
+    // into each copied forest tree so the initial trees sum to the forest's average instead of its raw sum.
+    double init_rf_scale = 1.0;
+    const bool continuing_from_rf =
+        !average_output_ && other_gbdt->average_output_ && !other_gbdt->models_.empty() &&
+        other_gbdt->num_tree_per_iteration_ > 0;
+    if (continuing_from_rf) {
+      const int other_iters = static_cast<int>(other_gbdt->models_.size()) / other_gbdt->num_tree_per_iteration_;
+      if (other_iters > 1) {
+        init_rf_scale = 1.0 / static_cast<double>(other_iters);
       }
     }
     // tmp move to other vector
@@ -234,9 +264,16 @@ class GBDT : public GBDTBase {
     // push model from other first
     for (const auto& tree : other_gbdt->models_) {
       auto new_tree = std::unique_ptr<Tree>(new Tree(*(tree.get())));
+      if (init_rf_scale != 1.0) {
+        new_tree->Shrinkage(init_rf_scale);
+      }
       models_.push_back(std::move(new_tree));
     }
     num_init_iteration_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
+    init_iterations_need_scoring_ = false;
+    continued_from_averaged_rf_ = continuing_from_rf && original_models.empty();
+    continued_from_init_score_ = false;
+    refitted_dropped_init_score_ = false;
     oob_early_stopping_.Shift(num_init_iteration_);
     // push model in current object
     for (const auto& tree : original_models) {
@@ -270,12 +307,15 @@ class GBDT : public GBDTBase {
       };
       std::rotate(scale_at(first), scale_at(middle), scale_at(last));
     }
+    merged_member_trees_.clear();
     ResetLazyShrinkage();
     InvalidateFlatForest();
   }
 
   /*! \brief Whether predictions are the mean of the trees (random forest) instead of their sum. */
   bool average_output() const { return average_output_; }
+
+  void SetContinuedFromInitScore(bool continued) override { continued_from_init_score_ = continued; }
 
   void ShuffleModels(int start_iter, int end_iter) override {
     FlushLazyShrinkage();
@@ -308,6 +348,7 @@ class GBDT : public GBDTBase {
     models_ = std::vector<std::unique_ptr<Tree>>();
     const auto original_scales = std::move(forest_tree_scales_);
     forest_tree_scales_.clear();
+    merged_member_trees_.clear();
     for (int i = 0; i < total_iter; ++i) {
       for (int j = 0; j < num_tree_per_iteration_; ++j) {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
@@ -1155,6 +1196,10 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
+  bool IsAverageOutput() const override { return average_output_; }
+
+  void ConvertAveragedToSum() override;
+
   /*! \brief Objectives of the members of a strided merge, which drops them; kept in memory only, not saved */
   const std::vector<std::string>& StridedMemberObjectives() const { return strided_member_objectives_; }
 
@@ -1477,6 +1522,9 @@ class GBDT : public GBDTBase {
     }
     if (forest_tree_scales_.size() > models_.size()) {
       forest_tree_scales_.resize(models_.size());
+    }
+    if (merged_member_trees_.size() > models_.size()) {
+      merged_member_trees_.resize(models_.size());
     }
   }
   /*!
@@ -1891,7 +1939,12 @@ class GBDT : public GBDTBase {
   double shrinkage_rate_;
   virtual double RefitTreeBias(int /*tree_id*/) const { return 0.0; }
   /*! \brief Called before the trees are refitted, once the arguments are checked. */
-  virtual void BeginRefitTrees() {}
+  virtual void BeginRefitTrees() {
+    if (average_output_ || HasForestTreeScales() || (continued_from_averaged_rf_ && iter_ == 0)) {
+      Log::Fatal("Cannot refit a random forest with boosting=%s; use boosting=rf",
+                 config_ != nullptr ? config_->boosting.c_str() : "gbdt");
+    }
+  }
   /*! \brief The tree to refit in place of models_[model_index], if that is not the tree itself. */
   virtual std::unique_ptr<Tree> TreeToRefit(int /*model_index*/) const { return nullptr; }
   /*! \brief Last change of a refitted tree, before it is scored. */
@@ -1922,6 +1975,16 @@ class GBDT : public GBDTBase {
   const Config* pending_reset_config_ = nullptr;
   /*! \brief Number of loaded initial models */
   int num_init_iteration_;
+  /*! \brief True after RefitTrees replaces [0, num_init_iteration_) so new validation/reset datasets score them too */
+  bool init_iterations_need_scoring_ = false;
+  /*! \brief True when this summing booster was merged directly from an averaging RF with no own trees yet */
+  bool continued_from_averaged_rf_ = false;
+  /*! \brief True when train_data_'s init_score came from the initial model during continued training */
+  bool continued_from_init_score_ = false;
+  /*! \brief True after an in-place refit replaced trees whose predictions were already in continued init_score */
+  bool refitted_dropped_init_score_ = false;
+  /*! \brief Score models_[start_iter..end_iter) onto updater (using real thresholds for refitted/foreign trees) */
+  void AddModelScoresToUpdater(ScoreUpdater* updater, const Dataset* data, int start_iter, int end_iter) const;
   /*! \brief Feature names */
   std::vector<std::string> feature_names_;
   std::vector<std::string> feature_infos_;
@@ -1958,6 +2021,11 @@ class GBDT : public GBDTBase {
   bool HasForestTreeScales() const {
     return !average_output_ && !forest_tree_scales_.empty() && forest_tree_scales_.size() == models_.size();
   }
+  bool HasForestTreeScalesForRange(int start_model, int end_model) const {
+    return !average_output_ && start_model >= 0 && end_model > start_model &&
+           static_cast<size_t>(end_model) <= forest_tree_scales_.size() &&
+           static_cast<size_t>(end_model) <= models_.size();
+  }
   /*! \brief Take over from a model whose trees were copied whether it averages them, and its forest_tree_scales_. */
   void CopyForestStateFrom(const GBDT& other) {
     average_output_ = other.average_output_;
@@ -1968,6 +2036,69 @@ class GBDT : public GBDTBase {
   /*! \brief After the trees are loaded: check forest_tree_scales_, or find them for models merged before 1.5.0. */
   void CheckLoadedForestTreeScales();
   bool HasForestParameters() const { return FormatLoadedParameter().find("[boosting: rf]") != std::string::npos; }
+  bool HasDartParameters() const { return FormatLoadedParameter().find("[boosting: dart]") != std::string::npos; }
+  bool HasBoostFromAverage() const {
+    if (config_ != nullptr) {
+      return config_->boost_from_average;
+    }
+    return FormatLoadedParameter().find("[boost_from_average: 0]") == std::string::npos;
+  }
+  bool HasBreimanForestParameters(double* out_smoothing = nullptr) const;
+  double MemberLearningRate() const;
+  void ComputeBreimanStatsForRefit(double* out_prior, double* out_w_neg, double* out_w_pos,
+                                   bool* out_const_class) const;
+
+  /*! \brief Family of an original member inside a non-strided merged ensemble. */
+  enum class MergedMemberKind : uint8_t {
+    kGBDT = 0,
+    kDART = 1,
+    kForest = 2,
+    kForestBreiman = 3,
+    kGBDTNoAvg = 4,
+    kForestNoAvg = 5,
+  };
+  static bool IsForestMemberKind(MergedMemberKind kind) {
+    return kind == MergedMemberKind::kForest || kind == MergedMemberKind::kForestBreiman ||
+           kind == MergedMemberKind::kForestNoAvg;
+  }
+  /*!
+   * \brief Per-tree provenance for a non-forest-only merged ensemble: each tree belongs to ``member_id`` of family
+   *        ``kind`` and equals ``scale * (member tree) + bias``. ``RefitTrees`` uses this to refit each member
+   *        independently and re-apply its weight and intercept.
+   */
+  struct MergedMemberTree {
+    int member_id = 0;
+    MergedMemberKind kind = MergedMemberKind::kGBDT;
+    double scale = 1.0;
+    double bias = 0.0;
+    double learning_rate = 0.0;   // GBDT/DART: effective TreeShrinkage (0 -> fallback); kForestBreiman: rf_leaf_smoothing
+    double orig_shrinkage = 0.0;  // > 0: original tree shrinkage before merge scaling or AddBias(bias)
+    bool operator==(const MergedMemberTree& other) const {
+      return member_id == other.member_id && kind == other.kind && scale == other.scale && bias == other.bias &&
+             learning_rate == other.learning_rate && orig_shrinkage == other.orig_shrinkage;
+    }
+    bool IsValid() const {
+      return member_id >= 0 && std::isnormal(scale) && std::isfinite(bias) &&
+             std::isfinite(learning_rate) && learning_rate >= 0.0 &&
+             std::isfinite(orig_shrinkage) && orig_shrinkage >= 0.0;
+    }
+  };
+  std::vector<MergedMemberTree> merged_member_trees_;
+  bool HasMergedMemberTrees() const {
+    return !average_output_ && !merged_member_trees_.empty() && merged_member_trees_.size() == models_.size();
+  }
+  bool HasMergedMemberTreesForRange(int start_model, int end_model) const {
+    return !average_output_ && start_model >= 0 && end_model > start_model &&
+           static_cast<size_t>(end_model) <= merged_member_trees_.size() &&
+           static_cast<size_t>(end_model) <= models_.size();
+  }
+  bool CanRefitMergedMembers() const;
+  std::unique_ptr<Tree> UnscaleMergedMemberTree(int model_index) const;
+  void RefitMergedMembers(
+      const std::function<Tree*(const Tree*, int, const score_t*, const score_t*)>& fit_by_existing_tree,
+      bool ignore_dataset_init_score);
+  std::string MergedMemberTreesToString(int start_model, int end_model) const;
+  void ParseMergedMemberTrees(const std::string& text);
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;

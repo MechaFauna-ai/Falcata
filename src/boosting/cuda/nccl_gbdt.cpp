@@ -418,12 +418,13 @@ void NCCLGBDT<GBDT_T>::RescoreModelsToRanksAndValid(const std::vector<double>* t
   const size_t total_size = static_cast<size_t>(global_n) * static_cast<size_t>(n_outputs);
   std::vector<double> host_scores(total_size, 0.0);
   if (this->train_data_ != nullptr) {
-    const double* init_s = this->train_data_->metadata().init_score();
+    const double* init_s = this->refitted_dropped_init_score_ ? nullptr : this->train_data_->metadata().init_score();
     if (init_s != nullptr && static_cast<size_t>(this->train_data_->metadata().num_init_score()) == total_size) {
       std::copy(init_s, init_s + total_size, host_scores.data());
     }
     const size_t n_models = this->models_.size();
-    const size_t start_m = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+    const size_t init_boundary = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+    const size_t start_m = this->init_iterations_need_scoring_ ? 0 : init_boundary;
     for (size_t m = start_m; m < n_models; ++m) {
       const int birth_iter = static_cast<int>(m / static_cast<size_t>(n_trees)) - this->num_init_iteration_;
       const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
@@ -434,8 +435,13 @@ void NCCLGBDT<GBDT_T>::RescoreModelsToRanksAndValid(const std::vector<double>* t
       if (w != 1.0) {
         host_tree.Shrinkage(w);
       }
-      host_tree.AddPredictionToScore(score_ds, global_n,
-                                     host_scores.data() + NCCLClassMajorOffset(c, global_n));
+      if (m < init_boundary || !host_tree.HasDatasetScoringMetadata()) {
+        host_tree.AddPredictionToScoreByRealThreshold(score_ds, global_n,
+                                                      host_scores.data() + NCCLClassMajorOffset(c, global_n));
+      } else {
+        host_tree.AddPredictionToScore(score_ds, global_n,
+                                       host_scores.data() + NCCLClassMajorOffset(c, global_n));
+      }
     }
     if (divide_by_iter && (this->iter_ + this->num_init_iteration_) > 0) {
       const double inv = 1.0 / static_cast<double>(this->iter_ + this->num_init_iteration_);
@@ -457,18 +463,24 @@ void NCCLGBDT<GBDT_T>::RescoreModelsToRanksAndValid(const std::vector<double>* t
             const data_size_t vn = vdata->num_data();
             const size_t vtotal = static_cast<size_t>(vn) * static_cast<size_t>(n_outputs);
             std::vector<double> vscores(vtotal, 0.0);
-            const double* vinit = vdata->metadata().init_score();
+            const double* vinit = this->refitted_dropped_init_score_ ? nullptr : vdata->metadata().init_score();
             if (vinit != nullptr && static_cast<size_t>(vdata->metadata().num_init_score()) == vtotal) {
               std::copy(vinit, vinit + vtotal, vscores.data());
             }
-            const size_t v_start_m = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+            const size_t v_init_boundary = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+            const size_t v_start_m = this->init_iterations_need_scoring_ ? 0 : v_init_boundary;
             for (size_t m = v_start_m; m < this->models_.size(); ++m) {
               const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
               const double w = (tree_weights != nullptr && m < tree_weights->size()) ? (*tree_weights)[m] : 1.0;
               if (w == 0.0) continue;
               Tree host_tree(*(this->models_[m].get()));
               if (w != 1.0) host_tree.Shrinkage(w);
-              host_tree.AddPredictionToScore(vdata, vn, vscores.data() + NCCLClassMajorOffset(c, vn));
+              if (m < v_init_boundary || !host_tree.HasDatasetScoringMetadata()) {
+                host_tree.AddPredictionToScoreByRealThreshold(vdata, vn,
+                                                              vscores.data() + NCCLClassMajorOffset(c, vn));
+              } else {
+                host_tree.AddPredictionToScore(vdata, vn, vscores.data() + NCCLClassMajorOffset(c, vn));
+              }
             }
             if (divide_by_iter && (this->iter_ + this->num_init_iteration_) > 0) {
               const double inv = 1.0 / static_cast<double>(this->iter_ + this->num_init_iteration_);
@@ -539,13 +551,18 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
   }
 
   this->BeginRefitTrees();
+  const bool ignore_dataset_init_score = this->continued_from_init_score_ || this->refitted_dropped_init_score_;
   const Dataset* global_train = this->train_data_;
   const bool fp_init = feature_parallel_;
   nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
       nccl_gbdt_components_,
-      [global_train, fp_init](NCCLGBDTComponent* thread_data) {
+      [global_train, fp_init, ignore_dataset_init_score](NCCLGBDTComponent* thread_data) {
         thread_data->SyncShardMetadata(global_train, fp_init);
-        thread_data->ResetTrainScoreToInitScore();
+        if (ignore_dataset_init_score) {
+          thread_data->ZeroTrainScore();
+        } else {
+          thread_data->ResetTrainScoreToInitScore();
+        }
         thread_data->ResetNesterovBuffers();
         if (thread_data->objective_function() != nullptr) {
           thread_data->objective_function()->OnResetState();
@@ -614,15 +631,26 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
   }
 
   const int num_iterations = static_cast<int>(this->models_.size() / static_cast<size_t>(this->num_tree_per_iteration_));
+  const double d_decay = this->config_->refit_decay_rate;
+  const double shrinkage = this->TreeShrinkage();
+  const bool fp = feature_parallel_;
+  const bool use_merged_refit = this->CanRefitMergedMembers() && d_decay < 1.0;
   std::vector<double> init_scores(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
   std::vector<uint8_t> rebuild_first_tree(static_cast<size_t>(this->num_tree_per_iteration_), 0);
-  const bool has_init_score = (this->train_data_->metadata().init_score() != nullptr);
-  if (num_iterations > 0 && !this->linear_tree_ && this->config_->boosting == std::string("gbdt") &&
+  const bool has_init_score = !ignore_dataset_init_score && (this->train_data_->metadata().init_score() != nullptr);
+  const bool is_gbdt_or_dart_refit =
+      (this->config_->boosting == std::string("gbdt") || this->config_->boosting == std::string("dart"));
+  if (!use_merged_refit && num_iterations > 0 && !this->linear_tree_ &&
+      is_gbdt_or_dart_refit &&
       this->objective_function_ != nullptr && !has_init_score &&
       (this->config_->boost_from_average || this->train_data_->num_features() == 0)) {
+    const bool is_dart = (this->config_->boosting == std::string("dart"));
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
       const bool has_unit_shrinkage =
           (std::fabs(this->models_[static_cast<size_t>(tree_id)]->shrinkage() - 1.0) <= kEpsilon);
+      if (is_dart && !has_unit_shrinkage) {
+        continue;
+      }
       init_scores[static_cast<size_t>(tree_id)] = this->objective_function_->BoostFromScore(tree_id);
       if (!has_unit_shrinkage && init_scores[static_cast<size_t>(tree_id)] == 0.0) {
         continue;
@@ -639,10 +667,16 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     }
   }
 
-  const double d_decay = this->config_->refit_decay_rate;
-  const double shrinkage = this->TreeShrinkage();
-  const bool fp = feature_parallel_;
   nccl_grad_batch_remaining_ = 0;
+
+  // Allocate one reusable O(n_loc) host staging buffer per rank (bounded memory, zero per-tree heap allocations).
+  std::vector<std::vector<int>> rank_leaf_bufs(nccl_gbdt_components_.size());
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [&rank_leaf_bufs](NCCLGBDTComponent* thread_data) {
+        rank_leaf_bufs[static_cast<size_t>(thread_data->local_gpu_rank())].resize(
+            static_cast<size_t>(thread_data->num_data_in_gpu()));
+      });
 
   struct NCCLRefitBagRestoreGuard {
     NCCLGBDT<GBDT_T>* self;
@@ -678,6 +712,273 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     }
   }
 
+  if (use_merged_refit) {
+    // Per-member refit across multi-GPU ranks: each merged member refits independently
+    // from init_score, then its weighted trees are accumulated into merged_scores on each rank.
+    std::vector<std::unique_ptr<CUDAScoreUpdater>> merged_scores(nccl_gbdt_components_.size());
+    nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [this, &merged_scores, ignore_dataset_init_score](NCCLGBDTComponent* thread_data) {
+          const int rank = thread_data->local_gpu_rank();
+          auto up = std::unique_ptr<CUDAScoreUpdater>(
+              new CUDAScoreUpdater(thread_data->dataset(), this->NumOutputPerIteration(), this->boosting_on_gpu_));
+          if (ignore_dataset_init_score) {
+            up->ZeroScores();
+          }
+          merged_scores[static_cast<size_t>(rank)] = std::move(up);
+        });
+    bool breiman_stats_ready = false;
+    double cached_breiman_prior = 0.5;
+    double cached_breiman_w_neg = 1.0;
+    double cached_breiman_w_pos = 1.0;
+    bool cached_breiman_const = false;
+    for (int span_start = 0; span_start < num_iterations;) {
+      const int member_id =
+          this->merged_member_trees_[static_cast<size_t>(span_start) * this->num_tree_per_iteration_].member_id;
+      const auto kind =
+          this->merged_member_trees_[static_cast<size_t>(span_start) * this->num_tree_per_iteration_].kind;
+      int span_end = span_start + 1;
+      while (span_end < num_iterations &&
+             this->merged_member_trees_[static_cast<size_t>(span_end) * this->num_tree_per_iteration_].member_id ==
+                 member_id) {
+        ++span_end;
+      }
+      nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+          nccl_gbdt_components_,
+          [ignore_dataset_init_score](NCCLGBDTComponent* thread_data) {
+            if (ignore_dataset_init_score) {
+              thread_data->ZeroTrainScore();
+            } else {
+              thread_data->ResetTrainScoreToInitScore();
+            }
+            if (thread_data->objective_function() != nullptr) {
+              thread_data->objective_function()->OnResetState();
+            }
+          });
+      if (GBDT::IsForestMemberKind(kind)) {
+        const bool member_breiman =
+            (kind == GBDT::MergedMemberKind::kForestBreiman) && this->num_tree_per_iteration_ == 1 &&
+            (this->config_->objective == std::string("binary") ||
+             this->config_->objective == std::string("binary_logloss")) &&
+            this->config_->focal_gamma <= 0.0 && this->config_->focal_alpha < 0.0 &&
+            this->config_->asl_gamma_neg <= 0.0 && this->config_->binary_pos_margin <= 0.0;
+        if (member_breiman && !breiman_stats_ready) {
+          this->ComputeBreimanStatsForRefit(&cached_breiman_prior, &cached_breiman_w_neg,
+                                            &cached_breiman_w_pos, &cached_breiman_const);
+          breiman_stats_ready = true;
+        }
+        const double m_breiman_prior = cached_breiman_prior;
+        const double m_breiman_w_neg = cached_breiman_w_neg;
+        const double m_breiman_w_pos = cached_breiman_w_pos;
+        const bool m_breiman_const = cached_breiman_const;
+        const bool member_boost_avg = (kind != GBDT::MergedMemberKind::kForestNoAvg);
+        std::vector<double> rf_init(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
+        if (!member_breiman && this->objective_function_ != nullptr && !has_init_score &&
+            (member_boost_avg || this->train_data_->num_features() == 0)) {
+          for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
+            const double isc = this->objective_function_->BoostFromScore(tree_id);
+            rf_init[static_cast<size_t>(tree_id)] = isc;
+            if (std::fabs(isc) > kEpsilon) {
+              nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+                  nccl_gbdt_components_,
+                  [isc, tree_id](NCCLGBDTComponent* thread_data) {
+                    thread_data->train_score_updater()->AddScore(isc, tree_id);
+                  });
+            }
+          }
+        }
+        this->Boosting();
+        for (int iter = span_start; iter < span_end; ++iter) {
+          for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
+            const int model_index = iter * this->num_tree_per_iteration_ + tree_id;
+            const auto entry = this->merged_member_trees_[static_cast<size_t>(model_index)];
+            const std::unique_ptr<Tree> old_tree = this->UnscaleMergedMemberTree(model_index);
+            const double rf_b = rf_init[static_cast<size_t>(tree_id)];
+            const bool is_const_rf =
+                (static_cast<size_t>(tree_id) < this->class_need_train_.size() && !this->class_need_train_[tree_id]) ||
+                (member_breiman && m_breiman_const);
+            const double const_rf_val =
+                (is_const_rf && this->objective_function_ != nullptr)
+                    ? this->objective_function_->BoostFromScore(tree_id)
+                    : 0.0;
+            nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+                &nccl_gbdt_components_,
+                [&merged_scores, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, &old_tree,
+                 entry, rf_b, d_decay, member_breiman, is_const_rf, const_rf_val,
+                 m_breiman_prior, m_breiman_w_neg, m_breiman_w_pos, breiman_sig](NCCLGBDTComponent* thread_data) {
+                  const data_size_t n_loc = thread_data->num_data_in_gpu();
+                  const data_size_t start = fp ? 0 : thread_data->data_start_index();
+                  auto& local_leaf_pred = rank_leaf_bufs[static_cast<size_t>(thread_data->local_gpu_rank())];
+                  for (data_size_t i = 0; i < n_loc; ++i) {
+                    local_leaf_pred[static_cast<size_t>(i)] =
+                        tree_leaf_prediction[static_cast<size_t>(start + i) * ncol + static_cast<size_t>(model_index)];
+                  }
+                  const size_t offset = NCCLClassMajorOffset(tree_id, n_loc);
+                  Tree* new_tree = thread_data->tree_learner()->FitByExistingTree(
+                      old_tree.get(), local_leaf_pred,
+                      thread_data->gradients() + offset,
+                      thread_data->hessians() + offset);
+                  if (is_const_rf) {
+                    for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
+                      new_tree->SetLeafOutput(leaf, d_decay * old_tree->LeafOutput(leaf) + (1.0 - d_decay) * const_rf_val);
+                    }
+                    if (new_tree->is_cuda_tree()) {
+                      static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+                    }
+                  } else if (member_breiman) {
+                    const Metadata& meta = thread_data->dataset()->metadata();
+                    thread_data->tree_learner()->RenewTreeOutputBreimanBinary(
+                        new_tree, meta.label(), meta.weights(), nullptr,
+                        m_breiman_prior, entry.learning_rate, breiman_sig,
+                        m_breiman_w_neg, m_breiman_w_pos, n_loc, nullptr, n_loc, nullptr);
+                    if (d_decay != 0.0) {
+                      for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
+                        const double old_out = old_tree->LeafOutput(leaf);
+                        const double breiman_out = new_tree->LeafOutput(leaf);
+                        new_tree->SetLeafOutput(leaf, d_decay * old_out + (1.0 - d_decay) * breiman_out);
+                      }
+                      if (new_tree->is_cuda_tree()) {
+                        static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+                      }
+                    }
+                  } else if (std::fabs(rf_b) > kEpsilon) {
+                    new_tree->AddBias((1.0 - d_decay) * rf_b);
+                  }
+                  new_tree->Shrinkage(entry.scale);
+                  if (entry.bias != 0.0) {
+                    new_tree->AddBias(entry.bias);
+                  }
+                  merged_scores[static_cast<size_t>(thread_data->local_gpu_rank())]->AddScore(
+                      thread_data->tree_learner(), new_tree, tree_id);
+                  thread_data->SetTree(new_tree);
+                });
+            nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+                nccl_gbdt_components_,
+                [this, model_index](NCCLGBDTComponent* thread_data) {
+                  this->models_[static_cast<size_t>(model_index)].reset(thread_data->release_new_tree());
+                });
+            nccl_topology_->RunOnNonMasterDevice<NCCLGBDTComponent, void>(
+                nccl_gbdt_components_,
+                [](NCCLGBDTComponent* thread_data) { thread_data->clear_new_tree(); });
+          }
+        }
+      } else {
+        std::vector<double> m_init_scores(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
+        std::vector<uint8_t> m_rebuild_first(static_cast<size_t>(this->num_tree_per_iteration_), 0);
+        const bool member_can_rebuild =
+            (kind == GBDT::MergedMemberKind::kGBDT || kind == GBDT::MergedMemberKind::kDART ||
+             (kind == GBDT::MergedMemberKind::kGBDTNoAvg && this->train_data_->num_features() == 0)) &&
+            this->objective_function_ != nullptr && !has_init_score;
+        if (member_can_rebuild) {
+          for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
+            const int first_idx = span_start * this->num_tree_per_iteration_ + tree_id;
+            if (this->models_[static_cast<size_t>(first_idx)]->is_linear()) {
+              continue;
+            }
+            const std::unique_ptr<Tree> first_unscaled = this->UnscaleMergedMemberTree(first_idx);
+            const bool has_unit_shrinkage = (std::fabs(first_unscaled->shrinkage() - 1.0) <= kEpsilon);
+            if (kind == GBDT::MergedMemberKind::kDART && !has_unit_shrinkage) {
+              continue;
+            }
+            const double isc = this->objective_function_->BoostFromScore(tree_id);
+            if (!has_unit_shrinkage && isc == 0.0) {
+              continue;
+            }
+            m_rebuild_first[static_cast<size_t>(tree_id)] = has_unit_shrinkage ? 1 : 2;
+            m_init_scores[static_cast<size_t>(tree_id)] = isc;
+            if (isc != 0.0) {
+              nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+                  nccl_gbdt_components_,
+                  [isc, tree_id](NCCLGBDTComponent* thread_data) {
+                    thread_data->train_score_updater()->AddScore(isc, tree_id);
+                  });
+            }
+          }
+        }
+        for (int iter = span_start; iter < span_end; ++iter) {
+          this->Boosting();
+          for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
+            const int model_index = iter * this->num_tree_per_iteration_ + tree_id;
+            const auto entry = this->merged_member_trees_[static_cast<size_t>(model_index)];
+            const std::unique_ptr<Tree> old_tree = this->UnscaleMergedMemberTree(model_index);
+            const uint8_t rb = (iter == span_start) ? m_rebuild_first[static_cast<size_t>(tree_id)] : 0;
+            const double isc = m_init_scores[static_cast<size_t>(tree_id)];
+            const double m_shrink = (entry.learning_rate > 0.0) ? entry.learning_rate : shrinkage;
+            nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+                &nccl_gbdt_components_,
+                [&merged_scores, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, &old_tree,
+                 entry, rb, isc, m_shrink, d_decay](NCCLGBDTComponent* thread_data) {
+                  const data_size_t n_loc = thread_data->num_data_in_gpu();
+                  const data_size_t start = fp ? 0 : thread_data->data_start_index();
+                  auto& local_leaf_pred = rank_leaf_bufs[static_cast<size_t>(thread_data->local_gpu_rank())];
+                  for (data_size_t i = 0; i < n_loc; ++i) {
+                    local_leaf_pred[static_cast<size_t>(i)] =
+                        tree_leaf_prediction[static_cast<size_t>(start + i) * ncol + static_cast<size_t>(model_index)];
+                  }
+                  const size_t offset = NCCLClassMajorOffset(tree_id, n_loc);
+                  Tree* new_tree = thread_data->tree_learner()->FitByExistingTree(
+                      old_tree.get(), local_leaf_pred,
+                      thread_data->gradients() + offset,
+                      thread_data->hessians() + offset);
+                  if (rb != 0) {
+                    const bool has_step = old_tree->num_leaves() > 1;
+                    const bool rescale_step = (rb == 1);
+                    for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
+                      const double old_output = old_tree->LeafOutput(leaf);
+                      const double blended = new_tree->LeafOutput(leaf);
+                      double output;
+                      if (!has_step) {
+                        output = d_decay * old_output + (1.0 - d_decay) * isc;
+                      } else if (rescale_step) {
+                        output = m_shrink * blended + d_decay * (1.0 - m_shrink) * old_output +
+                                 (1.0 - d_decay) * isc;
+                      } else {
+                        output = blended + (1.0 - d_decay) * isc;
+                      }
+                      new_tree->SetLeafOutput(leaf, output);
+                    }
+                    if (new_tree->is_cuda_tree()) {
+                      static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+                    }
+                    if (isc != 0.0) {
+                      thread_data->train_score_updater()->AddScore(-isc, tree_id);
+                    }
+                  }
+                  thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);
+                  new_tree->Shrinkage(entry.scale);
+                  if (entry.bias != 0.0) {
+                    new_tree->AddBias(entry.bias);
+                  }
+                  merged_scores[static_cast<size_t>(thread_data->local_gpu_rank())]->AddScore(
+                      thread_data->tree_learner(), new_tree, tree_id);
+                  thread_data->SetTree(new_tree);
+                });
+            nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+                nccl_gbdt_components_,
+                [this, model_index](NCCLGBDTComponent* thread_data) {
+                  this->models_[static_cast<size_t>(model_index)].reset(thread_data->release_new_tree());
+                });
+            nccl_topology_->RunOnNonMasterDevice<NCCLGBDTComponent, void>(
+                nccl_gbdt_components_,
+                [](NCCLGBDTComponent* thread_data) { thread_data->clear_new_tree(); });
+          }
+          nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+              nccl_gbdt_components_,
+              [](NCCLGBDTComponent* thread_data) {
+                if (thread_data->objective_function() != nullptr) {
+                  thread_data->objective_function()->OnCommitIter();
+                }
+              });
+        }
+      }
+      span_start = span_end;
+    }
+    nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [&merged_scores](NCCLGBDTComponent* thread_data) {
+          thread_data->train_score_updater()->CopyFrom(*merged_scores[static_cast<size_t>(thread_data->local_gpu_rank())]);
+        });
+  } else {
   for (int iter = 0; iter < num_iterations; ++iter) {
     this->Boosting();
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
@@ -699,13 +1000,13 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
 
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
           &nccl_gbdt_components_,
-          [this, tree_leaf_prediction, ncol, model_index, tree_id, old_tree, rebuild_first,
-           init_score, d_decay, shrinkage, fp, use_breiman_rf, is_const_class_rf,
+          [this, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, old_tree, rebuild_first,
+           init_score, d_decay, shrinkage, use_breiman_rf, is_const_class_rf,
            const_class_val, rf_bias,
            breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos](NCCLGBDTComponent* thread_data) {
             const data_size_t n_loc = thread_data->num_data_in_gpu();
             const data_size_t start = fp ? 0 : thread_data->data_start_index();
-            std::vector<int> local_leaf_pred(static_cast<size_t>(n_loc));
+            auto& local_leaf_pred = rank_leaf_bufs[static_cast<size_t>(thread_data->local_gpu_rank())];
             for (data_size_t i = 0; i < n_loc; ++i) {
               local_leaf_pred[static_cast<size_t>(i)] =
                   tree_leaf_prediction[static_cast<size_t>(start + i) * ncol + static_cast<size_t>(model_index)];
@@ -788,6 +1089,22 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
           }
         });
   }
+  }
+  if (this->num_init_iteration_ > 0) {
+    this->init_iterations_need_scoring_ = true;
+  }
+  if (ignore_dataset_init_score) {
+    this->refitted_dropped_init_score_ = true;
+    this->continued_from_init_score_ = false;
+  }
+  for (auto& score_updater : this->valid_score_updater_) {
+    if (ignore_dataset_init_score) {
+      score_updater->ZeroScores();
+    } else {
+      score_updater->ResetToInitScore();
+    }
+    this->AddModelScoresToUpdater(score_updater.get(), score_updater->data(), 0, num_iterations);
+  }
   if (this->average_output_ && num_iterations > 1) {
     const double scale = 1.0 / static_cast<double>(num_iterations);
     const int n_trees = this->num_tree_per_iteration_;
@@ -798,6 +1115,11 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             thread_data->train_score_updater()->MultiplyScore(scale, tree_id);
           }
         });
+    for (auto& score_updater : this->valid_score_updater_) {
+      for (int tree_id = 0; tree_id < n_trees; ++tree_id) {
+        score_updater->MultiplyScore(scale, tree_id);
+      }
+    }
   }
   if (this->config_->boosting == std::string("dart")) {
     const size_t init_start = static_cast<size_t>(this->num_init_iteration_) *
@@ -1174,7 +1496,26 @@ void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const boo
   const int n_outputs = this->NumOutputPerIteration();
   const bool vec_mode = (this->leaf_value_dim_ > 1);
   const size_t n_models = this->models_.size();
-  const size_t init_start = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+  const size_t init_boundary = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+  const size_t start_m = this->init_iterations_need_scoring_ ? 0 : init_boundary;
+  // If any refitted or foreign tree needs real-threshold scoring (e.g. categorical/linear/oblique/straddling bins),
+  // delegate to RescoreModelsToRanksAndValid which handles all split types accurately.
+  if (this->train_data_ != nullptr) {
+    for (size_t m = start_m; m < n_models; ++m) {
+      const Tree* tree = this->models_[m].get();
+      if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+        continue;
+      }
+      if (m < init_boundary || !tree->HasDatasetScoringMetadata()) {
+        if (!tree->TryRebindForNumericalDataset(this->train_data_)) {
+          Log::Warning("NCCL rescoring falling back to CPU host for refitted or foreign tree(s) "
+                       "with categorical/oblique/linear/non-rebindable splits.");
+          RescoreModelsToRanksAndValid(nullptr, update_valid, divide_by_iter);
+          return;
+        }
+      }
+    }
+  }
   const int total_iters = this->iter_ + this->num_init_iteration_;
   const double inv_total = (divide_by_iter && total_iters > 0) ? (1.0 / static_cast<double>(total_iters)) : 1.0;
 
@@ -1187,13 +1528,17 @@ void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const boo
   if (this->train_data_ != nullptr) {
     nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
         nccl_gbdt_components_,
-        [this, &birth_view_indices, n_trees, n_outputs, vec_mode, n_models, init_start,
+        [this, &birth_view_indices, n_trees, n_outputs, vec_mode, n_models, start_m, init_boundary,
          divide_by_iter, total_iters, inv_total, master_device_id](NCCLGBDTComponent* thread_data) {
-          thread_data->ResetTrainScoreToInitScore();
+          if (this->refitted_dropped_init_score_) {
+            thread_data->ZeroTrainScore();
+          } else {
+            thread_data->ResetTrainScoreToInitScore();
+          }
           ScoreUpdater* su = thread_data->train_score_updater();
           const Dataset* orig_ds = su->data();
           const bool is_master = (thread_data->gpu_device_id() == master_device_id);
-          for (size_t m = init_start; m < n_models; ++m) {
+          for (size_t m = start_m; m < n_models; ++m) {
             const Tree* tree = this->models_[m].get();
             const int birth_iter = static_cast<int>(m / static_cast<size_t>(n_trees)) - this->num_init_iteration_;
             const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
@@ -1208,11 +1553,17 @@ void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const boo
                 ? birth_view_indices[static_cast<size_t>(birth_iter)]
                 : -1;
             const Dataset* birth_shard = thread_data->DatasetForViewIndex(view_idx);
-            NCCLGBDTComponent::RestoreOriginalColumnViewForDataset(birth_shard != nullptr ? birth_shard : orig_ds);
+            const Dataset* active_ds = (birth_shard != nullptr) ? birth_shard : orig_ds;
+            NCCLGBDTComponent::RestoreOriginalColumnViewForDataset(active_ds);
             if (birth_shard != nullptr && birth_shard != orig_ds) {
               su->SetData(birth_shard);
             }
-            if (is_master && tree->is_cuda_tree()) {
+            if (m < init_boundary || !tree->HasDatasetScoringMetadata()) {
+              auto rebound = tree->TryRebindForNumericalDataset(active_ds);
+              CHECK_NOTNULL(rebound.get());
+              CUDATree rank_tree(rebound.get());
+              su->AddScore(&rank_tree, c);
+            } else if (is_master && tree->is_cuda_tree()) {
               su->AddScore(tree, c);
             } else {
               CUDATree rank_tree(tree);
@@ -1233,11 +1584,15 @@ void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const boo
   if (update_valid && !this->valid_score_updater_.empty()) {
     nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
         nccl_gbdt_components_,
-        [this, n_trees, n_outputs, vec_mode, n_models, init_start,
+        [this, n_trees, n_outputs, vec_mode, n_models, start_m, init_boundary,
          divide_by_iter, total_iters, inv_total](NCCLGBDTComponent* /*thread_data*/) {
           for (auto& score_updater : this->valid_score_updater_) {
-            score_updater->ResetToInitScore();
-            for (size_t m = init_start; m < n_models; ++m) {
+            if (this->refitted_dropped_init_score_) {
+              score_updater->ZeroScores();
+            } else {
+              score_updater->ResetToInitScore();
+            }
+            for (size_t m = start_m; m < n_models; ++m) {
               const Tree* tree = this->models_[m].get();
               const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
               if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
@@ -1245,6 +1600,11 @@ void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const boo
                 for (int t = 0; t < planes; ++t) {
                   score_updater->AddScore(tree->LeafOutput(0, t), c + t);
                 }
+              } else if (m < init_boundary || !tree->HasDatasetScoringMetadata()) {
+                auto rebound = tree->TryRebindForNumericalDataset(score_updater->data());
+                CHECK_NOTNULL(rebound.get());
+                CUDATree rank_tree(rebound.get());
+                score_updater->AddScore(&rank_tree, c);
               } else {
                 score_updater->AddScore(tree, c);
               }

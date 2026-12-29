@@ -1329,6 +1329,349 @@ void Tree::AddPredictionToScore(const Dataset* data, data_size_t num_data, doubl
   }
 }
 
+std::unique_ptr<Tree> Tree::TryRebindForNumericalDataset(const Dataset* data) const {
+  if (data == nullptr || num_leaves_ <= 1 || is_linear_ || num_cat_ > 0 || num_oblique_ > 0) {
+    return nullptr;
+  }
+  const int n_nodes = num_leaves_ - 1;
+  std::vector<int> new_inner(static_cast<size_t>(n_nodes), -1);
+  std::vector<uint32_t> new_thr_bin(static_cast<size_t>(n_nodes), 0u);
+  for (int u = 0; u < n_nodes; ++u) {
+    if (!IsNumericalSplit(u) || GetDecisionType(decision_type_[u], kObliqueMask)) {
+      return nullptr;
+    }
+    const int rf = split_feature_[u];
+    if (rf < 0 || rf >= data->num_total_features()) {
+      return nullptr;
+    }
+    const int inner = data->InnerFeatureIndex(rf);
+    if (inner < 0) {
+      return nullptr;
+    }
+    const BinMapper* bm = data->FeatureBinMapper(inner);
+    if (bm == nullptr || bm->bin_type() != BinType::NumericalBin) {
+      return nullptr;
+    }
+    const uint8_t node_mtype = GetMissingType(decision_type_[u]);
+    if (node_mtype != static_cast<uint8_t>(bm->missing_type())) {
+      return nullptr;
+    }
+    const int nb = bm->num_bin();
+    const int valid_nb = (bm->missing_type() == MissingType::NaN) ? (nb - 1) : nb;
+    if (valid_nb <= 0) {
+      return nullptr;
+    }
+    const double thr = threshold_[u];
+    int last_left = -1;
+    for (int b = 0; b < valid_nb; ++b) {
+      if (bm->missing_type() == MissingType::Zero && b == static_cast<int>(bm->GetDefaultBin())) {
+        continue;  // zero bin is routed by default_left in NumericalDecisionInner
+      }
+      const double hi = bm->BinToValue(static_cast<uint32_t>(b));
+      if (hi <= thr) {
+        if (last_left + 1 != b && !(bm->missing_type() == MissingType::Zero &&
+                                    last_left + 1 == static_cast<int>(bm->GetDefaultBin()) && last_left + 2 == b)) {
+          return nullptr;
+        }
+        last_left = b;
+      } else {
+        const bool strictly_right = (b > 0 && bm->BinToValue(static_cast<uint32_t>(b - 1)) >= thr);
+        if (!strictly_right && !(b == 0 && bm->min_val() > thr)) {
+          return nullptr;  // threshold straddles this bin
+        }
+      }
+    }
+    if (last_left < 0) {
+      return nullptr;  // unsigned threshold_in_bin_ cannot represent "no bin <= threshold"
+    }
+    new_inner[static_cast<size_t>(u)] = inner;
+    new_thr_bin[static_cast<size_t>(u)] = static_cast<uint32_t>(last_left);
+  }
+  std::unique_ptr<Tree> rebound(new Tree(*this));
+  rebound->split_feature_inner_ = std::move(new_inner);
+  rebound->threshold_in_bin_ = std::move(new_thr_bin);
+  return rebound;
+}
+
+void Tree::AddPredictionToScoreByRealThreshold(const Dataset* data,
+                                               data_size_t num_data,
+                                               double* score) const {
+  if (num_data <= 0) {
+    return;
+  }
+  if (!is_linear_ && num_leaves_ <= 1) {
+    if (leaf_value_dim_ > 1) {
+      const size_t plane_stride = data != nullptr ? static_cast<size_t>(data->num_data())
+                                                  : static_cast<size_t>(num_data);
+      for (int t = 0; t < leaf_value_dim_; ++t) {
+        const double val = LeafOutput(0, t);
+        if (val != 0.0) {
+          double* plane_score = score + static_cast<size_t>(t) * plane_stride;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
+          for (data_size_t i = 0; i < num_data; ++i) {
+            plane_score[i] += val;
+          }
+        }
+      }
+      return;
+    }
+    if (leaf_value_[0] != 0.0) {
+      const double val = leaf_value_[0];
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data >= 1024)
+      for (data_size_t i = 0; i < num_data; ++i) {
+        score[i] += val;
+      }
+    }
+    return;
+  }
+  CHECK_NOTNULL(data);
+  if (is_linear_ && !data->has_raw()) {
+    Log::Fatal("Scoring a linear tree on a Dataset requires raw feature values "
+               "(construct the Dataset with linear_tree=true or reference=train_set).");
+  }
+  const int n_nodes = std::max(0, num_leaves_ - 1);
+  if (num_oblique_ > 0 && !data->has_raw()) {
+    Log::Fatal("Scoring a sparse oblique tree on a Dataset requires raw feature values "
+               "(construct the Dataset with split_axis=sparse_oblique or reference=train_set).");
+  }
+
+  std::vector<int> used_real_feats;
+  std::unordered_map<int, int> real_to_slot;
+  auto reg_feat = [&](int rf) -> int {
+    auto it = real_to_slot.find(rf);
+    if (it != real_to_slot.end()) {
+      return it->second;
+    }
+    const int slot = static_cast<int>(used_real_feats.size());
+    real_to_slot[rf] = slot;
+    used_real_feats.push_back(rf);
+    return slot;
+  };
+
+  std::vector<int> node_slot(static_cast<size_t>(n_nodes), -1);
+  for (int u = 0; u < n_nodes; ++u) {
+    if (!GetDecisionType(decision_type_[u], kObliqueMask)) {
+      node_slot[static_cast<size_t>(u)] = reg_feat(split_feature_[u]);
+    }
+  }
+  std::vector<int> ob_term_slot;
+  if (num_oblique_ > 0) {
+    ob_term_slot.resize(oblique_features_.size(), -1);
+    for (size_t k = 0; k < oblique_features_.size(); ++k) {
+      ob_term_slot[k] = reg_feat(oblique_features_[k]);
+    }
+  }
+
+  const size_t n_slots = used_real_feats.size();
+  std::vector<int> slot_inner(n_slots, -1);
+  std::vector<const float*> slot_raw(n_slots, nullptr);
+  std::vector<const double*> slot_raw_double(n_slots, nullptr);
+  std::vector<std::vector<double>> slot_bin_val(n_slots);
+  for (size_t s = 0; s < n_slots; ++s) {
+    const int rf = used_real_feats[s];
+    const int inner = (rf >= 0 && rf < data->num_total_features()) ? data->InnerFeatureIndex(rf) : -1;
+    slot_inner[s] = inner;
+    if (inner >= 0) {
+      const BinMapper* bm = data->FeatureBinMapper(inner);
+      if (data->has_raw() && bm->bin_type() == BinType::NumericalBin) {
+        slot_raw[s] = data->raw_index(inner);
+        slot_raw_double[s] = data->raw_index_double(inner);
+      }
+      if (num_oblique_ > 0 && slot_raw[s] == nullptr && slot_raw_double[s] == nullptr) {
+        const int nb = bm->num_bin();
+        slot_bin_val[s].resize(static_cast<size_t>(nb));
+        for (int b = 0; b < nb; ++b) {
+          if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+            slot_bin_val[s][static_cast<size_t>(b)] = std::numeric_limits<double>::quiet_NaN();
+          } else {
+            slot_bin_val[s][static_cast<size_t>(b)] = bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+          }
+        }
+      }
+    }
+  }
+
+  // Precompute per-node bin -> routing lookup tables using real thresholds:
+  // 0 = go right, 1 = go left, 2 = threshold straddles this bin (resolve from raw value when available).
+  std::vector<std::vector<uint8_t>> node_go_left(static_cast<size_t>(n_nodes));
+  std::vector<uint8_t> node_const_left(static_cast<size_t>(n_nodes), 0);
+  std::vector<uint8_t> node_ambiguous_fallback_left(static_cast<size_t>(n_nodes), 0);
+  bool warned_dropped_split_feat = false;
+  bool warned_straddling_bin_no_raw = false;
+  for (int u = 0; u < n_nodes; ++u) {
+    if (GetDecisionType(decision_type_[u], kObliqueMask)) {
+      continue;
+    }
+    const int s = node_slot[static_cast<size_t>(u)];
+    const int inner = slot_inner[static_cast<size_t>(s)];
+    if (inner < 0) {
+      if (!warned_dropped_split_feat) {
+        Log::Warning("Scoring a refitted tree on a Dataset that dropped constant split feature %d; "
+                     "routing assumes 0.0 for the dropped feature (pass reference=train_set to preserve bins).",
+                     split_feature_[u]);
+        warned_dropped_split_feat = true;
+      }
+      node_const_left[static_cast<size_t>(u)] = (Decision(0.0, u) == left_child_[u]) ? 1u : 0u;
+      continue;
+    }
+    const BinMapper* bm = data->FeatureBinMapper(inner);
+    const int nb = bm->num_bin();
+    auto& lut = node_go_left[static_cast<size_t>(u)];
+    lut.resize(static_cast<size_t>(nb), 0u);
+    if (IsNumericalSplit(u)) {
+      const uint8_t node_mtype = GetMissingType(decision_type_[u]);
+      const bool def_left = GetDecisionType(decision_type_[u], kDefaultLeftMask);
+      const double thr = threshold_[u];
+      const int valid_nb = (bm->missing_type() == MissingType::NaN) ? (nb - 1) : nb;
+      const bool has_raw_col = (slot_raw_double[static_cast<size_t>(s)] != nullptr ||
+                                slot_raw[static_cast<size_t>(s)] != nullptr);
+      for (int b = 0; b < nb; ++b) {
+        uint8_t route = 0u;
+        if (bm->missing_type() == MissingType::NaN && b == nb - 1) {
+          route = (NumericalDecision(std::numeric_limits<double>::quiet_NaN(), u) == left_child_[u]) ? 1u : 0u;
+        } else if (bm->missing_type() == MissingType::Zero && b == static_cast<int>(bm->GetDefaultBin())) {
+          route = (NumericalDecision(0.0, u) == left_child_[u]) ? 1u : 0u;
+        } else if (node_mtype == MissingType::Zero && b == static_cast<int>(bm->GetDefaultBin()) &&
+                   bm->BinRepresentativeValue(static_cast<uint32_t>(b)) == 0.0) {
+          route = def_left ? 1u : 0u;
+        } else if (bm->bin_type() == BinType::NumericalBin && b < valid_nb) {
+          const double hi = bm->BinToValue(static_cast<uint32_t>(b));
+          if (hi <= thr) {
+            route = 1u;
+          } else if (b > 0 && bm->BinToValue(static_cast<uint32_t>(b - 1)) >= thr) {
+            route = 0u;
+          } else if (has_raw_col) {
+            route = 2u;  // exact raw value will resolve this straddling bin per row
+          } else {
+            if (!warned_straddling_bin_no_raw) {
+              Log::Warning("Scoring a refitted tree whose threshold (%.17g) on feature %d straddles a bin of an "
+                           "evaluation Dataset without raw values; using bin midpoint approximation "
+                           "(construct the Dataset with reference=train_set or retain raw values for exact routing).",
+                           thr, split_feature_[u]);
+              warned_straddling_bin_no_raw = true;
+            }
+            route = (NumericalDecision(bm->BinRepresentativeValue(static_cast<uint32_t>(b)), u) == left_child_[u])
+                        ? 1u
+                        : 0u;
+          }
+        } else {
+          route = (NumericalDecision(bm->BinRepresentativeValue(static_cast<uint32_t>(b)), u) == left_child_[u])
+                      ? 1u
+                      : 0u;
+        }
+        lut[static_cast<size_t>(b)] = route;
+      }
+      node_ambiguous_fallback_left[static_cast<size_t>(u)] = def_left ? 1u : 0u;
+    } else {
+      for (int b = 0; b < nb; ++b) {
+        // Categorical BinMapper encodes missing/unknown in bin 0 (negative sentinel in bin_2_categorical_[0]);
+        // BinToValue(b) returns the exact category integer (or negative sentinel) for every bin.
+        const double cat_val = (bm->bin_type() == BinType::CategoricalBin)
+                                   ? bm->BinToValue(static_cast<uint32_t>(b))
+                                   : bm->BinRepresentativeValue(static_cast<uint32_t>(b));
+        lut[static_cast<size_t>(b)] = (CategoricalDecision(cat_val, u) == left_child_[u]) ? 1u : 0u;
+      }
+    }
+  }
+
+  // Linear leaf raw pointers resolved from real feature indices.
+  const bool eval_linear = is_linear_ &&
+                           static_cast<int>(leaf_features_.size()) >= num_leaves_ &&
+                           static_cast<int>(leaf_coeff_.size()) >= num_leaves_ &&
+                           static_cast<int>(leaf_const_.size()) >= num_leaves_;
+  std::vector<std::vector<const float*>> lin_feat_ptrs;
+  if (eval_linear) {
+    lin_feat_ptrs.resize(static_cast<size_t>(num_leaves_));
+    for (int leaf = 0; leaf < num_leaves_; ++leaf) {
+      for (int rf : leaf_features_[static_cast<size_t>(leaf)]) {
+        const int inner = (rf >= 0 && rf < data->num_total_features()) ? data->InnerFeatureIndex(rf) : -1;
+        const float* ptr = (inner >= 0) ? data->raw_index(inner) : nullptr;
+        lin_feat_ptrs[static_cast<size_t>(leaf)].push_back(ptr);
+      }
+    }
+  }
+
+  const size_t plane_stride = static_cast<size_t>(data->num_data());
+  Threading::For<data_size_t>(0, num_data, 512, [&](int, data_size_t start, data_size_t end) {
+    std::vector<std::unique_ptr<BinIterator>> iters(n_slots);
+    for (size_t s = 0; s < n_slots; ++s) {
+      if (slot_inner[s] >= 0) {
+        iters[s].reset(data->FeatureIterator(slot_inner[s]));
+        iters[s]->Reset(start);
+      }
+    }
+    for (data_size_t i = start; i < end; ++i) {
+      int node = (num_leaves_ > 1) ? 0 : ~0;
+      while (node >= 0) {
+        if (num_oblique_ > 0 && GetDecisionType(decision_type_[node], kObliqueMask)) {
+          const int ob_idx = oblique_node_idx_[node];
+          const int b0 = oblique_boundaries_[ob_idx];
+          const int b1 = oblique_boundaries_[ob_idx + 1];
+          double acc = 0.0;
+          for (int k = b0; k < b1; ++k) {
+            const int s = ob_term_slot[static_cast<size_t>(k)];
+            double v = oblique_imputes_[static_cast<size_t>(k)];
+            if (slot_raw_double[static_cast<size_t>(s)] != nullptr) {
+              const double rv = slot_raw_double[static_cast<size_t>(s)][i];
+              if (!std::isnan(rv)) v = rv;
+            } else if (slot_raw[static_cast<size_t>(s)] != nullptr) {
+              const double rv = static_cast<double>(slot_raw[static_cast<size_t>(s)][i]);
+              if (!std::isnan(rv)) v = rv;
+            } else if (iters[static_cast<size_t>(s)] != nullptr) {
+              const uint32_t bin = iters[static_cast<size_t>(s)]->Get(i);
+              const double bv = slot_bin_val[static_cast<size_t>(s)][bin];
+              if (!std::isnan(bv)) v = bv;
+            }
+            acc += oblique_weights_[static_cast<size_t>(k)] * v;
+          }
+          node = (acc <= threshold_[node]) ? left_child_[node] : right_child_[node];
+        } else {
+          const int s = node_slot[static_cast<size_t>(node)];
+          bool go_left = false;
+          if (iters[static_cast<size_t>(s)] != nullptr) {
+            const uint32_t bin = iters[static_cast<size_t>(s)]->Get(i);
+            const auto& lut = node_go_left[static_cast<size_t>(node)];
+            const uint8_t route = (bin < lut.size()) ? lut[bin] : 0u;
+            if (route == 2u) {
+              const double rv = (slot_raw_double[static_cast<size_t>(s)] != nullptr)
+                                    ? slot_raw_double[static_cast<size_t>(s)][i]
+                                    : static_cast<double>(slot_raw[static_cast<size_t>(s)][i]);
+              go_left = (NumericalDecision(rv, node) == left_child_[node]);
+            } else {
+              go_left = (route != 0u);
+            }
+          } else {
+            go_left = (node_const_left[static_cast<size_t>(node)] != 0u);
+          }
+          node = go_left ? left_child_[node] : right_child_[node];
+        }
+      }
+      const int leaf = ~node;
+      if (eval_linear) {
+        double add_score = leaf_const_[static_cast<size_t>(leaf)];
+        bool nan_found = false;
+        const auto& coeffs = leaf_coeff_[static_cast<size_t>(leaf)];
+        const auto& ptrs = lin_feat_ptrs[static_cast<size_t>(leaf)];
+        for (size_t j = 0; j < coeffs.size(); ++j) {
+          const float feat_val = (ptrs[j] != nullptr) ? ptrs[j][i] : 0.0f;
+          if (!std::isfinite(feat_val)) {
+            nan_found = true;
+            break;
+          }
+          add_score += coeffs[j] * feat_val;
+        }
+        score[i] += nan_found ? leaf_value_[static_cast<size_t>(leaf)] : add_score;
+      } else if (leaf_value_dim_ > 1) {
+        for (int t = 0; t < leaf_value_dim_; ++t) {
+          score[static_cast<size_t>(t) * plane_stride + static_cast<size_t>(i)] += LeafOutput(leaf, t);
+        }
+      } else {
+        score[i] += leaf_value_[static_cast<size_t>(leaf)];
+      }
+    }
+  });
+}
+
 void Tree::AddPredictionToScore(const Dataset* data,
   const data_size_t* used_data_indices,
   data_size_t num_data, double* score) const {

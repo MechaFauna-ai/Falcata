@@ -58,7 +58,7 @@ std::unique_ptr<Booster> Booster::Clone(int start_iteration, int num_iteration) 
 }
 
 Booster::Booster(const Dataset* train_data,
-        const char* parameters, const Booster* init_model) {
+        const char* parameters, const Booster* init_model, bool continued_from_init_score) {
   auto param = Config::Str2Map(parameters);
   config_.Set(param);
   OMP_SET_NUM_THREADS(config_.num_threads);
@@ -99,6 +99,9 @@ Booster::Booster(const Dataset* train_data,
                   Common::ConstPtrInVectorWrapper<Metric>(train_metric_));
   if (init_model != nullptr) {
     MergeFrom(init_model);
+    if (continued_from_init_score && train_data_->metadata().init_score() != nullptr) {
+      boosting_->SetContinuedFromInitScore(true);
+    }
   }
 }
 
@@ -1792,7 +1795,8 @@ int FLC_BoosterCreateContinued(const DatasetHandle train_data,
   const Dataset* p_train_data = reinterpret_cast<const Dataset*>(train_data);
   CheckDatasetFinished(p_train_data, "train on the Dataset");
   auto ret = std::unique_ptr<Booster>(
-      new Booster(p_train_data, parameters, reinterpret_cast<const Booster*>(init_model)));
+      new Booster(p_train_data, parameters, reinterpret_cast<const Booster*>(init_model),
+                  p_train_data->metadata().init_score() != nullptr));
   *out = ret.release();
   API_END();
 }
@@ -1949,6 +1953,41 @@ int FLC_BoosterGetLinear(BoosterHandle handle, int* out) {
     *out = 1;
   } else {
     *out = 0;
+  }
+  API_END();
+}
+
+int FLC_BoosterGetAverageOutput(BoosterHandle handle, int* out) {
+  API_BEGIN();
+  if (handle == nullptr || out == nullptr) {
+    Log::Fatal("FLC_BoosterGetAverageOutput: handle and out must not be null.");
+  }
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  const auto lock = ref_booster->SharedLock();
+  *out = ref_booster->GetBoosting()->IsAverageOutput() ? 1 : 0;
+  API_END();
+}
+
+int FLC_BoosterNormalizeInitScore(BoosterHandle handle, double* scores, int64_t num_scores) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterNormalizeInitScore: handle must not be null.");
+  }
+  if (num_scores < 0 || (num_scores > 0 && scores == nullptr)) {
+    Log::Fatal("FLC_BoosterNormalizeInitScore: invalid scores buffer or num_scores.");
+  }
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  const auto lock = ref_booster->SharedLock();
+  const auto* boosting = ref_booster->GetBoosting();
+  if (boosting->IsAverageOutput() && num_scores > 0) {
+    const int num_iter = boosting->GetCurrentIteration();
+    if (num_iter > 1) {
+      const double inv = 1.0 / static_cast<double>(num_iter);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1024) if (num_scores >= 4096)
+      for (int64_t i = 0; i < num_scores; ++i) {
+        scores[i] *= inv;
+      }
+    }
   }
   API_END();
 }

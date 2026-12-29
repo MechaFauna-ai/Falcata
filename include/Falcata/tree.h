@@ -277,6 +277,21 @@ class Tree {
                             data_size_t num_data, double* score) const;
 
   /*!
+  * \brief Score a Dataset using this tree's real feature indices and thresholds (not training bin indices).
+  *        Safe for trees loaded from a model file or refitted onto a Dataset with different bin mappers.
+  */
+  void AddPredictionToScoreByRealThreshold(const Dataset* data,
+                                           data_size_t num_data,
+                                           double* score) const;
+
+  /*!
+  * \brief Clone this tree with split_feature_inner_ / threshold_in_bin_ bound exactly to \p data's numerical
+  *        bin mappers, so device-side CUDATree scoring can run without host fallbacks. Returns nullptr when any
+  *        node is categorical, oblique, linear, dropped, straddles a bin, or has a mismatched missing type.
+  */
+  std::unique_ptr<Tree> TryRebindForNumericalDataset(const Dataset* data) const;
+
+  /*!
   * \brief Route binned training rows through this tree and write their leaf indices.
   * \param data The dataset
   * \param used_data_indices Row indices to route (must be non-null)
@@ -468,6 +483,8 @@ class Tree {
   }
 
   inline double shrinkage() const { return shrinkage_; }
+
+  inline void SetShrinkage(double shrinkage) { shrinkage_ = shrinkage; }
 
   /*! \brief Unscaled birth values of a tree's outputs for lossless lazy scale restoration. */
   struct LeafScaleSnapshot {

@@ -95,7 +95,8 @@ class Booster {
   explicit Booster(std::unique_ptr<Boosting> boosting);
 
   /*! \brief init_model, if given, is the model to continue: its ordinal_thresholds are used and its trees copied */
-  Booster(const Dataset* train_data, const char* parameters, const Booster* init_model = nullptr);
+  Booster(const Dataset* train_data, const char* parameters, const Booster* init_model = nullptr,
+          bool continued_from_init_score = false);
 
   std::unique_ptr<Booster> Clone(int start_iteration, int num_iteration) const;
 

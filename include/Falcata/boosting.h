@@ -1132,6 +1132,15 @@ class FALCATA_EXPORT Boosting {
 
   virtual bool IsLinear() const { return false; }
 
+  /*! \brief Whether this model averages its trees' outputs across iterations (random forest). */
+  virtual bool IsAverageOutput() const { return false; }
+
+  /*! \brief Fold 1 / num_iterations into each tree and switch from averaged to summed outputs. */
+  virtual void ConvertAveragedToSum() {}
+
+  /*! \brief Mark whether train/valid Dataset init_score holds predictions of the initial [0, num_init_iteration_) trees. */
+  virtual void SetContinuedFromInitScore(bool /*continued*/) {}
+
   /*! \brief Whether this boosting model is a native C++ CompositeBoosting. */
   virtual bool IsComposite() const { return false; }
 

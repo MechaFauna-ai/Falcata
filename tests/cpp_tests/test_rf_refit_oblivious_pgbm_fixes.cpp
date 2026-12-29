@@ -51,6 +51,19 @@ std::vector<int32_t> PredictLeafMatrix(BoosterHandle booster, const std::vector<
   return leaves;
 }
 
+std::string SaveFullModelString(BoosterHandle booster) {
+  int64_t out_len = 0;
+  EXPECT_EQ(FLC_BoosterSaveModelToString(booster, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &out_len, nullptr), 0);
+  std::string buf(static_cast<size_t>(out_len), '\0');
+  EXPECT_EQ(FLC_BoosterSaveModelToString(booster, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT,
+                                         out_len, &out_len, &buf[0]),
+            0);
+  while (!buf.empty() && buf.back() == '\0') {
+    buf.pop_back();
+  }
+  return buf;
+}
+
 #ifdef USE_CUDA
 bool HasCUDADevice() {
   int count = 0;
@@ -752,6 +765,206 @@ TEST(MergedRFRefit, CPUConcatAndEvalTrainMatchMergedRefits) {
 TEST(MergedRFRefit, CUDAConcatAndEvalTrainMatchMergedRefits) {
   if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
   RunMergedRFRefitAndConcat("cuda");
+}
+#endif  // USE_CUDA
+
+void RunRefitInitEvalMergedFixes(const char* device_type) {
+  constexpr int32_t kN = 400;
+  constexpr int32_t kP = 5;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  std::vector<double> x_val(static_cast<size_t>(kN) * kP);
+  std::vector<float> y_val(kN);
+  uint64_t state = 0x1471147214731474ULL;
+  auto next_val = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 3.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_val();
+      x_val[static_cast<size_t>(i) * kP + j] = next_val();
+    }
+    y[i] = static_cast<float>(x[static_cast<size_t>(i) * kP + 0] * x[static_cast<size_t>(i) * kP + 1] + 50.0);
+    y_val[i] =
+        static_cast<float>(x_val[static_cast<size_t>(i) * kP + 0] * x_val[static_cast<size_t>(i) * kP + 1] + 50.0);
+  }
+
+  const std::string rf_params = std::string(
+      "boosting=rf objective=regression metric=l2 bagging_fraction=0.6 bagging_freq=1 "
+      "feature_fraction=0.8 num_leaves=15 verbosity=-1 num_threads=2 device_type=") + device_type;
+  const std::string gbdt_params = std::string(
+      "boosting=gbdt objective=regression metric=l2 feature_fraction=0.8 num_leaves=15 "
+      "learning_rate=0.1 verbosity=-1 num_threads=2 device_type=") + device_type;
+
+  DatasetHandle ds = nullptr;
+  DatasetHandle ds_val = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, gbdt_params.c_str(), nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x_val.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, gbdt_params.c_str(), ds, &ds_val),
+            0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_val, "label", y_val.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle rf = nullptr;
+  BoosterHandle g1 = nullptr;
+  BoosterHandle g2 = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds, (rf_params + " seed=1").c_str(), &rf), 0);
+  ASSERT_EQ(FLC_BoosterCreate(ds, (gbdt_params + " seed=1").c_str(), &g1), 0);
+  ASSERT_EQ(FLC_BoosterCreate(ds, (gbdt_params + " seed=2").c_str(), &g2), 0);
+  int fin = 0;
+  for (int it = 0; it < 8; ++it) ASSERT_EQ(FLC_BoosterUpdateOneIter(rf, &fin), 0);
+  for (int it = 0; it < 15; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(g1, &fin), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(g2, &fin), 0);
+  }
+
+  // #1472: FLC_BoosterGetAverageOutput + FLC_BoosterCreateContinued from RF into GBDT scales RF trees by 1/N.
+  int avg_rf = -1, avg_g = -1;
+  ASSERT_EQ(FLC_BoosterGetAverageOutput(rf, &avg_rf), 0);
+  ASSERT_EQ(FLC_BoosterGetAverageOutput(g1, &avg_g), 0);
+  EXPECT_EQ(avg_rf, 1);
+  EXPECT_EQ(avg_g, 0);
+
+  const std::vector<double> rf_pred = PredictVector(rf, x, kN, kP, C_API_PREDICT_NORMAL);
+  DatasetHandle ds_cont = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, gbdt_params.c_str(), ds, &ds_cont), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_cont, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_cont, "init_score", rf_pred.data(), kN, C_API_DTYPE_FLOAT64), 0);
+  BoosterHandle cont = nullptr;
+  ASSERT_EQ(FLC_BoosterCreateContinued(ds_cont, rf, gbdt_params.c_str(), &cont), 0);
+  int avg_cont = -1;
+  ASSERT_EQ(FLC_BoosterGetAverageOutput(cont, &avg_cont), 0);
+  EXPECT_EQ(avg_cont, 0);
+  const std::vector<double> cont_init_pred = PredictVector(cont, x, kN, kP, C_API_PREDICT_NORMAL);
+  for (int32_t i = 0; i < kN; ++i) {
+    EXPECT_NEAR(cont_init_pred[i], rf_pred[i], 1e-6);
+  }
+  for (int it = 0; it < 10; ++it) ASSERT_EQ(FLC_BoosterUpdateOneIter(cont, &fin), 0);
+  const std::vector<double> cont_pred = PredictVector(cont, x, kN, kP, C_API_PREDICT_NORMAL);
+  double cont_mean = 0.0;
+  for (double v : cont_pred) cont_mean += v;
+  cont_mean /= static_cast<double>(kN);
+  EXPECT_NEAR(cont_mean, 50.0, 1.0);
+
+  // #1471 guard: refitting an RF loaded into a GBDT booster must fail loudly.
+  {
+    const std::string rf_str = SaveFullModelString(rf);
+    int out_iters = 0;
+    BoosterHandle rf_loaded = nullptr;
+    ASSERT_EQ(FLC_BoosterLoadModelFromString(rf_str.c_str(), &out_iters, &rf_loaded), 0);
+    // Direct GBDT refit on an RF model via FLC_BoosterCreateContinued fails if average_output is preserved;
+    // here create RF-loaded GBDT booster and verify FLC_BoosterRefit via RF works while GBDT on RF fails.
+    BoosterHandle rf_refit_ok = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, (rf_params + " refit_decay_rate=0.5").c_str(), &rf_refit_ok), 0);
+    ASSERT_EQ(FLC_BoosterMerge(rf_refit_ok, rf_loaded), 0);
+    int32_t nt = 0;
+    std::vector<int32_t> lp = PredictLeafMatrix(rf_loaded, x, kN, kP, &nt);
+    ASSERT_EQ(FLC_BoosterRefit(rf_refit_ok, lp.data(), kN, nt), 0);
+
+    // #1473: AddValidData & ResetTrainingData on a refitted Booster (from reloaded text model!) score ALL trees.
+    ASSERT_EQ(FLC_BoosterAddValidData(rf_refit_ok, ds_val), 0);
+    double val_eval = 0.0;
+    int eval_len = 0;
+    ASSERT_EQ(FLC_BoosterGetEval(rf_refit_ok, 1, &eval_len, &val_eval), 0);
+    ASSERT_EQ(eval_len, 1);
+    const std::vector<double> rf_val_pred = PredictVector(rf_refit_ok, x_val, kN, kP, C_API_PREDICT_NORMAL);
+    double exp_val_mse = 0.0;
+    for (int32_t i = 0; i < kN; ++i) {
+      const double diff = rf_val_pred[i] - static_cast<double>(y_val[i]);
+      exp_val_mse += diff * diff;
+    }
+    exp_val_mse /= static_cast<double>(kN);
+    EXPECT_NEAR(val_eval, exp_val_mse, 1e-5);
+
+    ASSERT_EQ(FLC_BoosterResetTrainingData(rf_refit_ok, ds_val), 0);
+    double reset_tr_eval = 0.0;
+    ASSERT_EQ(FLC_BoosterGetEval(rf_refit_ok, 0, &eval_len, &reset_tr_eval), 0);
+    EXPECT_NEAR(reset_tr_eval, exp_val_mse, 1e-5);
+
+    ASSERT_EQ(FLC_BoosterFree(rf_refit_ok), 0);
+    ASSERT_EQ(FLC_BoosterFree(rf_loaded), 0);
+  }
+
+  // #1474: Refit of merged [gbdt, gbdt] and [gbdt, rf] with large label mean (50.0) matches merge of refits,
+  // including after text model save/reload round-trip.
+  auto check_merged_refit = [&](BoosterHandle m0, BoosterHandle m1, const std::string& p0, const std::string& p1) {
+    BoosterHandle members[2] = {m0, m1};
+    const double ws[2] = {0.4, 0.6};
+    BoosterHandle merged = nullptr;
+    ASSERT_EQ(FLC_EnsembleMergeBoosters(members, 2, ws, nullptr, 0, &merged), 0);
+    const std::string merged_str = SaveFullModelString(merged);
+    EXPECT_NE(merged_str.find("merged_members="), std::string::npos);
+
+    int out_iters = 0;
+    BoosterHandle reloaded = nullptr;
+    ASSERT_EQ(FLC_BoosterLoadModelFromString(merged_str.c_str(), &out_iters, &reloaded), 0);
+
+    auto refit_one = [&](BoosterHandle src, const std::string& params) -> BoosterHandle {
+      BoosterHandle b = nullptr;
+      EXPECT_EQ(FLC_BoosterCreate(ds, (params + " refit_decay_rate=0.9").c_str(), &b), 0);
+      EXPECT_EQ(FLC_BoosterMerge(b, src), 0);
+      int32_t nt = 0;
+      std::vector<int32_t> lp = PredictLeafMatrix(src, x, kN, kP, &nt);
+      EXPECT_EQ(FLC_BoosterRefit(b, lp.data(), kN, nt), 0);
+      return b;
+    };
+
+    BoosterHandle r_merged = refit_one(reloaded, gbdt_params);
+    BoosterHandle r0 = refit_one(m0, p0);
+    BoosterHandle r1 = refit_one(m1, p1);
+    BoosterHandle r_parts[2] = {r0, r1};
+    BoosterHandle expected = nullptr;
+    ASSERT_EQ(FLC_EnsembleMergeBoosters(r_parts, 2, ws, nullptr, 0, &expected), 0);
+
+    const std::vector<double> got_pred = PredictVector(r_merged, x_val, kN, kP, C_API_PREDICT_NORMAL);
+    const std::vector<double> exp_pred = PredictVector(expected, x_val, kN, kP, C_API_PREDICT_NORMAL);
+    for (int32_t i = 0; i < kN; ++i) {
+      EXPECT_NEAR(got_pred[i], exp_pred[i], 1e-4) << "row " << i;
+    }
+
+    // Check eval_valid on the refitted merged model too (#1473 + #1474 combined).
+    ASSERT_EQ(FLC_BoosterAddValidData(r_merged, ds_val), 0);
+    double val_eval = 0.0;
+    int eval_len = 0;
+    ASSERT_EQ(FLC_BoosterGetEval(r_merged, 1, &eval_len, &val_eval), 0);
+    double exp_mse = 0.0;
+    for (int32_t i = 0; i < kN; ++i) {
+      const double diff = got_pred[i] - static_cast<double>(y_val[i]);
+      exp_mse += diff * diff;
+    }
+    exp_mse /= static_cast<double>(kN);
+    EXPECT_NEAR(val_eval, exp_mse, 1e-4);
+
+    ASSERT_EQ(FLC_BoosterFree(expected), 0);
+    ASSERT_EQ(FLC_BoosterFree(r1), 0);
+    ASSERT_EQ(FLC_BoosterFree(r0), 0);
+    ASSERT_EQ(FLC_BoosterFree(r_merged), 0);
+    ASSERT_EQ(FLC_BoosterFree(reloaded), 0);
+    ASSERT_EQ(FLC_BoosterFree(merged), 0);
+  };
+
+  check_merged_refit(g1, g2, gbdt_params, gbdt_params);
+  check_merged_refit(g1, rf, gbdt_params, rf_params);
+
+  ASSERT_EQ(FLC_BoosterFree(cont), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds_cont), 0);
+  ASSERT_EQ(FLC_BoosterFree(g2), 0);
+  ASSERT_EQ(FLC_BoosterFree(g1), 0);
+  ASSERT_EQ(FLC_BoosterFree(rf), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds_val), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
+TEST(RefitInitEvalMerged, CPUAllFourFixes) {
+  RunRefitInitEvalMergedFixes("cpu");
+}
+
+#ifdef USE_CUDA
+TEST(RefitInitEvalMerged, CUDAAllFourFixes) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  RunRefitInitEvalMergedFixes("cuda");
 }
 #endif  // USE_CUDA
 

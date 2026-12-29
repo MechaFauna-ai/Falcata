@@ -960,6 +960,27 @@ FALCATA_C_EXPORT int FLC_DatasetAddFeaturesFrom(DatasetHandle target,
 FALCATA_C_EXPORT int FLC_BoosterGetLinear(BoosterHandle handle, int* out);
 
 /*!
+* \brief Get int representing whether booster averages its trees' outputs (e.g. a random forest).
+* \param handle Handle of booster
+* \param[out] out The address to hold 1 if outputs are averaged across iterations, else 0
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterGetAverageOutput(BoosterHandle handle, int* out);
+
+/*!
+* \brief Normalize raw scores produced by ``handle`` into starting margins suitable for ``Dataset`` ``init_score``
+*        when continuing training with a summing booster (such as ``gbdt`` or ``dart``). For an averaged random forest
+*        with ``N > 1`` iterations, divides ``scores[0..num_scores)`` by ``N`` in place; no-op otherwise.
+* \param handle Handle of the initial booster that produced ``scores`` via raw-score prediction
+* \param scores In-out array of raw scores to normalize in place
+* \param num_scores Number of elements in ``scores``
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterNormalizeInitScore(BoosterHandle handle,
+                                                   double* scores,
+                                                   int64_t num_scores);
+
+/*!
 * \brief Get the number of values stored per leaf; > 1 marks a vector-leaf model.
 * \param handle Handle of booster
 * \param[out] out The address to hold the leaf value dimension
@@ -1054,7 +1075,9 @@ FALCATA_C_EXPORT int FLC_BoosterCreate(const DatasetHandle train_data,
  *
  * Like ``FLC_BoosterCreate`` followed by ``FLC_BoosterMerge``, except that with ``objective=ordinal_cdf`` and no
  * ``ordinal_thresholds`` in ``parameters`` the thresholds of ``init_model`` are used instead of being chosen from the
- * new labels. The caller sets the raw scores of ``init_model`` as the ``init_score`` of ``train_data``.
+ * new labels. The caller sets the starting margins of ``init_model`` as the ``init_score`` of ``train_data`` (raw
+ * scores for summed models, or raw scores divided by the number of iterations for an averaged random forest when
+ * continuing with a summing boosting type such as ``gbdt`` or ``dart``).
  * \param train_data Training dataset
  * \param init_model Booster to continue from. It is not changed
  * \param parameters Parameters in format 'key1=value1 key2=value2'

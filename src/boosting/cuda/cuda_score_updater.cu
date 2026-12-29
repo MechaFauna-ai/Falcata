@@ -31,6 +31,24 @@ void CUDAScoreUpdater::LaunchAddScoreConstantKernel(const double val, const size
   AddScoreConstantKernel<<<num_blocks, num_threads_per_block_>>>(val, num_data_, cuda_score_.RawData() + offset);
 }
 
+__global__ void AddScoreVectorKernel(
+  const double* __restrict__ delta,
+  const size_t total_size,
+  double* __restrict__ score) {
+  const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
+  if (idx < total_size) {
+    score[idx] += delta[idx];
+  }
+}
+
+void CUDAScoreUpdater::LaunchAddScoreVectorKernel(const double* device_delta, const size_t total_size) {
+  if (total_size == 0) {
+    return;
+  }
+  const int num_blocks = CUDABlockCount(total_size, num_threads_per_block_);
+  AddScoreVectorKernel<<<num_blocks, num_threads_per_block_>>>(device_delta, total_size, cuda_score_.RawData());
+}
+
 __global__ void MultiplyScoreConstantKernel(
   const double val,
   const data_size_t num_data,

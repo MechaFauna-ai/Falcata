@@ -2796,6 +2796,13 @@ class _InnerPredictor:
         return out_cur_iter.value
 
     @property
+    def is_average_output(self) -> bool:
+        """Return True if this predictor averages its trees' outputs across iterations (random forest)."""
+        out_avg = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterGetAverageOutput(self._handle, ctypes.byref(out_avg)))
+        return out_avg.value != 0
+
+    @property
     def has_cat_ctr_pool(self) -> bool:
         """Return True if this predictor has an embedded CatBoost CTR pool."""
         out_has = ctypes.c_int(0)
@@ -3202,7 +3209,15 @@ class Dataset:
                 raw_score=True,
                 data_has_header=data_has_header,
             )
-            init_score = init_score.ravel()
+            init_score = np.ascontiguousarray(init_score.ravel(), dtype=np.float64)
+            if init_score.size > 0:
+                _safe_call(
+                    _LIB.FLC_BoosterNormalizeInitScore(
+                        predictor._handle,
+                        init_score.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.c_int64(init_score.size),
+                    )
+                )
             if used_indices is not None:
                 assert not self._need_slice
                 if isinstance(data, (str, Path)):

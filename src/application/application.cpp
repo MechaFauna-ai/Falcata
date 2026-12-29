@@ -218,6 +218,9 @@ void Application::InitTrain() {
   boosting_.reset(
     Boosting::CreateBoosting(config_.boosting,
                              config_.input_model.c_str(), config_.device_type, config_.num_gpu));
+  if (config_.boosting != std::string("rf") && boosting_->IsAverageOutput()) {
+    boosting_->ConvertAveragedToSum();
+  }
   // load training data
   LoadData();
   if (config_.task == TaskType::kSaveBinary) {
@@ -237,6 +240,9 @@ void Application::InitTrain() {
   // initialize the boosting
   boosting_->Init(&config_, train_data_.get(), objective_fun_.get(),
                   Common::ConstPtrInVectorWrapper<Metric>(train_metric_));
+  if (boosting_->NumberOfTotalModel() > 0 && train_data_->metadata().init_score() != nullptr) {
+    boosting_->SetContinuedFromInitScore(true);
+  }
   // add validation data into boosting
   for (size_t i = 0; i < valid_datas_.size(); ++i) {
     boosting_->AddValidDataset(valid_datas_[i].get(),
@@ -331,8 +337,10 @@ void Application::Predict() {
 }
 
 void Application::InitPredict() {
+  const std::string boosting_type =
+      (config_.task == TaskType::KRefitTree) ? config_.boosting : std::string("gbdt");
   boosting_.reset(
-    Boosting::CreateBoosting("gbdt", config_.input_model.c_str(), config_.device_type, config_.num_gpu));
+    Boosting::CreateBoosting(boosting_type, config_.input_model.c_str(), config_.device_type, config_.num_gpu));
   Log::Info("Finished initializing prediction, total used %d iterations", boosting_->GetCurrentIteration());
 }
 

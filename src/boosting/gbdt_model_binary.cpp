@@ -618,10 +618,13 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     }
   }
 
-  if (HasForestTreeScales() && num_trees > 0) {
+  if (HasForestTreeScalesForRange(start_model, num_used_model)) {
     // one entry per tree, so the header of an empty slice has none
     const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
     meta.insert(line_end + 1, "merged_forest=" + ForestTreeScalesToString(start_model, num_used_model) + "\n");
+  } else if (HasMergedMemberTreesForRange(start_model, num_used_model)) {
+    const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
+    meta.insert(line_end + 1, "merged_members=" + MergedMemberTreesToString(start_model, num_used_model) + "\n");
   }
 
   // ---- per-array sizing ----
@@ -1884,6 +1887,10 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  init_iterations_need_scoring_ = false;
+  continued_from_averaged_rf_ = false;
+  continued_from_init_score_ = false;
+  refitted_dropped_init_score_ = false;
   boost_from_average_bias_.clear();
   shrink_factors_.clear();
   iter_ = 0;

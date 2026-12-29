@@ -28,6 +28,8 @@ class CUDAScoreUpdater: public ScoreUpdater {
 
   void AddScore(double val, int cur_tree_id) override;
 
+  void AddHostScoreDelta(const double* delta, size_t total_size) override;
+
   inline void AddScore(const Tree* tree, int cur_tree_id) override;
 
   void AddScore(const TreeLearner* tree_learner, const Tree* tree, int cur_tree_id) override;
@@ -52,6 +54,8 @@ class CUDAScoreUpdater: public ScoreUpdater {
                             size_t* out_count) const;
 
   void ResetToInitScore() override;
+
+  void ZeroScores() override;
 
   /*!
   * \brief Switch where score() points (the objective moved between the device and the host). cuda_score_ is always
@@ -105,6 +109,8 @@ class CUDAScoreUpdater: public ScoreUpdater {
                                    size_t offset);
 
   void LaunchAddScoreConstantKernel(const double val, const size_t offset);
+
+  void LaunchAddScoreVectorKernel(const double* device_delta, const size_t total_size);
 
   void LaunchMultiplyScoreConstantKernel(const double val, const size_t offset);
 
