@@ -513,13 +513,13 @@ class BaggingSampleStrategy : public SampleStrategy {
     if (objective_function_ != nullptr) {
       num_pos_data = objective_function_->NumPositiveData();
     }
+    const bool prev_balanced_bagging = balanced_bagging_;
     bool balance_bagging_cond = (config->pos_bagging_fraction < 1.0 || config->neg_bagging_fraction < 1.0) && (num_pos_data > 0);
     balanced_bagging_ = balance_bagging_cond;
     if ((config->bagging_fraction < 1.0 || balance_bagging_cond) && config->bagging_freq > 0) {
       if (config->bagging_by_query && (num_queries_ <= 0 || query_boundaries_ == nullptr)) {
         Log::Fatal("bagging_by_query requires query/group information (num_queries > 0).");
       }
-      need_re_bagging_ = false;
       const bool need_no_subset =
           row_mult_active_ || disable_subset_bagging_ ||
           config->use_quantized_grad ||
@@ -528,6 +528,7 @@ class BaggingSampleStrategy : public SampleStrategy {
           !config->cegb_penalty_feature_lazy.empty() ||
           !config->cegb_penalty_feature_coupled.empty();
       if (!is_change_dataset && !need_release_bag_ && !(is_use_subset_ && need_no_subset) &&
+        prev_balanced_bagging == balanced_bagging_ && !bag_data_indices_.empty() &&
         config_ != nullptr && config_->bagging_fraction == config->bagging_fraction && config_->bagging_freq == config->bagging_freq
         && config_->pos_bagging_fraction == config->pos_bagging_fraction && config_->neg_bagging_fraction == config->neg_bagging_fraction
         && config_->bagging_seed == config->bagging_seed && config_->bagging_by_query == config->bagging_by_query) {
@@ -618,6 +619,7 @@ class BaggingSampleStrategy : public SampleStrategy {
         // learner too, whose partition kept training on the last bag and read it from cuda_bag_data_indices_ after
         // this branch had freed it; the buffer is released in Bagging once the learner has let go of it.
         need_release_bag_ = need_release_bag_ || !bag_data_indices_.empty();
+        need_re_bagging_ = false;
         bag_data_indices_.clear();
         bag_query_indices_.clear();
         num_sampled_queries_ = 0;
@@ -626,6 +628,8 @@ class BaggingSampleStrategy : public SampleStrategy {
       }
     }
   }
+
+  bool HasDrawnBag() const override { return !need_re_bagging_; }
 
   bool IsHessianChange() const override {
     return false;

@@ -134,6 +134,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models
   can change.
+- Fixed: `Booster.refit` and `refit_many` on CUDA with row bagging (`bagging_fraction`
+  or `pos_`/`neg_bagging_fraction`) could abort the process or overwrite other GPU data,
+  because the refitted model used a bag that had not been drawn yet. Only development
+  versions after 1.4.0 were affected.
 - `DiverseEnsemble` refuses `tree_mode=vector_leaf` with several classes before
   training. It used to train every member and then fail while merging them.
 - New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored

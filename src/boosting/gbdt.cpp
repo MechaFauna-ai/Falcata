@@ -1749,7 +1749,9 @@ void GBDT::SyncBaggingToActiveFeatureView() {
 
 void GBDT::HandBagToTreeLearner() {
   const data_size_t bag_cnt = data_sample_strategy_->bag_data_cnt();
-  if (bag_cnt >= num_data_) {
+  // Without a drawn bag (a Booster that is refitted before it trains) the device buffer holds uninitialized memory, and
+  // the CUDA learner would use its contents as row indices.
+  if (bag_cnt >= num_data_ || !data_sample_strategy_->HasDrawnBag()) {
     tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
     return;
   }
