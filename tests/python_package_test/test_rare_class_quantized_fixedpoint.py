@@ -60,11 +60,30 @@ def _base_params(device: str):
     }
 
 
+def _max_abs_tree_leaf(booster: flc.Booster, skip_tree0: bool = True) -> float:
+    trees = booster.dump_model()["tree_info"]
+    if skip_tree0:
+        trees = trees[1:]
+    worst = 0.0
+    for tree in trees:
+        stack = [tree["tree_structure"]]
+        while stack:
+            node = stack.pop()
+            if "leaf_value" in node:
+                val = abs(float(node["leaf_value"]))
+                if not np.isfinite(val):
+                    return float("inf")
+                worst = max(worst, val)
+            else:
+                stack.append(node["left_child"])
+                stack.append(node["right_child"])
+    return worst
+
+
 def _check_rare_1in100_quality(device: str):
     X_tr, y_tr, X_te, y_te = _make_rare_binary(seed=240, pos_fraction=0.01)
-    # Match full-precision's auto step cap (1 / learning_rate = 10) across all arms so the
-    # comparison isolates fixedpoint quantization from Newton step-limit policy.
-    base = {**_base_params(device), "max_delta_step": 10.0}
+    # Use shipped defaults without passing max_delta_step by hand.
+    base = _base_params(device)
 
     m_full = _train_model(X_tr, y_tr, {**base, "quant_mode": "none"})
     m_auto = _train_model(X_tr, y_tr, {**base, "quant_mode": "fixedpoint"})
@@ -77,6 +96,7 @@ def _check_rare_1in100_quality(device: str):
             "quant_bins": 256,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
+            "max_delta_step": 10.0,
         },
     )
     m_old = _train_model(
@@ -91,8 +111,9 @@ def _check_rare_1in100_quality(device: str):
         },
     )
 
-    # Auto default must be bit-identical to explicit arm 6 on 1-in-100 binary data.
+    # Auto default must be bit-identical to explicit arm 6 + auto step cap on 1-in-100 binary data.
     assert _model_trees(m_auto) == _model_trees(m_arm6)
+    assert _max_abs_tree_leaf(m_auto) <= 1.0 + 1e-9
 
     ll_full = _logloss(m_full.predict(X_te), y_te)
     ll_auto = _logloss(m_auto.predict(X_te), y_te)
@@ -130,6 +151,7 @@ def _check_threshold_and_weights(device: str):
                 "quant_bins": 256,
                 "quant_train_renew_leaf": True,
                 "cuda_plan": "auto,robust_scale:off",
+                "max_delta_step": 10.0,
             },
             rounds=10,
             weight=weight,
@@ -201,6 +223,7 @@ def _check_explicit_overrides(device: str):
             "quant_bins": 64,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
+            "max_delta_step": 10.0,
         },
         rounds=10,
     )
@@ -220,6 +243,7 @@ def _check_explicit_overrides(device: str):
             "quant_bins": 256,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:on",
+            "max_delta_step": 10.0,
         },
         rounds=10,
     )
@@ -236,6 +260,7 @@ def _check_explicit_overrides(device: str):
             "quant_bins": 256,
             "quant_train_renew_leaf": False,
             "cuda_plan": "auto,robust_scale:off",
+            "max_delta_step": 10.0,
         },
         rounds=10,
     )
@@ -279,6 +304,7 @@ def test_rare_binary_deterministic_cuda_matches_arm6():
             "quant_bins": 256,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
+            "max_delta_step": 10.0,
         },
         rounds=15,
     )
@@ -370,24 +396,26 @@ def _check_partial_reset_preserves_auto(device: str):
     X_tr, y_tr, _, _ = _make_rare_binary(seed=244, pos_fraction=0.02, n_train=2000, n_test=100)
     base = {**_base_params(device), "num_leaves": 31, "max_depth": 5}
 
-    def _train_with_lr_schedule(extra_params):
+    def _train_with_lr_schedule(extra_params, reset_params):
         p = {**base, **extra_params}
         ds = flc.Dataset(X_tr, label=y_tr, params=p).construct()
         b = flc.Booster(p, ds)
         b.update()
-        b.reset_parameter({"learning_rate": 0.05})
+        b.reset_parameter(reset_params)
         for _ in range(9):
             b.update()
         return _model_trees(b)
 
-    t_auto = _train_with_lr_schedule({"quant_mode": "fixedpoint"})
+    t_auto = _train_with_lr_schedule({"quant_mode": "fixedpoint"}, {"learning_rate": 0.05})
     t_arm6 = _train_with_lr_schedule(
         {
             "quant_mode": "fixedpoint",
             "quant_bins": 256,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
-        }
+            "max_delta_step": 10.0,
+        },
+        {"learning_rate": 0.05, "max_delta_step": 20.0},
     )
     t_b64 = _train_with_lr_schedule(
         {
@@ -395,7 +423,9 @@ def _check_partial_reset_preserves_auto(device: str):
             "quant_bins": 64,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
-        }
+            "max_delta_step": 10.0,
+        },
+        {"learning_rate": 0.05, "max_delta_step": 20.0},
     )
     assert t_auto == t_arm6
     assert t_auto != t_b64
@@ -432,6 +462,7 @@ def _check_reset_explicit_renew_leaf_false(device: str):
             "quant_bins": 256,
             "quant_train_renew_leaf": True,
             "cuda_plan": "auto,robust_scale:off",
+            "max_delta_step": 10.0,
         },
         {"quant_train_renew_leaf": False},
     )
@@ -464,11 +495,13 @@ def _check_set_label_transitions(device: str):
         "quant_mode": "fixedpoint",
         "quant_bins": 256,
         "quant_train_renew_leaf": True,
+        "max_delta_step": 10.0,
     }
     old = {
         "quant_mode": "fixedpoint",
         "quant_bins": 64,
         "quant_train_renew_leaf": False,
+        "max_delta_step": 0.0,
     }
 
     def _run_sequence(step_params, init_plan="auto"):
@@ -523,11 +556,13 @@ def _check_set_weight_zero_transitions(device: str):
         "quant_mode": "fixedpoint",
         "quant_bins": 256,
         "quant_train_renew_leaf": True,
+        "max_delta_step": 10.0,
     }
     old = {
         "quant_mode": "fixedpoint",
         "quant_bins": 64,
         "quant_train_renew_leaf": False,
+        "max_delta_step": 0.0,
     }
 
     def _run(p_start, p_after, init_plan="auto"):
@@ -581,8 +616,14 @@ def _check_objective_change_regression_to_binary(device: str):
         return _model_trees(b)
 
     t_auto = _run({}, init_plan="auto")
-    t_arm6 = _run({"quant_bins": 256, "quant_train_renew_leaf": True}, init_plan="auto,robust_scale:off")
-    t_old = _run({"quant_bins": 64, "quant_train_renew_leaf": False}, init_plan="auto,robust_scale:on")
+    t_arm6 = _run(
+        {"quant_bins": 256, "quant_train_renew_leaf": True, "max_delta_step": 10.0},
+        init_plan="auto,robust_scale:off",
+    )
+    t_old = _run(
+        {"quant_bins": 64, "quant_train_renew_leaf": False, "max_delta_step": 0.0},
+        init_plan="auto,robust_scale:on",
+    )
     assert t_auto == t_arm6
     assert t_auto != t_old
 
@@ -609,8 +650,19 @@ def _check_set_label_transitions_with_sampling(
     y50 = np.zeros(n, dtype=np.float32)
     y50[order[-50:]] = 1.0
     base = {**_base_params(device), "num_leaves": 15, "max_depth": 4, "learning_rate": learning_rate, **sampling_params}
-    arm6 = {"quant_mode": "fixedpoint", "quant_bins": 256, "quant_train_renew_leaf": True}
-    old = {"quant_mode": "fixedpoint", "quant_bins": 64, "quant_train_renew_leaf": False}
+    auto_cap = 1.0 / learning_rate
+    arm6 = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+        "max_delta_step": auto_cap,
+    }
+    old = {
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "quant_train_renew_leaf": False,
+        "max_delta_step": 0.0,
+    }
 
     def _run_sequence(step_params, init_plan="auto"):
         p0 = {**base, "cuda_plan": init_plan, **step_params[0]}
@@ -704,6 +756,7 @@ def test_rare_binary_unrelated_dataset_plan_does_not_leak(device: str):
         "quant_bins": 256,
         "quant_train_renew_leaf": True,
         "cuda_plan": "auto,robust_scale:off",
+        "max_delta_step": 10.0,
     }
 
     # Construct an unrelated Dataset with explicit robust_scale:on before fitting default auto booster.
@@ -780,11 +833,13 @@ def test_rare_binary_cuda_deterministic_and_ensemble_cv_fold_rarity():
         **ens_params,
         "quant_bins": 256,
         "quant_train_renew_leaf": True,
+        "max_delta_step": 10.0,
     }
     p_normal = {
         **ens_params,
         "quant_bins": 256,
         "quant_train_renew_leaf": False,
+        "max_delta_step": 0.0,
     }
     ens_arm6 = flc.Ensemble(
         params=p_arm6,
@@ -801,3 +856,219 @@ def test_rare_binary_cuda_deterministic_and_ensemble_cv_fold_rarity():
     assert _model_trees(ens.boosters_[1]) == _model_trees(ens_normal.boosters_[1])
     assert _model_trees(ens.boosters_[0]) != _model_trees(ens_normal.boosters_[0])
     assert _model_trees(ens.boosters_[1]) != _model_trees(ens_arm6.boosters_[1])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+@pytest.mark.parametrize(
+    ("pos_fraction", "use_spw"),
+    [
+        (0.01, False),
+        (0.01, True),
+        (0.001, False),
+    ],
+)
+def test_rare_binary_shipped_defaults_bounded(device: str, pos_fraction: float, use_spw: bool):
+    """Shipped fixedpoint defaults (no manual max_delta_step) must bound leaves and track full precision."""
+    X_tr, y_tr, X_te, y_te = _make_rare_binary(seed=240, pos_fraction=pos_fraction, n_train=9600, n_test=20000)
+    base = {
+        **_base_params(device),
+        "num_leaves": 1023,
+        "max_depth": 10,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+    }
+    if use_spw:
+        base["scale_pos_weight"] = float((y_tr == 0).sum() / (y_tr == 1).sum())
+
+    m_full = _train_model(X_tr, y_tr, {**base, "quant_mode": "none"}, rounds=25)
+    m_auto = _train_model(X_tr, y_tr, {**base, "quant_mode": "fixedpoint"}, rounds=25)
+    ll_full = _logloss(m_full.predict(X_te), y_te)
+    ll_auto = _logloss(m_auto.predict(X_te), y_te)
+    ll_base = _logloss(np.full(len(y_te), float(y_tr.mean())), y_te)
+    max_leaf = _max_abs_tree_leaf(m_auto)
+
+    # learning_rate=0.1 and AutoStepLimit()=10.0 => applied split-tree leaves bounded by 1.0,
+    # and tree 0 (which includes the log-odds init score) bounded by |init_score| + 1.0.
+    pbar = float(np.clip(y_tr.mean(), 1e-12, 1.0 - 1e-12))
+    init_abs = abs(float(np.log(pbar / (1.0 - pbar))))
+    assert _max_abs_tree_leaf(m_auto, skip_tree0=False) <= init_abs + 1.0 + 1e-6
+    assert max_leaf <= 1.0 + 1e-9, f"{device} ({pos_fraction}, spw={use_spw}): max_leaf={max_leaf}"
+    assert ll_auto < ll_base, f"{device} ({pos_fraction}, spw={use_spw}): ll_auto={ll_auto:.5f} >= base={ll_base:.5f}"
+    assert ll_auto <= ll_full * 1.15, (
+        f"{device} ({pos_fraction}, spw={use_spw}): ll_auto={ll_auto:.5f} vs ll_full={ll_full:.5f}"
+    )
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_explicit_max_delta_step_wins(device: str):
+    """Explicit max_delta_step=0.0 (uncapped) and positive values must override the rare-class auto cap."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=9600, n_test=200)
+    base = {
+        **_base_params(device),
+        "num_leaves": 1023,
+        "max_depth": 10,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+    }
+
+    m_auto = _train_model(X_tr, y_tr, base, rounds=25)
+    m_zero = _train_model(X_tr, y_tr, {**base, "max_delta_step": 0.0}, rounds=25)
+    m_pos = _train_model(X_tr, y_tr, {**base, "max_delta_step": 0.5}, rounds=25)
+
+    assert _max_abs_tree_leaf(m_auto) <= 1.0 + 1e-9
+    # Explicit 0.0 removes the cap and reproduces the runaway leaf blow-up on 1-in-1000 data (even in tree 0).
+    assert _max_abs_tree_leaf(m_zero, skip_tree0=False) > 10.0
+    assert _model_trees(m_zero) != _model_trees(m_auto)
+    # Explicit positive limit 0.5 at lr=0.1 caps leaves at 0.05.
+    assert _max_abs_tree_leaf(m_pos) <= 0.05 + 1e-9
+    assert _model_trees(m_pos) != _model_trees(m_auto)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_non_rare_keeps_previous_model(device: str):
+    """Binary data above the 10% threshold must match pre-#1245 fixedpoint settings bit-for-bit."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=340, pos_fraction=0.25, n_train=2000, n_test=200)
+    base = {**_base_params(device), "num_leaves": 31, "max_depth": 5}
+    m_auto = _train_model(X_tr, y_tr, {**base, "quant_mode": "fixedpoint"}, rounds=10)
+    m_prev = _train_model(
+        X_tr,
+        y_tr,
+        {
+            **base,
+            "quant_mode": "fixedpoint",
+            "quant_bins": 64,
+            "quant_train_renew_leaf": False,
+            "cuda_plan": "auto,robust_scale:on",
+            "max_delta_step": 0.0,
+        },
+        rounds=10,
+    )
+    assert _model_trees(m_auto) == _model_trees(m_prev)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_reset_max_delta_step_transitions(device: str):
+    """reset_parameter toggling max_delta_step between auto (-1), explicit 0, and auto must follow state."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=9600, n_test=200)
+    base = {
+        **_base_params(device),
+        "num_leaves": 1023,
+        "max_depth": 10,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+    }
+
+    def _run(init_cap, reset_cap, restore_cap):
+        p = {**base} if init_cap is None else {**base, "max_delta_step": init_cap}
+        ds = flc.Dataset(X_tr, label=y_tr, params=p).construct()
+        b = flc.Booster(p, ds)
+        for _ in range(5):
+            b.update()
+        if reset_cap is not None:
+            b.reset_parameter({"max_delta_step": reset_cap})
+        for _ in range(10):
+            b.update()
+        if restore_cap is not None:
+            b.reset_parameter({"max_delta_step": restore_cap})
+        for _ in range(10):
+            b.update()
+        return b
+
+    b_auto = _run(None, 0.0, -1.0)
+    b_exp = _run(10.0, 0.0, 10.0)
+    b_stay_zero = _run(None, 0.0, None)
+    b_exp_stay_zero = _run(10.0, 0.0, None)
+    assert _model_trees(b_auto) == _model_trees(b_exp)
+    assert _model_trees(b_stay_zero) == _model_trees(b_exp_stay_zero)
+    assert _model_trees(b_auto) != _model_trees(b_stay_zero)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_row_mult_switches_auto_step_limit(device: str):
+    """Masking rows with row_mult so active positives drop to <=10% must enable the auto step cap."""
+    X_r, y_r, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=9600, n_test=100)
+    n_extra = 2000
+    rng = np.random.default_rng(341)
+    X_extra = rng.standard_normal((n_extra, X_r.shape[1])).astype(np.float32)
+    y_extra = np.ones(n_extra, dtype=np.float32)
+    X = np.concatenate([X_r, X_extra], axis=0)
+    y = np.concatenate([y_r, y_extra], axis=0)
+    mask = np.ones(len(y), dtype=np.uint8)
+    mask[len(y_r) :] = 0  # flips active positive rate from ~17% (balanced) to ~0.1% (rare)
+    base = {
+        **_base_params(device),
+        "num_leaves": 1023,
+        "max_depth": 10,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+    }
+
+    ds_auto = flc.Dataset(X, label=y, params=base).construct()
+    b_auto = flc.Booster(base, ds_auto)
+    b_auto.update()
+    b_auto.set_row_mult(mask)
+    for _ in range(25):
+        b_auto.update()
+
+    p_exp = {**base, "quant_bins": 64, "quant_train_renew_leaf": False, "cuda_plan": "auto,robust_scale:off"}
+    ds_exp = flc.Dataset(X, label=y, params=p_exp).construct()
+    b_exp = flc.Booster(p_exp, ds_exp)
+    b_exp.update()
+    b_exp.set_row_mult(mask)
+    b_exp.reset_parameter({"quant_bins": 256, "quant_train_renew_leaf": True, "max_delta_step": 10.0})
+    for _ in range(25):
+        b_exp.update()
+
+    ds_nocap = flc.Dataset(X, label=y, params=p_exp).construct()
+    b_nocap = flc.Booster(p_exp, ds_nocap)
+    b_nocap.update()
+    b_nocap.set_row_mult(mask)
+    b_nocap.reset_parameter({"quant_bins": 256, "quant_train_renew_leaf": True, "max_delta_step": 0.0})
+    for _ in range(25):
+        b_nocap.update()
+
+    assert _model_trees(b_auto) == _model_trees(b_exp)
+    assert _model_trees(b_auto) != _model_trees(b_nocap)
+    assert _max_abs_tree_leaf(b_auto) <= 1.0 + 1e-9
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_cuda_ensemble_auto_step_limit():
+    """Batched CUDA ensemble members with 1-in-1000 rare vs balanced labels must get per-member step caps."""
+    X_r, y_r, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=4000, n_test=100)
+    X_b, y_b, _, _ = _make_rare_binary(seed=241, pos_fraction=0.30, n_train=4000, n_test=100)
+    # Fold 0 held-out is balanced (so fold 0 trains on rare X_r, y_r);
+    # Fold 1 held-out is rare (so fold 1 trains on balanced X_b, y_b).
+    X = np.concatenate([X_b, X_r], axis=0)
+    y = np.concatenate([y_b, y_r], axis=0)
+    fold_ids = np.zeros(len(y), dtype=np.uint8)
+    fold_ids[len(y_b) :] = 1
+
+    ens_params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "quant_mode": "fixedpoint",
+        "num_leaves": 127,
+        "max_depth": 8,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+        "deterministic": True,
+        "num_threads": 2,
+        "verbosity": -1,
+        "seed": 11,
+    }
+    ds = flc.Dataset(X, label=y, params=ens_params).construct()
+    ens = flc.Ensemble(params=ens_params, members=2, num_boost_round=25).fit(
+        ds, fold_ids=fold_ids, member_fold_ids=[0, 1]
+    )
+    # Rare member (index 0) must stay bounded by lr * (1/lr) = 1.0; balanced member (index 1) stays uncapped.
+    assert _max_abs_tree_leaf(ens.boosters_[0]) <= 1.0 + 1e-9
+    ens_bal_exp = flc.Ensemble(
+        params={**ens_params, "quant_bins": 256, "quant_train_renew_leaf": False, "max_delta_step": 0.0},
+        members=2,
+        num_boost_round=25,
+    ).fit(ds, fold_ids=fold_ids, member_fold_ids=[0, 1])
+    assert _model_trees(ens.boosters_[1]) == _model_trees(ens_bal_exp.boosters_[1])
