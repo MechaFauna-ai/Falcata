@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from scipy.stats import binomtest
 
 from .fit_many import FitManyBinnedMatrix, fit_many
 
@@ -122,6 +121,8 @@ def boruta(
     Bins ``X`` once and runs each iteration through ``fit_many`` with virtual permuted shadow columns
     (indices ``[p, 2p)``) so shadow matrices are never allocated in host or GPU memory.
     """
+    from scipy.stats import binomtest  # noqa: PLC0415  # optional: the module must import without scipy
+
     X_arr, y_f32, eff_task, names = _prepare_xy(X, y, task, feature_names)
     n_rows, n_feat = X_arr.shape
     if n_rows <= 2 or n_feat == 0:

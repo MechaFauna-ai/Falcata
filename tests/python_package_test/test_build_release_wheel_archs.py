@@ -20,7 +20,9 @@ def _make_stub(path: Path, body: str) -> Path:
     return path
 
 
-def _run_print_archs(tmp_path: Path, *, machine: str, nvcc_body: str | None, extra_env: dict | None = None, args=()):
+def _run_script(
+    tmp_path: Path, *, machine: str, nvcc_body: str | None, extra_env: dict | None = None, args=("--print-archs",)
+):
     fake_bin = tmp_path / f"bin_{machine}"
     fake_bin.mkdir(exist_ok=True)
     _make_stub(fake_bin / "uname", f'printf "{machine}\\n"\n')
@@ -32,7 +34,7 @@ def _run_print_archs(tmp_path: Path, *, machine: str, nvcc_body: str | None, ext
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(SCRIPT), *(args or ("--print-archs",))],
+        ["bash", str(SCRIPT), *args],
         env=env,
         capture_output=True,
         text=True,
@@ -42,7 +44,7 @@ def _run_print_archs(tmp_path: Path, *, machine: str, nvcc_body: str | None, ext
 
 def test_aarch64_with_sm110_emits_exact_ordered_archs(tmp_path):
     nvcc = '[ "$#" -eq 1 ] && [ "$1" = "--list-gpu-code" ] || exit 2\nprintf "sm_87\\nsm_110\\nsm_120\\n"\n'
-    res = _run_print_archs(tmp_path, machine="aarch64", nvcc_body=nvcc)
+    res = _run_script(tmp_path, machine="aarch64", nvcc_body=nvcc)
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip().split(";") == [
         "75-real",
@@ -62,7 +64,7 @@ def test_aarch64_with_sm110_emits_exact_ordered_archs(tmp_path):
 @pytest.mark.parametrize("codes", ["sm_87\\nsm_100\\nsm_120\\n", "sm_87\\nsm_1100\\nsm_110a\\nsm_110f\\nsm_120\\n"])
 def test_aarch64_without_exact_sm110_omits_thor_with_warning(tmp_path, codes):
     nvcc = f'[ "$#" -eq 1 ] && [ "$1" = "--list-gpu-code" ] || exit 2\nprintf "{codes}"\n'
-    res = _run_print_archs(tmp_path, machine="aarch64", nvcc_body=nvcc)
+    res = _run_script(tmp_path, machine="aarch64", nvcc_body=nvcc)
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip().split(";") == [
         "75-real",
@@ -79,7 +81,7 @@ def test_aarch64_without_exact_sm110_omits_thor_with_warning(tmp_path, codes):
 
 
 def test_aarch64_failing_nvcc_probe_exits_nonzero(tmp_path):
-    res = _run_print_archs(tmp_path, machine="aarch64", nvcc_body="exit 1\n")
+    res = _run_script(tmp_path, machine="aarch64", nvcc_body="exit 1\n")
     assert res.returncode != 0
     assert "ERROR" in res.stderr
 
@@ -89,7 +91,7 @@ def test_aarch64_cudacxx_with_flags_is_supported(tmp_path):
         tmp_path / "nvcc_flag_stub",
         '[ "$#" -eq 1 ] && [ "$1" = "--list-gpu-code" ] || exit 2\nprintf "sm_110\\nsm_120\\n"\n',
     )
-    res = _run_print_archs(
+    res = _run_script(
         tmp_path,
         machine="aarch64",
         nvcc_body=None,
@@ -102,7 +104,7 @@ def test_aarch64_cudacxx_with_flags_is_supported(tmp_path):
 
 
 def test_x86_64_never_emits_tegra_archs(tmp_path):
-    res = _run_print_archs(tmp_path, machine="x86_64", nvcc_body='printf "sm_87\\nsm_110\\nsm_120\\n"\n')
+    res = _run_script(tmp_path, machine="x86_64", nvcc_body='printf "sm_87\\nsm_110\\nsm_120\\n"\n')
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip().split(";") == [
         "75-real",
@@ -117,7 +119,7 @@ def test_x86_64_never_emits_tegra_archs(tmp_path):
 
 
 def test_explicit_override_skips_probe_and_unknown_arg_fails(tmp_path):
-    res = _run_print_archs(
+    res = _run_script(
         tmp_path,
         machine="aarch64",
         nvcc_body="exit 99\n",
@@ -126,5 +128,19 @@ def test_explicit_override_skips_probe_and_unknown_arg_fails(tmp_path):
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == "90-real;90-virtual"
 
-    bad = _run_print_archs(tmp_path, machine="x86_64", nvcc_body=None, args=("--print-arch",))
+    bad = _run_script(tmp_path, machine="x86_64", nvcc_body=None, args=("--print-arch",))
     assert bad.returncode == 2
+
+
+def test_missing_cuobjdump_is_reported_before_the_build(tmp_path):
+    dist = tmp_path / "dist"
+    res = _run_script(
+        tmp_path,
+        machine="x86_64",
+        nvcc_body="exit 99\n",
+        extra_env={"FALCATA_DIST_DIR": str(dist)},
+        args=(),
+    )
+    assert res.returncode == 1
+    assert "cuobjdump not found" in res.stderr
+    assert not dist.exists()

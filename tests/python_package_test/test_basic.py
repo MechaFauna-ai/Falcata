@@ -1648,6 +1648,32 @@ def test_lazily_imported_names_resolve():
     assert proc.returncode == 0, proc.stderr
 
 
+def test_star_import_needs_only_numpy():
+    # numpy is the only required dependency: every submodule in __all__ has to import without the optional packages
+    code = (
+        "import sys\n"
+        "blocked = ('scipy', 'pandas', 'sklearn', 'joblib', 'matplotlib', 'graphviz', 'pyarrow', 'polars', 'dask',\n"
+        "           'distributed', 'cupy', 'torch', 'cffi', 'narwhals', 'llvmlite')\n"
+        "for name in blocked:\n"
+        "    sys.modules[name] = None\n"
+        "ns = {}\n"
+        "exec('from falcata import *', ns)\n"
+        "import falcata\n"
+        "assert set(falcata.__all__) <= set(ns), set(falcata.__all__) - set(ns)\n"
+        "import falcata.select\n"
+        "import numpy as np\n"
+        "X = np.random.default_rng(0).normal(size=(50, 3))\n"
+        "try:\n"
+        "    falcata.select.boruta(X, X[:, 0], max_runs=1, n_estimators=2, device='cpu')\n"
+        "except ImportError as err:\n"
+        "    assert 'scipy' in str(err)\n"
+        "else:\n"
+        "    raise AssertionError('expected ImportError')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_lazy_sklearn_names_are_absent_when_falcata_sklearn_cannot_be_imported():
     code = (
         "import sys\n"
