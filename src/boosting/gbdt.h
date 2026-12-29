@@ -1938,6 +1938,18 @@ class GBDT : public GBDTBase {
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   virtual double RefitTreeBias(int /*tree_id*/) const { return 0.0; }
+  /*!
+   * \brief For refit of a sum of weighted members that are not known, one after the other: the part of the mean output of
+   *        every tree but those of the first iteration that refit_decay_rate keeps. All 0 if no first tree is such a sum's.
+   *
+   * Later members bring their own share of the label average. The scores hold these parts until refit reaches the tree;
+   * otherwise the trees before it are fitted to the missing share, which is then in the model twice.
+   * of_member: iterations [begin, end) are one member of a merge; the parts are those of its trees without the weight.
+   */
+  std::vector<double> KeptMeansOfLaterTrees(const std::vector<uint8_t>& rebuild_first_tree, int begin_iteration,
+                                            int end_iteration, bool of_member) const;
+  /*! \brief What to add to the scores of its output together with the refitted tree model_index */
+  double KeptMeanChange(const std::vector<double>& kept_means, int model_index, bool is_first_iteration) const;
   /*! \brief Called before the trees are refitted, once the arguments are checked. */
   virtual void BeginRefitTrees() {
     if (average_output_ || HasForestTreeScales() || (continued_from_averaged_rf_ && iter_ == 0)) {
