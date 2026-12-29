@@ -141,7 +141,7 @@ booster = flc.train(params, dtrain, num_boost_round=100)
 preds = booster.predict(X[:1_000], device="cuda")
 ```
 
-### Vector-Leaf Capabilities & Limits
+### Vector-Leaf Capabilities and Limits
 
 - **Supported objectives**: `multi_regression`, `multi_quantile`, `ordinal_cdf`, `distributional`, `multiclass`, `multiclassova`, and `multi_label` on both **CUDA (single- and multi-GPU) and CPU** (`SerialTreeLearner::TrainVectorLeaf`) — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`, or `top_k` when `lambda_l1`, `max_delta_step` or `monotone_constraints` is set or targets have missing labels (`random_sample` for `boosting="rf"`); set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
 - **Exact full-`T` leaf refit**: For varying-Hessian objectives (`multiclass`, `multiclassova`, `multi_label`, `ordinal_cdf`, `distributional`) and all sketched runs, split scoring uses a shared per-row mean Hessian across targets, followed by a deterministic FP64 refit pass (GPU kernel or CPU `RefitFullVectorLeavesCPU`) that computes exact per-leaf, per-target Newton leaf vectors for all `T` outputs.
