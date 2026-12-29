@@ -27,6 +27,7 @@
 #include "boosting/ensemble_imbalance.hpp"
 #include "boosting/ensemble_l2_stacker.hpp"
 #include "boosting/ensemble_selector.hpp"
+#include "boosting/cuda/cuda_ensemble_selector.hpp"
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
@@ -793,6 +794,239 @@ int FLC_EnsembleFitGroupBalancedBlend(
   API_END();
 }
 
+int FLC_EnsembleFitGroupBalancedBlendCUDA(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_candidates,
+    const int* member_candidates,
+    const int* member_groups,
+    const double* member_weights,
+    int num_members,
+    const double* group_weights,
+    int num_groups,
+    int standardize_members,
+    int standardize_groups,
+    int device_id,
+    double* out_weights,
+    double* out_intercept,
+    double* out_oof_pred,
+    double* out_oof_loss) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::FitGroupBalancedBlendCUDA(
+      oof_raw, y, sample_weight, fold_ids, n_rows, n_candidates, member_candidates, member_groups, member_weights,
+      num_members, group_weights, num_groups, standardize_members != 0, standardize_groups != 0, device_id,
+      out_weights, out_intercept, out_oof_pred, out_oof_loss);
+#else
+  (void)oof_raw; (void)y; (void)sample_weight; (void)fold_ids; (void)n_rows; (void)n_candidates;
+  (void)member_candidates; (void)member_groups; (void)member_weights; (void)num_members;
+  (void)group_weights; (void)num_groups; (void)standardize_members; (void)standardize_groups;
+  (void)device_id; (void)out_weights; (void)out_intercept; (void)out_oof_pred; (void)out_oof_loss;
+  Log::Fatal("FLC_EnsembleFitGroupBalancedBlendCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_FitNonNegativeRidgeCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::FitNonNegativeRidgeCUDA(
+      X, y, sample_weight, n_rows, n_models, alpha, fit_intercept != 0, simplex != 0,
+      max_iter, tol, device_id, out_weights, out_intercept);
+#else
+  (void)X; (void)y; (void)sample_weight; (void)n_rows; (void)n_models; (void)alpha;
+  (void)fit_intercept; (void)simplex; (void)max_iter; (void)tol; (void)device_id;
+  (void)out_weights; (void)out_intercept;
+  Log::Fatal("FLC_FitNonNegativeRidgeCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_FitNonNegativeLogisticCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::FitNonNegativeLogisticCUDA(
+      X, y, sample_weight, n_rows, n_models, alpha, fit_intercept != 0, simplex != 0,
+      max_iter, tol, device_id, out_weights, out_intercept);
+#else
+  (void)X; (void)y; (void)sample_weight; (void)n_rows; (void)n_models; (void)alpha;
+  (void)fit_intercept; (void)simplex; (void)max_iter; (void)tol; (void)device_id;
+  (void)out_weights; (void)out_intercept;
+  Log::Fatal("FLC_FitNonNegativeLogisticCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_FitCaruanaGreedyCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int device_id,
+    double* out_weights,
+    double* out_best_loss) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::FitCaruanaGreedyCUDA(
+      X, y, sample_weight, n_rows, n_models, metric_kind, max_steps, init_top_k,
+      device_id, out_weights, out_best_loss);
+#else
+  (void)X; (void)y; (void)sample_weight; (void)n_rows; (void)n_models; (void)metric_kind;
+  (void)max_steps; (void)init_top_k; (void)device_id; (void)out_weights; (void)out_best_loss;
+  Log::Fatal("FLC_FitCaruanaGreedyCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_SelectEnsembleWeightsCVCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::SelectEnsembleWeightsCVCUDA(
+      X, y, sample_weight, fold_ids, n_rows, n_models, solver_kind, eval_space,
+      alphas, num_alphas, fit_intercept != 0, max_iter, tol, device_id,
+      out_weights, out_intercept, out_best_alpha, out_cv_loss);
+#else
+  (void)X; (void)y; (void)sample_weight; (void)fold_ids; (void)n_rows; (void)n_models;
+  (void)solver_kind; (void)eval_space; (void)alphas; (void)num_alphas; (void)fit_intercept;
+  (void)max_iter; (void)tol; (void)device_id; (void)out_weights; (void)out_intercept;
+  (void)out_best_alpha; (void)out_cv_loss;
+  Log::Fatal("FLC_SelectEnsembleWeightsCVCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_FitMulticlassTemperatureCVCUDA(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::FitMulticlassTemperatureCVCUDA(
+      logits, y, sample_weight, fold_ids, n_rows, n_classes,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol, device_id,
+      out_temperature, out_raw_cv_loss, out_cal_cv_loss, out_applied);
+#else
+  (void)logits; (void)y; (void)sample_weight; (void)fold_ids; (void)n_rows; (void)n_classes;
+  (void)min_temperature; (void)max_temperature; (void)min_rel_improve; (void)max_iter; (void)tol;
+  (void)device_id; (void)out_temperature; (void)out_raw_cv_loss; (void)out_cal_cv_loss; (void)out_applied;
+  Log::Fatal("FLC_FitMulticlassTemperatureCVCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
+int FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int forest_shares,
+    double min_rel_softmax_gain,
+    int device_id,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied,
+    int* out_class_shares) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  Falcata::SelectMulticlassEnsembleWeightsCVCalibratedExCUDA(
+      X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+      alphas, num_alphas, fit_intercept != 0, calibrate_temperature != 0,
+      min_temperature, max_temperature, min_rel_improve, max_iter, tol,
+      forest_shares, min_rel_softmax_gain, device_id,
+      out_weights, out_class_intercepts, out_best_alpha, out_cv_loss,
+      out_temperature, out_temp_applied, out_class_shares);
+#else
+  (void)X; (void)y; (void)sample_weight; (void)fold_ids; (void)n_rows; (void)n_models; (void)n_classes;
+  (void)simplex; (void)alphas; (void)num_alphas; (void)fit_intercept; (void)calibrate_temperature;
+  (void)min_temperature; (void)max_temperature; (void)min_rel_improve; (void)max_iter; (void)tol;
+  (void)forest_shares; (void)min_rel_softmax_gain; (void)device_id; (void)out_weights;
+  (void)out_class_intercepts; (void)out_best_alpha; (void)out_cv_loss; (void)out_temperature;
+  (void)out_temp_applied; (void)out_class_shares;
+  Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
+}
+
 int FLC_EnsembleScoreStage1OOF(
     const double* oof,
     const double* y,
@@ -1510,6 +1744,256 @@ int FLC_EnsembleSelectAndMerge(
       member_num_iterations, num_members, num_threads, /*soft_labels=*/0, /*regression_guard=*/1,
       /*allow_non_finite=*/0, out_weights, out_intercept, out_best_alpha, out_oof_loss, out_pred_space,
       out_threshold_stats, out_merged_booster);
+}
+
+int FLC_EnsembleSelectAndMergeCUDA(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int soft_labels,
+    int regression_guard,
+    int allow_non_finite,
+    int device_id,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster) {
+  API_BEGIN();
+#ifdef USE_CUDA
+  CHECK_NOTNULL(oof_raw);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_weights);
+  if (n_rows <= 0 || n_families <= 0) {
+    Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: n_rows (%" PRId64 ") and n_families (%d) must be > 0",
+               n_rows, n_families);
+  }
+  if (method_kind < 0 || method_kind > 16) {
+    Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: invalid method_kind %d (expected 0..16)", method_kind);
+  }
+  const bool bin = (is_binary != 0);
+  const bool soft = (soft_labels != 0);
+  if (soft) {
+    if (!bin) Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: soft_labels needs is_binary != 0");
+    if (sigmoid != 1.0) Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: soft_labels needs sigmoid=1, got %g", sigmoid);
+    if (method_kind == 5 || method_kind == 6 || method_kind >= 11) {
+      Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: method_kind %d needs hard labels, not soft labels", method_kind);
+    }
+    if (threshold_metric >= 0) {
+      Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: threshold_metric needs hard labels, not soft labels");
+    }
+  }
+  if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
+    Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: method_kind %d requires is_binary != 0", method_kind);
+  }
+  const double sig_scale = (bin && std::isfinite(sigmoid) && sigmoid > 0.0) ? sigmoid : 1.0;
+  const size_t M = static_cast<size_t>(n_families);
+  const bool tolerant = (allow_non_finite != 0) &&
+                        (method_kind <= 3 || method_kind == 7 || method_kind == 8 || method_kind == 16);
+
+  // Convert any non-identity regression link families (converting ONLY those columns; zero host copy otherwise).
+  std::vector<uint8_t> fam_has_link(M, 0u);
+  const int eff_dev = Falcata::ResolveEnsembleCudaDevicePtrs(
+      "FLC_EnsembleSelectAndMergeCUDA", device_id, oof_raw, y, sample_weight, fold_ids);
+  bool any_link_family = false;
+  double* d_link_converted = nullptr;
+  struct LinkGuard {
+    double** p;
+    int dev;
+    ~LinkGuard() noexcept {
+      if (*p != nullptr) Falcata::FreeDeviceMatrix(*p, dev);
+    }
+  } link_guard{&d_link_converted, eff_dev};
+  const double* oof_for_cuda = oof_raw;
+
+  if (!bin && num_members > 0 && member_handles != nullptr && member_family_ids != nullptr) {
+    std::vector<const Booster*> fam_rep(M, nullptr);
+    for (int m = 0; m < num_members; ++m) {
+      CHECK_NOTNULL(member_handles[m]);
+      const auto* b = reinterpret_cast<const Booster*>(member_handles[m]);
+      const auto* boosting = b->GetBoosting();
+      if (boosting->NumberOfClasses() != 1 || boosting->NumModelPerIteration() != 1) {
+        Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: regression members must have one output per row");
+      }
+      const int fid = member_family_ids[m];
+      if (fid < 0 || fid >= n_families) {
+        Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: member_family_ids[%d]=%d out of range [0, %d)",
+                   m, fid, n_families);
+      }
+      if (fam_rep[static_cast<size_t>(fid)] == nullptr) {
+        fam_rep[static_cast<size_t>(fid)] = b;
+      }
+    }
+    std::vector<int> link_cols;
+    std::vector<std::vector<double>> link_vals;
+    const bool oof_is_dev = Falcata::IsCudaDevicePointer(oof_raw);
+    for (size_t j = 0; j < M; ++j) {
+      if (fam_rep[j] == nullptr || !fam_rep[j]->HasNonIdentityOutputTransform()) continue;
+      any_link_family = true;
+      fam_has_link[j] = 1u;
+      std::vector<double> col_in(static_cast<size_t>(n_rows)), col_out(static_cast<size_t>(n_rows));
+      if (oof_is_dev) {
+        Falcata::CopyDeviceColumnToHost(oof_raw, n_rows, n_families, static_cast<int>(j), eff_dev, col_in.data());
+      } else {
+        for (int64_t i = 0; i < n_rows; ++i) col_in[static_cast<size_t>(i)] = oof_raw[static_cast<size_t>(i) * M + j];
+      }
+      fam_rep[j]->ConvertOutputScores(n_rows, col_in.data(), col_out.data());
+      if (!tolerant) {
+        for (int64_t i = 0; i < n_rows; ++i) {
+          if (!std::isfinite(col_in[static_cast<size_t>(i)]) || !std::isfinite(col_out[static_cast<size_t>(i)])) {
+            Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: OOF at row %" PRId64 ", family %zu is non-finite", i, j);
+          }
+        }
+      }
+      link_cols.push_back(static_cast<int>(j));
+      link_vals.push_back(std::move(col_out));
+    }
+    if (any_link_family) {
+      Log::Warning("FLC_EnsembleSelectAndMergeCUDA: converting %zu non-identity regression link column(s) via host "
+                   "ConvertOutputScores before GPU selection.", link_cols.size());
+      Falcata::CopyDeviceMatrixWithUpdatedCols(oof_raw, n_rows, n_families, link_cols, link_vals, eff_dev,
+                                               &d_link_converted);
+      oof_for_cuda = d_link_converted;
+    }
+  }
+
+  std::vector<double> w(M, 0.0);
+  double intercept = 0.0;
+  double best_alpha = std::numeric_limits<double>::quiet_NaN();
+  double oof_metric = 0.0;
+  int pred_space = 0;
+  Falcata::EnsembleSelectCoreCUDA(
+      oof_for_cuda, y, sample_weight, fold_ids, n_rows, n_families, bin, sig_scale, method_kind,
+      alphas, num_alphas, top_k, caruana_steps, fit_intercept != 0, threshold_metric, threshold_beta,
+      soft, regression_guard != 0, allow_non_finite != 0, eff_dev,
+      w.data(), &intercept, &best_alpha, &oof_metric, &pred_space, out_threshold_stats);
+
+  // Optional single-launch pruned Booster compilation (identical to CPU).
+  if (out_merged_booster != nullptr) {
+    *out_merged_booster = nullptr;
+    if (pred_space == 0 && num_members > 0) {
+      if (member_handles == nullptr || member_family_ids == nullptr) {
+        Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: member_handles and member_family_ids must be non-NULL when "
+                   "num_members (%d) > 0 and out_merged_booster is requested.", num_members);
+      }
+      std::vector<int> fam_counts(M, 0);
+      for (int m = 0; m < num_members; ++m) {
+        const int fid = member_family_ids[m];
+        if (fid < 0 || fid >= n_families) {
+          Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: member_family_ids[%d]=%d out of range [0, %d)",
+                     m, fid, n_families);
+        }
+        ++fam_counts[static_cast<size_t>(fid)];
+      }
+      std::vector<const Falcata::GBDT*> kept_gbdts;
+      std::vector<double> kept_weights;
+      std::vector<int> kept_niters;
+      kept_gbdts.reserve(static_cast<size_t>(num_members));
+      kept_weights.reserve(static_cast<size_t>(num_members));
+      if (member_num_iterations != nullptr) kept_niters.reserve(static_cast<size_t>(num_members));
+      for (int m = 0; m < num_members; ++m) {
+        const int fid = member_family_ids[m];
+        const double wf = w[static_cast<size_t>(fid)];
+        if (wf == 0.0) continue;
+        CHECK_NOTNULL(member_handles[m]);
+        const Booster* b = reinterpret_cast<const Booster*>(member_handles[m]);
+        const Falcata::GBDT* g = dynamic_cast<const Falcata::GBDT*>(b->GetBoosting());
+        CHECK_NOTNULL(g);
+        kept_gbdts.push_back(g);
+        kept_weights.push_back(wf / static_cast<double>(fam_counts[static_cast<size_t>(fid)]));
+        if (member_num_iterations != nullptr) kept_niters.push_back(member_num_iterations[m]);
+      }
+      const double folded_intercept = (bin && sig_scale != 1.0) ? (intercept / sig_scale) : intercept;
+      bool can_merge_flat = true;
+      if (!bin && any_link_family) {
+        int n_surv_fams = 0, n_surv_link = 0;
+        size_t only_link_fid = 0;
+        for (size_t j = 0; j < M; ++j) {
+          if (w[j] != 0.0) {
+            ++n_surv_fams;
+            if (fam_has_link[j] != 0u) {
+              ++n_surv_link;
+              only_link_fid = j;
+            }
+          }
+        }
+        if (n_surv_link > 0) {
+          bool any_kept_linear = false;
+          for (const Falcata::GBDT* g : kept_gbdts) {
+            if (g->IsLinear()) {
+              any_kept_linear = true;
+              break;
+            }
+          }
+          can_merge_flat = (n_surv_fams == 1 && n_surv_link == 1 && w[only_link_fid] == 1.0 &&
+                            folded_intercept == 0.0 && !any_kept_linear);
+        }
+      }
+      if (can_merge_flat && kept_gbdts.empty()) {
+        const Falcata::GBDT* g_tmpl = nullptr;
+        for (int m = 0; m < num_members; ++m) {
+          const int fid = member_family_ids[m];
+          if (!bin && any_link_family && fam_has_link[static_cast<size_t>(fid)] != 0u) continue;
+          CHECK_NOTNULL(member_handles[m]);
+          g_tmpl = dynamic_cast<const Falcata::GBDT*>(reinterpret_cast<const Booster*>(member_handles[m])->GetBoosting());
+          if (g_tmpl != nullptr) break;
+        }
+        if (g_tmpl != nullptr) {
+          kept_gbdts.push_back(g_tmpl);
+          kept_weights.push_back(0.0);
+          kept_niters.clear();
+        } else {
+          can_merge_flat = false;
+        }
+      }
+      if (can_merge_flat) {
+        for (const Falcata::GBDT* g : kept_gbdts) {
+          if (soft && g->ObjectiveString() != std::string("cross_entropy")) {
+            Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: soft_labels merges objective=cross_entropy boosters only");
+          }
+        }
+        std::unique_ptr<Falcata::GBDT> merged = Falcata::GBDT::BuildMergedEnsemble(
+            kept_gbdts, kept_weights, /*strided_members=*/false, kept_niters, folded_intercept);
+        *out_merged_booster = (new Booster(std::move(merged)));
+      }
+    }
+  }
+
+  for (size_t j = 0; j < M; ++j) out_weights[j] = w[j];
+  if (out_intercept != nullptr) *out_intercept = intercept;
+  if (out_best_alpha != nullptr) *out_best_alpha = best_alpha;
+  if (out_oof_loss != nullptr) *out_oof_loss = oof_metric;
+  if (out_pred_space != nullptr) *out_pred_space = pred_space;
+#else
+  (void)oof_raw; (void)y; (void)sample_weight; (void)fold_ids; (void)n_rows; (void)n_families;
+  (void)is_binary; (void)sigmoid; (void)method_kind; (void)alphas; (void)num_alphas; (void)top_k;
+  (void)caruana_steps; (void)fit_intercept; (void)threshold_metric; (void)threshold_beta;
+  (void)member_handles; (void)member_family_ids; (void)member_num_iterations; (void)num_members;
+  (void)soft_labels; (void)regression_guard; (void)allow_non_finite; (void)device_id;
+  (void)out_weights; (void)out_intercept; (void)out_best_alpha; (void)out_oof_loss;
+  (void)out_pred_space; (void)out_threshold_stats; (void)out_merged_booster;
+  Log::Fatal("FLC_EnsembleSelectAndMergeCUDA: CUDA support is not enabled in this build.");
+#endif
+  API_END();
 }
 
 int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,

@@ -2484,6 +2484,158 @@ FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCV(
     double* out_cv_loss);
 
 /*!
+ * \brief CUDA-accelerated Non-Negative Ridge Regression over host or CUDA device prediction matrices.
+ *
+ * Accepts ``X``, ``y``, and ``sample_weight`` as either CUDA device/managed pointers (zero row-sized host copies)
+ * or host pointers (uploaded once). Computes the weighted means and ``M x M`` Gram matrix on GPU and solves the
+ * tiny ``M x M`` constrained QP without transferring ``X`` to host.
+ *
+ * \param X Row-major ``(n_rows, n_models)`` prediction matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` target vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha Non-negative L2 regularization strength
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param simplex Non-zero to constrain weights to the probability simplex (``w >= 0, sum(w) == 1``)
+ * \param max_iter Maximum solver iterations (<= 0 uses default 2000)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-10)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` array receiving fitted non-negative weights
+ * \param[out] out_intercept Optional host pointer receiving fitted intercept (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeRidgeCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief CUDA-accelerated Non-Negative L2 Logistic Regression over host or CUDA device raw-margin matrices.
+ *
+ * Accepts ``X``, ``y``, and ``sample_weight`` as either CUDA device/managed pointers (zero row-sized host copies)
+ * or host pointers. Runs Projected Newton IRLS with GPU loss, gradient, and active-set Hessian reductions.
+ *
+ * \param X Row-major ``(n_rows, n_models)`` raw-margin prediction matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` binary target vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param alpha Non-negative L2 regularization strength
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param simplex Non-zero to constrain weights to the probability simplex (``w >= 0, sum(w) == 1``)
+ * \param max_iter Maximum solver iterations (<= 0 uses default 500)
+ * \param tol Convergence tolerance (<= 0 uses default 1e-8)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` array receiving fitted non-negative weights
+ * \param[out] out_intercept Optional host pointer receiving fitted intercept (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitNonNegativeLogisticCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    double alpha,
+    int fit_intercept,
+    int simplex,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept);
+
+/*!
+ * \brief CUDA-accelerated Caruana et al. (2004) greedy forward ensemble selection with replacement.
+ *
+ * Accepts ``X``, ``y``, and ``sample_weight`` as either CUDA device/managed pointers (zero row-sized host copies)
+ * or host pointers. Uses a single-pass GPU residual Gram matrix for MSE, fused GPU reductions for binary logloss,
+ * and exact tie-aware CUB radix sort + prefix scan for ROC-AUC and PR-AUC.
+ *
+ * \param X Row-major ``(n_rows, n_models)`` prediction matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` target vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param metric_kind 0 = MSE, 1 = BinaryLogloss (raw margins), 2 = NegROCAUC (1 - AUC), 3 = NegPRAUC (1 - AP)
+ * \param max_steps Maximum greedy additions with replacement (<= 0 uses default 50)
+ * \param init_top_k Warm-start with the top-K single models (0 disables warm-start)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` simplex weights
+ * \param[out] out_best_loss Optional host pointer receiving best OOF loss achieved (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitCaruanaGreedyCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int n_models,
+    int metric_kind,
+    int max_steps,
+    int init_top_k,
+    int device_id,
+    double* out_weights,
+    double* out_best_loss);
+
+/*!
+ * \brief CUDA-accelerated cross-validated alpha selection + final fit for Non-Negative Ridge / Logistic selectors.
+ *
+ * Accepts ``X``, ``y``, ``sample_weight``, and ``fold_ids`` as either CUDA device/managed pointers (zero row-sized
+ * host copies) or host pointers.
+ *
+ * \param X Row-major ``(n_rows, n_models)`` OOF prediction matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` target vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param solver_kind 0 = nn_ridge, 1 = nn_ridge_simplex, 2 = nn_logistic, 3 = nn_logistic_simplex
+ * \param eval_space 0 = MSE, 1 = binary logloss on probabilities, 2 = binary logloss on raw margins
+ * \param alphas Host length-``num_alphas`` array of non-negative L2 regularization values
+ * \param num_alphas Number of candidate alpha values (> 0)
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param max_iter Maximum solver iterations per fit
+ * \param tol Convergence tolerance
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` array receiving fitted non-negative weights
+ * \param[out] out_intercept Optional host pointer receiving fitted intercept (nullable)
+ * \param[out] out_best_alpha Optional host pointer receiving selected alpha value (nullable)
+ * \param[out] out_cv_loss Optional host pointer receiving best cross-validated loss (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectEnsembleWeightsCVCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int solver_kind,
+    int eval_space,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_cv_loss);
+
+/*!
  * \brief Native OpenMP C++ CV multiclass softmax ensemble selector over (n_rows, n_models, n_classes) logits.
  */
 FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCV(
@@ -2679,6 +2831,113 @@ FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
     int num_threads,
     int forest_shares,
     double min_rel_softmax_gain,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied,
+    int* out_class_shares);
+
+/*!
+ * \brief CUDA-accelerated CV-gated multiclass temperature scaling over ``(n_rows, n_classes)`` logits.
+ *
+ * Accepts ``logits``, ``y``, ``sample_weight``, and ``fold_ids`` as either CUDA device/managed pointers (zero
+ * row-sized host copies) or host pointers.
+ *
+ * \param logits Row-major ``(n_rows, n_classes)`` raw logit matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` integer class labels in ``[0, n_classes)`` (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_classes Number of classes (>= 2)
+ * \param min_temperature Lower temperature bound (> 0; <= 0 defaults to 0.25)
+ * \param max_temperature Upper temperature bound (>= min_temperature; <= 0 defaults to 4.0)
+ * \param min_rel_improve Minimum relative CV logloss improvement to activate (< 0 defaults to 1e-4)
+ * \param max_iter Maximum 1-D Newton iterations (<= 0 defaults to 50)
+ * \param tol Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_temperature Host pointer receiving fitted temperature ``T`` (1.0 if not applied)
+ * \param[out] out_raw_cv_loss Optional host pointer receiving uncalibrated CV logloss (nullable)
+ * \param[out] out_cal_cv_loss Optional host pointer receiving calibrated CV logloss (nullable)
+ * \param[out] out_applied Optional host pointer receiving 1 if applied, 0 otherwise (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitMulticlassTemperatureCVCUDA(
+    const double* logits,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_classes,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int device_id,
+    double* out_temperature,
+    double* out_raw_cv_loss,
+    double* out_cal_cv_loss,
+    int* out_applied);
+
+/*!
+ * \brief CUDA-accelerated multiclass ensemble weight selector with optional temperature calibration and forest shares.
+ *
+ * CUDA counterpart to ``FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx``. Accepts ``X``, ``y``,
+ * ``sample_weight``, and ``fold_ids`` as either CUDA device/managed pointers (zero row-sized host copies) or
+ * host pointers.
+ *
+ * \param X Row-major ``(n_rows, n_models, n_classes)`` OOF logit/share tensor (CUDA device or host pointer)
+ * \param y Length-``n_rows`` integer class labels in ``[0, n_classes)`` (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidate models (> 0)
+ * \param n_classes Number of classes (>= 2)
+ * \param simplex Non-zero to constrain softmax weights to the probability simplex
+ * \param alphas Host length-``num_alphas`` array of non-negative L2 regularization values
+ * \param num_alphas Number of candidate alpha values (> 0)
+ * \param fit_intercept Non-zero to fit per-class intercepts
+ * \param calibrate_temperature Non-zero to run nested CV temperature calibration on the blended OOF logits
+ * \param min_temperature Lower temperature bound (<= 0 defaults to 0.25)
+ * \param max_temperature Upper temperature bound (<= 0 defaults to 4.0)
+ * \param min_rel_improve Minimum relative CV logloss improvement for temperature scaling (< 0 defaults to 1e-4)
+ * \param max_iter Maximum optimizer iterations (<= 0 defaults to 200)
+ * \param tol Convergence tolerance (<= 0 defaults to 1e-8)
+ * \param forest_shares 0: always softmax; 1: compare forest class-share normalization vs softmax out-of-fold
+ * \param min_rel_softmax_gain Minimum relative advantage of softmax over class shares in [0, 1) (< 0 defaults to 0.005)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` output model weights
+ * \param[out] out_class_intercepts Optional host length-``n_classes`` per-class intercepts (nullable)
+ * \param[out] out_best_alpha Optional host pointer receiving selected L2 regularization strength (nullable)
+ * \param[out] out_cv_loss Optional host pointer receiving CV multiclass logloss (nullable)
+ * \param[out] out_temperature Optional host pointer receiving fitted temperature ``T`` (nullable)
+ * \param[out] out_temp_applied Optional host pointer receiving 1 if temperature scaling activated (nullable)
+ * \param[out] out_class_shares Optional host pointer receiving 1 for class shares, 0 for softmax (required if ``forest_shares != 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int forest_shares,
+    double min_rel_softmax_gain,
+    int device_id,
     double* out_weights,
     double* out_class_intercepts,
     double* out_best_alpha,
@@ -3032,6 +3291,79 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeEx2(
     BoosterHandle* out_merged_booster);
 
 /*!
+ * \brief CUDA-accelerated single-launch ensemble weight selection, threshold optimization, and Booster compilation.
+ *
+ * CUDA counterpart to ``FLC_EnsembleSelectAndMergeEx2`` supporting all 17 selector methods (``0..16``).
+ * Accepts ``oof_raw``, ``y``, ``sample_weight``, and ``fold_ids`` as either CUDA device/managed pointers (zero
+ * row-sized host copies for standard identity-link models) or host pointers.
+ *
+ * \param oof_raw Row-major ``(n_rows, n_families)`` OOF predictions (CUDA device or host pointer)
+ * \param y Length-``n_rows`` target vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_families Number of candidate families (> 0)
+ * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param sigmoid Positive logit scale factor for binary tasks (1.0 default)
+ * \param method_kind Selector method index ``0..16`` (same encoding as ``FLC_EnsembleSelectAndMergeEx2``)
+ * \param alphas Optional host length-``num_alphas`` L2 regularization grid (nullable for defaults)
+ * \param num_alphas Length of ``alphas`` (0 for defaults)
+ * \param top_k Number of top families for ``method_kind == 3`` (<= 0 defaults to 5)
+ * \param caruana_steps Greedy steps for Caruana methods (<= 0 defaults to 50)
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param threshold_metric Binary threshold metric (0=F1, 1=Fbeta, 2=YoudenJ, 3=MCC; < 0 disables)
+ * \param threshold_beta Positive beta parameter when ``threshold_metric == 1``
+ * \param member_handles Optional host length-``num_members`` Booster handles to merge (nullable)
+ * \param member_family_ids Optional host length-``num_members`` family IDs for each member (nullable)
+ * \param member_num_iterations Optional host length-``num_members`` iteration caps per member (nullable)
+ * \param num_members Number of member boosters (0 for no merge)
+ * \param soft_labels Non-zero when ``y`` holds binary probabilities in ``[0, 1]``
+ * \param regression_guard Non-zero to enable regression OOF extrapolation guard
+ * \param allow_non_finite Non-zero to permit non-finite OOF predictions for tolerant methods
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_families`` array receiving fitted family weights
+ * \param[out] out_intercept Optional host pointer receiving fitted intercept (nullable)
+ * \param[out] out_best_alpha Optional host pointer receiving selected alpha (nullable)
+ * \param[out] out_oof_loss Optional host pointer receiving combined OOF metric (nullable)
+ * \param[out] out_pred_space Optional host pointer receiving 0=raw, 1=prob, 2=rank (nullable)
+ * \param[out] out_threshold_stats Optional host 4-double buffer ``[threshold, score, precision, recall]`` (nullable)
+ * \param[out] out_merged_booster Optional host pointer receiving merged Booster handle (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeCUDA(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int soft_labels,
+    int regression_guard,
+    int allow_non_finite,
+    int device_id,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster);
+
+/*!
  * \brief Regression ensemble weights chosen by the weighted Pearson correlation over all rows pooled.
  *
  * Unlike the squared-error selectors of ``FLC_EnsembleSelectAndMerge``, this does not depend on the units of the
@@ -3103,6 +3435,63 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectPearson(const double* oof,
                                                double* out_heldout_correlation,
                                                double* out_model_correlations,
                                                BoosterHandle* out_merged_booster);
+
+/*!
+ * \brief CUDA-accelerated Pearson-correlation regression ensemble selector over host or device OOF matrices.
+ *
+ * CUDA counterpart to ``FLC_EnsembleSelectPearson``. Accepts ``oof``, ``y``, ``sample_weight``, and ``fold_ids``
+ * as either CUDA device/managed pointers (zero row-sized host copies) or host pointers. Computes per-column
+ * ranges, per-fold shifted/scaled means, and per-fold centered covariance matrices on GPU, transferring only the
+ * compact ``F x (M+1)^2`` fold moments to host for exact selection, CV shrinkage, and calibration.
+ *
+ * \param oof Row-major ``(n_rows, n_models)`` finite OOF prediction matrix (CUDA device or host pointer)
+ * \param y Length-``n_rows`` label vector (CUDA device or host pointer)
+ * \param sample_weight Optional length-``n_rows`` non-negative row weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 fold IDs (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_models Number of candidates (> 0)
+ * \param method_kind 0 = best, 1 = top_k, 2 = nonnegative Pearson blend
+ * \param top_k Number of candidates for ``method_kind == 1``
+ * \param shrinkages Optional host array of shrinkage values in [0, 1] for ``method_kind == 2`` (nullable)
+ * \param num_shrinkages Length of ``shrinkages`` (0 for other methods)
+ * \param fit_intercept Zero to leave intercept at 0
+ * \param member_handles Optional host length-``num_members`` Boosters to merge (nullable)
+ * \param member_family_ids Optional host length-``num_members`` candidate IDs per member (nullable)
+ * \param member_num_iterations Optional host length-``num_members`` iteration caps per member (nullable)
+ * \param num_members Number of members (0 for no merge)
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_models`` weights
+ * \param[out] out_intercept Optional host intercept (nullable)
+ * \param[out] out_shrinkage Optional host shrinkage selected (nullable)
+ * \param[out] out_correlation Optional host full-data correlation (nullable)
+ * \param[out] out_heldout_correlation Optional host held-out correlation (nullable)
+ * \param[out] out_model_correlations Optional host length-``n_models`` individual candidate correlations (nullable)
+ * \param[out] out_merged_booster Optional host merged Booster handle (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectPearsonCUDA(const double* oof,
+                                                   const double* y,
+                                                   const double* sample_weight,
+                                                   const uint8_t* fold_ids,
+                                                   int64_t n_rows,
+                                                   int n_models,
+                                                   int method_kind,
+                                                   int top_k,
+                                                   const double* shrinkages,
+                                                   int num_shrinkages,
+                                                   int fit_intercept,
+                                                   const BoosterHandle* member_handles,
+                                                   const int* member_family_ids,
+                                                   const int* member_num_iterations,
+                                                   int num_members,
+                                                   int device_id,
+                                                   double* out_weights,
+                                                   double* out_intercept,
+                                                   double* out_shrinkage,
+                                                   double* out_correlation,
+                                                   double* out_heldout_correlation,
+                                                   double* out_model_correlations,
+                                                   BoosterHandle* out_merged_booster);
 
 /*!
  * \brief Refit the tree model using the new data (online learning).
@@ -11331,6 +11720,57 @@ FALCATA_C_EXPORT int FLC_EnsembleFitGroupBalancedBlend(
     int standardize_members,
     int standardize_groups,
     int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_oof_pred,
+    double* out_oof_loss);
+
+/*!
+ * \brief CUDA-accelerated fixed two-level group-balanced regression blend over host or device OOF matrices.
+ *
+ * CUDA counterpart to ``FLC_EnsembleFitGroupBalancedBlend``. Accepts ``oof_raw``, ``y``, ``sample_weight``,
+ * ``fold_ids``, and ``out_oof_pred`` as either CUDA device/managed pointers or host pointers. When inputs and
+ * ``out_oof_pred`` (or ``out_oof_pred == NULL``) reside on device, all per-fold/per-group weighted moments,
+ * held-out predictions, and weighted RMSE are computed on GPU without any row-sized host copy, reading back
+ * only the compact moment summaries, weights, intercept, and scalar loss.
+ *
+ * \param oof_raw Row-major ``(n_rows, n_candidates)`` predictions (CUDA device or host pointer)
+ * \param y Optional length-``n_rows`` target used only for ``out_oof_loss`` (CUDA device or host pointer, nullable)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (CUDA device or host pointer, nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 fold IDs for held-out predictions (CUDA device or host pointer, nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_candidates Number of candidate columns (> 0)
+ * \param member_candidates Host length-``num_members`` candidate index of each member
+ * \param member_groups Host length-``num_members`` group index ``[0, num_groups)`` or -1 to exclude
+ * \param member_weights Optional host length-``num_members`` non-negative weights within group (nullable)
+ * \param num_members Number of entries in the mapping
+ * \param group_weights Optional host length-``num_groups`` non-negative group masses (nullable)
+ * \param num_groups Number of groups (> 0)
+ * \param standardize_members Non-zero to standardize members before averaging within each group
+ * \param standardize_groups Non-zero to standardize group means before averaging across groups
+ * \param device_id CUDA device ordinal (< 0 infers from device pointers or uses current device)
+ * \param[out] out_weights Pre-allocated host length-``n_candidates`` flattened weights
+ * \param[out] out_intercept Host pointer receiving flattened intercept
+ * \param[out] out_oof_pred Optional length-``n_rows`` blend predictions (CUDA device or host pointer, nullable)
+ * \param[out] out_oof_loss Optional host pointer receiving weighted RMSE, NaN without ``y`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleFitGroupBalancedBlendCUDA(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_candidates,
+    const int* member_candidates,
+    const int* member_groups,
+    const double* member_weights,
+    int num_members,
+    const double* group_weights,
+    int num_groups,
+    int standardize_members,
+    int standardize_groups,
+    int device_id,
     double* out_weights,
     double* out_intercept,
     double* out_oof_pred,

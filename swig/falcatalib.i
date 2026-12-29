@@ -91,9 +91,15 @@
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_EnsembleMergeBoostersWithClassInterceptsEx2;
 %ignore FLC_EnsembleSelectPearson;
+%ignore FLC_EnsembleSelectPearsonCUDA;
+%ignore FLC_EnsembleSelectAndMergeCUDA;
 %ignore FLC_FitNonNegativeRidge;
+%ignore FLC_FitNonNegativeRidgeCUDA;
 %ignore FLC_FitNonNegativeLogistic;
+%ignore FLC_FitNonNegativeLogisticCUDA;
 %ignore FLC_FitCaruanaGreedy;
+%ignore FLC_FitCaruanaGreedyCUDA;
+%ignore FLC_SelectEnsembleWeightsCVCUDA;
 %ignore FLC_IsolationForestSaveToFile;
 %ignore FLC_IsolationForestFitEx;
 %ignore FLC_IsolationForestSaveToBuffer;
@@ -109,8 +115,10 @@
 %ignore FLC_FitManyExportPaths;
 %ignore FLC_GeneralizedRIT;
 %ignore FLC_FitMulticlassTemperatureCV;
+%ignore FLC_FitMulticlassTemperatureCVCUDA;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx;
+%ignore FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA;
 %ignore FLC_RFFKernelFitCV;
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;
@@ -129,6 +137,7 @@
 %ignore FLC_NeuralTabularFree;
 %ignore FLC_EnsembleSelectDiverseTopK;
 %ignore FLC_EnsembleFitGroupBalancedBlend;
+%ignore FLC_EnsembleFitGroupBalancedBlendCUDA;
 %ignore FLC_EnsembleScoreStage1OOF;
 %ignore FLC_RankNormalizeCols;
 %ignore FLC_EnsembleEvalOOFLoss;

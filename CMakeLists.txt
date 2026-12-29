@@ -899,6 +899,9 @@ set(
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_feature_neutral.cu
       src/boosting/cuda/cuda_ensemble_aggregate.cu
+      src/boosting/cuda/cuda_ensemble_group_blend.cu
+      src/boosting/cuda/cuda_ensemble_multiclass.cu
+      src/boosting/cuda/cuda_ensemble_selector.cu
       src/boosting/cuda/cuda_predictor.cpp
       src/boosting/cuda/cuda_predictor.cu
       src/boosting/cuda/cuda_predictor_leaf.cu
@@ -1663,6 +1666,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_bagging_parity.cpp
         tests/cpp_tests/test_cuda_wide_and_forest_empty_bag.cpp
         tests/cpp_tests/test_cuda_ensemble_aggregate.cpp
+        tests/cpp_tests/test_cuda_ensemble_selector.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
         tests/cpp_tests/test_cuda_cat_ctr_transform.cpp
         tests/cpp_tests/test_cuda_oblique_transform.cpp

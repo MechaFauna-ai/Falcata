@@ -615,6 +615,7 @@ inline void AlignFamiliesPlatt(const double* X_sel,
   OMP_THROW_EX();
 
   const int p_threads = (n_rows >= 4096) ? nthreads : 1;
+  (void)p_threads;
   #pragma omp parallel for num_threads(p_threads) schedule(static)
   for (int64_t i = 0; i < n_rows; ++i) {
     const double* src = X_sel + static_cast<size_t>(i) * Ms;
@@ -2777,6 +2778,7 @@ inline void FitMulticlassNonNegativeLogisticCore(
     // MSVC (C2326) rejects a captured local in the clauses of a parallel region
     // with a reduction inside a lambda; use a lambda-local copy.
     const int lt = eff_threads;
+    (void)lt;
     #pragma omp parallel num_threads(lt) reduction(+:sl)
     {
       std::vector<double> z(C);
@@ -3105,6 +3107,7 @@ inline void FitClassShareWeightsCore(
   auto evaluate = [&](const std::vector<double>& cw, const std::vector<double>& cb, bool derivatives) {
     std::fill(block_stats.begin(), block_stats.end(), 0.0);
     const int lt = eff_threads;
+    (void)lt;
     #pragma omp parallel for num_threads(lt) schedule(static) if (lt > 1)
     for (int blk = 0; blk < n_blocks; ++blk) {
       double* st = block_stats.data() + static_cast<size_t>(blk) * stats;
@@ -4456,6 +4459,7 @@ inline void ComputeUniformRankMeanScores(const double* X,
 
   const double denom = 2.0 * static_cast<double>(n_rows - 1) * static_cast<double>(n_cols);
   const int e_threads = (n_rows >= 4096) ? nthreads : 1;
+  (void)e_threads;
   #pragma omp parallel for num_threads(e_threads) schedule(static) if (e_threads > 1)
   for (int64_t i = 0; i < n_rows; ++i) {
     const size_t idx = static_cast<size_t>(i);
