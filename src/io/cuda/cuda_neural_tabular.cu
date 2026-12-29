@@ -6,6 +6,7 @@
 
 #include "cuda_neural_tabular.hpp"
 
+#include <Falcata/cuda/cuda_driver_shim.hpp>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
@@ -729,12 +730,28 @@ inline int SafeBlocks1D(int64_t total, int threads) {
 }
 
 inline bool HasUsableCUDADevice() {
+  return HasCUDANeuralTabularDevice();
+}
+
+}  // namespace
+
+const char* CUDANeuralTabularUnavailableReason() {
+  if (const char* missing = CudaDriverShim::MissingDriverMessage()) {
+    return missing;
+  }
   int dev_cnt = 0;
   if (cudaGetDeviceCount(&dev_cnt) != cudaSuccess || dev_cnt <= 0) {
-    return false;
+    (void)cudaGetLastError();
+    return "no CUDA-capable device is detected";
   }
-  return true;
+  return nullptr;
 }
+
+bool HasCUDANeuralTabularDevice() {
+  return CUDANeuralTabularUnavailableReason() == nullptr;
+}
+
+namespace {
 
 double ComputeEvalLossHost(const std::vector<double>& preds,
                            const double* y_va,

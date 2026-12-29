@@ -1032,10 +1032,16 @@ def _predict_neural_models(
 ) -> np.ndarray:
     """Average repeated-CV NeuralTabularModel margins (matching OOF aggregation), then transform if requested."""
     if len(models) == 1:
-        return models[0].predict(X_num, X_cat, raw_score=raw_score, num_threads=num_threads)
-    acc = np.asarray(models[0].predict(X_num, X_cat, raw_score=True, num_threads=num_threads), dtype=np.float64).copy()
+        return models[0].predict(X_num, X_cat, raw_score=raw_score, device_type="auto", num_threads=num_threads)
+    acc = np.asarray(
+        models[0].predict(X_num, X_cat, raw_score=True, device_type="auto", num_threads=num_threads),
+        dtype=np.float64,
+    ).copy()
     for m in models[1:]:
-        acc += np.asarray(m.predict(X_num, X_cat, raw_score=True, num_threads=num_threads), dtype=np.float64)
+        acc += np.asarray(
+            m.predict(X_num, X_cat, raw_score=True, device_type="auto", num_threads=num_threads),
+            dtype=np.float64,
+        )
     acc /= float(len(models))
     if not raw_score:
         if models[0].task == "binary":

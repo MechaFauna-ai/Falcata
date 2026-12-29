@@ -1606,10 +1606,22 @@ void FitNeuralTabularCV(const float* X_num,
       Log::Fatal("FLC_NeuralTabularFitCVEx2: Metal execution requested in a non-Metal build");
 #endif
     } else if (dm == 1) {
-#ifndef USE_CUDA
-      Log::Fatal("FLC_NeuralTabularFitCVEx2: CUDA execution requested in a non-CUDA build");
+#ifdef USE_CUDA
+      if (const char* reason = CUDANeuralTabularUnavailableReason()) {
+        Log::Fatal("[CUDA] FLC_NeuralTabularFitCVEx2: CUDA execution requested, but %s.", reason);
+      }
+#else
+      Log::Fatal("[CUDA] FLC_NeuralTabularFitCVEx2: CUDA execution requested in a non-CUDA build.");
 #endif
     }
+  } else if (cfg.use_cuda != 0) {
+#ifdef USE_CUDA
+    if (const char* reason = CUDANeuralTabularUnavailableReason()) {
+      Log::Warning("[CUDA] FLC_NeuralTabularFitCV: CUDA execution requested, but %s; falling back to CPU.", reason);
+    }
+#else
+    Log::Warning("[CUDA] FLC_NeuralTabularFitCV: CUDA execution requested in a non-CUDA build; falling back to CPU.");
+#endif
   }
   if (n_rows < 4) Log::Fatal("FLC_NeuralTabularFitCV: n_rows (%" PRId64 ") must be >= 4", n_rows);
   const int64_t total_in_cols = static_cast<int64_t>(n_num) + static_cast<int64_t>(n_cat);
@@ -1778,10 +1790,11 @@ void FitNeuralTabularCV(const float* X_num,
             x_rg_tr.data(), x_na_tr.data(), x_cat_tr.data(), y_tr_scaled.data(), n_tr,
             x_rg_va.data(), x_na_va.data(), x_cat_va.data(), y_va_raw.data(), n_va,
             fold_cfg.task, c_out, fold_cfg, fseed, &fm, &va_prob, &fold_tl_hit);
-        if (!ran_gpu && dm == 1) {
-          Log::Warning("FLC_NeuralTabularFitCVEx2: CUDA fold fit unavailable (d_in=%d, n_tr=%" PRId64
+        if (!ran_gpu && (dm == 1 || (dm == -1 && HasCUDANeuralTabularDevice()) ||
+                         (dm == -2 && fold_cfg.use_cuda != 0 && HasCUDANeuralTabularDevice()))) {
+          Log::Warning("FLC_NeuralTabularFitCV%s: CUDA fold fit unavailable (d_in=%d, n_tr=%" PRId64
                        "); falling back to CPU.",
-                       fm.d_in, n_tr);
+                       (dm != -2) ? "Ex2" : "", fm.d_in, n_tr);
         }
       }
 #endif
@@ -1867,10 +1880,30 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
       Log::Fatal("FLC_NeuralTabularPredictEx2: Metal execution requested in a non-Metal build");
 #endif
     } else if (device_mode == 1) {
-#ifndef USE_CUDA
-      Log::Fatal("FLC_NeuralTabularPredictEx2: CUDA execution requested in a non-CUDA build");
+#ifdef USE_CUDA
+      if (const char* reason = CUDANeuralTabularUnavailableReason()) {
+        Log::Fatal("[CUDA] FLC_NeuralTabularPredictEx2: CUDA execution requested, but %s.", reason);
+      }
+#else
+      Log::Fatal("[CUDA] FLC_NeuralTabularPredictEx2: CUDA execution requested in a non-CUDA build.");
 #endif
     }
+  } else if (use_cuda == 2) {
+#ifdef USE_CUDA
+    if (const char* reason = CUDANeuralTabularUnavailableReason()) {
+      Log::Fatal("[CUDA] FLC_NeuralTabularPredict: CUDA execution forced, but %s.", reason);
+    }
+#else
+    Log::Fatal("[CUDA] FLC_NeuralTabularPredict: CUDA execution forced in a non-CUDA build.");
+#endif
+  } else if (use_cuda != 0) {
+#ifdef USE_CUDA
+    if (const char* reason = CUDANeuralTabularUnavailableReason()) {
+      Log::Warning("[CUDA] FLC_NeuralTabularPredict: CUDA execution requested, but %s; falling back to CPU.", reason);
+    }
+#else
+    Log::Warning("[CUDA] FLC_NeuralTabularPredict: CUDA execution requested in a non-CUDA build; falling back to CPU.");
+#endif
   }
   if (n_rows < 0) Log::Fatal("FLC_NeuralTabularPredict: n_rows must be >= 0");
   if (n_num != model.n_num || n_cat != model.n_cat) {
@@ -1914,7 +1947,8 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
 #ifdef USE_CUDA
     if (want_cuda_pred) {
       ran_gpu = PredictNeuralTabularFoldCUDA(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, &fpred);
-      if (!ran_gpu && (device_mode == 1 || (device_mode == -2 && use_cuda == 2))) {
+      if (!ran_gpu && (device_mode == 1 || (device_mode == -1 && HasCUDANeuralTabularDevice()) ||
+                       (device_mode == -2 && use_cuda != 0 && HasCUDANeuralTabularDevice()))) {
         Log::Warning("PredictNeuralTabular: CUDA fold forward pass unavailable (d_in=%d, n_rows=%" PRId64
                      "); falling back to CPU.",
                      fm.d_in, n_rows);

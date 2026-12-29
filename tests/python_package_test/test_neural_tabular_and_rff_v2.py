@@ -2,6 +2,8 @@
 
 import os
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -363,3 +365,59 @@ def test_pr25_review_regressions_memory_math_and_edge_cases():
     if ens.neural_weight_ > 0.0 or ens.rff_weight_ > 0.0:
         with pytest.raises(ValueError, match="not supported"):
             ens.predict(df_int.iloc[120:], pred_leaf=True)
+
+
+def test_neural_tabular_cuda_no_silent_cpu_fallback():
+    """Explicit device_type='cuda' must fail (never silently fall back to CPU) when no GPU is visible (#1512)."""
+    assert flc.NeuralTabularModel().device_type == "auto"
+
+    # Run in an isolated subprocess with CUDA_VISIBLE_DEVICES="" so the CUDA runtime sees zero devices
+    # on both CUDA-enabled and CPU-only builds.
+    script = """
+import numpy as np
+import falcata as flc
+from falcata.basic import FalcataError
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(300, 5)).astype(np.float32)
+y = X[:, 0].astype(np.float64)
+folds = (np.arange(300) % 3).astype(np.int32)
+
+# 1. Default device_type='auto' succeeds cleanly on CPU when no GPU is visible (including n_rows >= 256).
+m_auto = flc.NeuralTabularModel(k_members=2, hidden_dim=32, max_epochs=2)
+assert m_auto.device_type == "auto"
+p_auto = m_auto.fit_cv(X, None, y, folds).predict(X)
+assert p_auto.shape == (300,) and np.all(np.isfinite(p_auto))
+
+# 2. Explicit device_type='cuda' / 'gpu' must raise a [CUDA] FalcataError on fit_cv.
+for dev in ("cuda", "gpu"):
+    try:
+        flc.NeuralTabularModel(k_members=2, hidden_dim=32, max_epochs=2, device_type=dev).fit_cv(X, None, y, folds)
+    except FalcataError as exc:
+        assert "[CUDA]" in str(exc), f"Expected [CUDA] error for {dev}, got: {exc}"
+    else:
+        raise AssertionError(f"Expected FalcataError for fit_cv with device_type={dev!r} and no GPU")
+
+# 3. Explicit device_type='cuda' / 'gpu' must also raise a [CUDA] FalcataError on predict (non-empty and empty).
+for dev in ("cuda", "gpu"):
+    for batch in (X[:10], X[:0]):
+        try:
+            m_auto.predict(batch, device_type=dev)
+        except FalcataError as exc:
+            assert "[CUDA]" in str(exc), f"Expected [CUDA] error on predict({dev}), got: {exc}"
+        else:
+            raise AssertionError(f"Expected FalcataError for predict(n={len(batch)}, {dev!r}) with no GPU")
+
+print("NO_SILENT_FALLBACK_OK")
+"""
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "NO_SILENT_FALLBACK_OK" in proc.stdout

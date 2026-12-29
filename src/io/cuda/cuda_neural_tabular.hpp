@@ -15,6 +15,16 @@ namespace Falcata {
 #ifdef USE_CUDA
 
 /*!
+ * \brief Return true if a CUDA driver and at least one CUDA-capable device are visible.
+ */
+bool HasCUDANeuralTabularDevice();
+
+/*!
+ * \brief Return nullptr if a CUDA device is usable, or a human-readable diagnostic reason otherwise.
+ */
+const char* CUDANeuralTabularUnavailableReason();
+
+/*!
  * \brief Train one CV fold of NeuralTabularFoldModel on GPU using custom shared-memory tiled
  *        SGEMM + fused BatchEnsemble/PLR/RMSNorm/SiLU/AdamW CUDA kernels (zero cuBLAS dependency).
  *        Returns true on success, or false if no usable CUDA device is available (triggers CPU fallback).
