@@ -1529,3 +1529,127 @@ def test_known_constant_onehot_and_missing(cls, max_features):
     # Extra-Trees must be bit-identical across CPU and CUDA.
     if not is_rf and "cuda" in models:
         assert_same_model(models["cpu"], models["cuda"], X)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="CUDA not enabled")
+@pytest.mark.parametrize("n_rows", [31, 32, 33, 63, 64, 65, 200])
+def test_cuda_small_subtree_boundaries(n_rows):
+    """Exercise CUDA warp-32 / warp-64 small-subtree grower boundaries and large->small handoff."""
+    rng = np.random.default_rng(1355 + n_rows)
+    X_bin = rng.integers(0, 2, size=(n_rows, 4)).astype(np.float32)
+    X_num = rng.normal(size=(n_rows, 4)).astype(np.float32)
+    X = np.hstack([X_bin, X_num])
+    X[rng.random(X.shape) < 0.08] = np.nan
+    y_reg = (1.5 * X_bin[:, 0] - 0.7 * np.nan_to_num(X_num[:, 0]) + 0.3 * np.nan_to_num(X_num[:, 1])).astype(np.float64)
+    y_cls = np.digitize(y_reg, np.quantile(y_reg, [0.25, 0.5, 0.75])).astype(int)
+
+    def _fit_with_inbag(model, X_in, y_in):
+        original = model._fit_core
+        model._fit_core = lambda *a, original=original, **k: original(*a, **{**k, "keep_inbag": True})
+        model.fit(X_in, y_in)
+        del model._fit_core
+        return model
+
+    for min_leaf, min_wf in ((1, 0.0), (3, 0.05)):
+        reg_gpu1 = _fit_with_inbag(
+            flc.FalcataRandomForestRegressor(
+                4,
+                max_features="sqrt",
+                min_samples_leaf=min_leaf,
+                min_weight_fraction_leaf=min_wf,
+                bootstrap=True,
+                random_state=7,
+                device="cuda",
+            ),
+            X,
+            y_reg,
+        )
+        reg_gpu2 = flc.FalcataRandomForestRegressor(
+            4,
+            max_features="sqrt",
+            min_samples_leaf=min_leaf,
+            min_weight_fraction_leaf=min_wf,
+            bootstrap=True,
+            random_state=7,
+            device="cuda",
+        ).fit(X, y_reg)
+        reg_cpu = flc.FalcataRandomForestRegressor(
+            4,
+            max_features="sqrt",
+            min_samples_leaf=min_leaf,
+            min_weight_fraction_leaf=min_wf,
+            bootstrap=True,
+            random_state=7,
+            device="cpu",
+        ).fit(X, y_reg)
+        np.testing.assert_array_equal(reg_gpu1.predict(X), reg_gpu2.predict(X))
+        np.testing.assert_allclose(reg_gpu1.predict(X), reg_cpu.predict(X), rtol=1e-4, atol=1e-4)
+        for t in range(4):
+            audit_tree(
+                reg_gpu1.tree_info(t),
+                X,
+                y_reg,
+                reg_gpu1.inbag_counts_[:, t].astype(np.int64),
+                np.ones(n_rows),
+                None,
+                mtry=int(np.sqrt(X.shape[1])),
+                min_split=2,
+                min_leaf=min_leaf,
+                min_weight=min_wf,
+                max_depth=None,
+                best=True,
+            )
+
+        cls_gpu1 = _fit_with_inbag(
+            flc.FalcataRandomForestClassifier(
+                4,
+                max_features="sqrt",
+                min_samples_leaf=min_leaf,
+                min_weight_fraction_leaf=min_wf,
+                class_weight="balanced",
+                bootstrap=True,
+                random_state=11,
+                device="cuda",
+            ),
+            X,
+            y_cls,
+        )
+        cls_gpu2 = flc.FalcataRandomForestClassifier(
+            4,
+            max_features="sqrt",
+            min_samples_leaf=min_leaf,
+            min_weight_fraction_leaf=min_wf,
+            class_weight="balanced",
+            bootstrap=True,
+            random_state=11,
+            device="cuda",
+        ).fit(X, y_cls)
+        cls_cpu = flc.FalcataRandomForestClassifier(
+            4,
+            max_features="sqrt",
+            min_samples_leaf=min_leaf,
+            min_weight_fraction_leaf=min_wf,
+            class_weight="balanced",
+            bootstrap=True,
+            random_state=11,
+            device="cpu",
+        ).fit(X, y_cls)
+        np.testing.assert_array_equal(cls_gpu1.predict_proba(X), cls_gpu2.predict_proba(X))
+        np.testing.assert_allclose(cls_gpu1.predict_proba(X), cls_cpu.predict_proba(X), rtol=1e-4, atol=1e-4)
+        counts = np.bincount(y_cls, minlength=4)
+        cw = np.where(counts > 0, n_rows / (4.0 * np.maximum(counts, 1)), 0.0)
+        for t in range(4):
+            audit_tree(
+                cls_gpu1.tree_info(t),
+                X,
+                y_cls,
+                cls_gpu1.inbag_counts_[:, t].astype(np.int64),
+                cw[y_cls],
+                4,
+                mtry=int(np.sqrt(X.shape[1])),
+                min_split=2,
+                min_leaf=min_leaf,
+                min_weight=min_wf,
+                max_depth=None,
+                best=True,
+            )

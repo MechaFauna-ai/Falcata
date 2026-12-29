@@ -1171,3 +1171,274 @@ TEST(RangerKnownConstantCUDA, WideOneHotMissingAndCPUParity) {
   }
 }
 #endif
+
+#ifdef USE_CUDA
+TEST(RangerSmallSubtreeCUDA, BoundariesClassWeightsMissingAndDeterminism) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+
+  // Exercise warp-32 (n <= 32), warp-64 (33 <= n <= 64), and large->small handoff (n > 64)
+  // across regression, multiclass (C <= 8 fast path & C > 8 tiled path), binary Hellinger,
+  // Poisson regression, binary indicator + continuous + NaN features, and rules="sklearn" vs "ranger".
+  for (int32_t n_rows : {16, 32, 33, 64, 65, 300}) {
+    const int32_t n_feats = 10;
+    std::mt19937_64 rng(1355ULL + static_cast<uint64_t>(n_rows));
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::vector<float> X(static_cast<size_t>(n_rows) * static_cast<size_t>(n_feats));
+    std::vector<float> y_reg(static_cast<size_t>(n_rows));
+    std::vector<float> y_pois(static_cast<size_t>(n_rows));
+    std::vector<float> y_bin(static_cast<size_t>(n_rows));
+    std::vector<float> y_mc7(static_cast<size_t>(n_rows));
+    std::vector<float> y_mc12(static_cast<size_t>(n_rows));
+    for (int32_t r = 0; r < n_rows; ++r) {
+      for (int32_t f = 0; f < 4; ++f) {
+        X[static_cast<size_t>(r) * n_feats + f] = (norm(rng) > 0.0f) ? 1.0f : 0.0f;  // binary indicator cols
+      }
+      for (int32_t f = 4; f < n_feats; ++f) {
+        X[static_cast<size_t>(r) * n_feats + f] = norm(rng);
+      }
+      if (r % 13 == 0) {
+        X[static_cast<size_t>(r) * n_feats + (r % n_feats)] = std::numeric_limits<float>::quiet_NaN();
+      }
+      const float sig = 1.5f * X[static_cast<size_t>(r) * n_feats + 0] -
+                        0.8f * (std::isnan(X[static_cast<size_t>(r) * n_feats + 4]) ? 0.0f : X[static_cast<size_t>(r) * n_feats + 4]) +
+                        0.5f * (std::isnan(X[static_cast<size_t>(r) * n_feats + 5]) ? 0.0f : X[static_cast<size_t>(r) * n_feats + 5]);
+      y_reg[static_cast<size_t>(r)] = sig;
+      y_pois[static_cast<size_t>(r)] = std::max(0.0f, sig + 4.0f);
+      y_bin[static_cast<size_t>(r)] = (sig > 0.0f) ? 1.0f : 0.0f;
+      y_mc7[static_cast<size_t>(r)] = static_cast<float>(r % 7);
+      y_mc12[static_cast<size_t>(r)] = static_cast<float>(r % 12);
+    }
+
+    // 1. Regression (variance, sklearn_rules=1): exact CPU vs CUDA parity & CUDA determinism.
+    {
+      RangerParams p;
+      p.task_type = kRangerTaskRegression;
+      p.split_rule = kRangerSplitVariance;
+      p.num_trees = 6;
+      p.mtry = 4;
+      p.min_node_size = 2;
+      p.min_bucket = 1;
+      p.sklearn_rules = 1;
+      p.importance_mode = Falcata::kRangerImpImpurity;
+      p.seed = 42u;
+      p.num_threads = 2;
+      RangerFitInput in;
+      in.x = X.data();
+      in.y = y_reg.data();
+      in.n_rows = n_rows;
+      in.n_features = n_feats;
+      in.num_classes = 1;
+      auto m_cpu = FitRangerForestCPU(in, p);
+      auto m_gpu1 = FitRangerForestCUDA(in, p);
+      auto m_gpu2 = FitRangerForestCUDA(in, p);
+      std::vector<double> pc(static_cast<size_t>(n_rows)), pg1(static_cast<size_t>(n_rows)), pg2(static_cast<size_t>(n_rows));
+      m_cpu->Predict(X.data(), n_rows, kRangerSENone, 2, pc.data(), nullptr);
+      m_gpu1->Predict(X.data(), n_rows, kRangerSENone, 2, pg1.data(), nullptr);
+      m_gpu2->Predict(X.data(), n_rows, kRangerSENone, 2, pg2.data(), nullptr);
+      EXPECT_EQ(pg1, pg2) << "n_rows=" << n_rows;
+      for (int32_t r = 0; r < n_rows; ++r) {
+        EXPECT_NEAR(pc[static_cast<size_t>(r)], pg1[static_cast<size_t>(r)], 1e-4)
+            << "reg parity n_rows=" << n_rows << " r=" << r;
+      }
+      for (int32_t f = 0; f < n_feats; ++f) {
+        EXPECT_TRUE(std::isfinite(m_gpu1->importance_normalized[static_cast<size_t>(f)]));
+        EXPECT_NEAR(m_cpu->importance_normalized[static_cast<size_t>(f)],
+                    m_gpu1->importance_normalized[static_cast<size_t>(f)], 1e-4);
+      }
+    }
+
+    // 2. Multiclass C=7 (fast path <= 8) and C=12 (tiled path > 8) with sklearn_rules=1.
+    for (int32_t nc : {7, 12}) {
+      RangerParams p;
+      p.task_type = kRangerTaskProbability;
+      p.split_rule = kRangerSplitGini;
+      p.num_trees = 4;
+      p.mtry = 4;
+      p.min_node_size = 2;
+      p.min_bucket = 1;
+      p.sklearn_rules = 1;
+      p.seed = 99u;
+      p.num_threads = 2;
+      RangerFitInput in;
+      in.x = X.data();
+      in.y = (nc == 7) ? y_mc7.data() : y_mc12.data();
+      in.n_rows = n_rows;
+      in.n_features = n_feats;
+      in.num_classes = nc;
+      auto m_gpu = FitRangerForestCUDA(in, p);
+      std::vector<double> probs(static_cast<size_t>(n_rows) * static_cast<size_t>(nc));
+      m_gpu->Predict(X.data(), n_rows, kRangerSENone, 2, probs.data(), nullptr);
+      for (int32_t r = 0; r < n_rows; ++r) {
+        double s = 0.0;
+        for (int32_t c = 0; c < nc; ++c) {
+          const double v = probs[static_cast<size_t>(r) * nc + c];
+          EXPECT_TRUE(std::isfinite(v) && v >= -1e-12 && v <= 1.0 + 1e-12);
+          s += v;
+        }
+        EXPECT_NEAR(s, 1.0, 1e-9);
+      }
+    }
+
+    // 3. Binary Hellinger & Poisson regression under rules="ranger".
+    {
+      RangerParams ph;
+      ph.task_type = kRangerTaskProbability;
+      ph.split_rule = Falcata::kRangerSplitHellinger;
+      ph.num_trees = 4;
+      ph.mtry = 4;
+      ph.min_node_size = 2;
+      ph.seed = 17u;
+      ph.num_threads = 2;
+      RangerFitInput in_hellinger;
+      in_hellinger.x = X.data();
+      in_hellinger.y = y_bin.data();
+      in_hellinger.n_rows = n_rows;
+      in_hellinger.n_features = n_feats;
+      in_hellinger.num_classes = 2;
+      auto mh = FitRangerForestCUDA(in_hellinger, ph);
+      std::vector<double> pr(static_cast<size_t>(n_rows) * 2);
+      mh->Predict(X.data(), n_rows, kRangerSENone, 2, pr.data(), nullptr);
+      for (double v : pr) EXPECT_TRUE(std::isfinite(v) && v >= 0.0 && v <= 1.0);
+
+      RangerParams pp;
+      pp.task_type = kRangerTaskRegression;
+      pp.split_rule = Falcata::kRangerSplitPoisson;
+      pp.num_trees = 4;
+      pp.mtry = 4;
+      pp.min_node_size = 2;
+      pp.seed = 18u;
+      pp.num_threads = 2;
+      RangerFitInput inp;
+      inp.x = X.data();
+      inp.y = y_pois.data();
+      inp.n_rows = n_rows;
+      inp.n_features = n_feats;
+      inp.num_classes = 1;
+      auto mp = FitRangerForestCUDA(inp, pp);
+      std::vector<double> prp(static_cast<size_t>(n_rows));
+      mp->Predict(X.data(), n_rows, kRangerSENone, 2, prp.data(), nullptr);
+      for (double v : prp) EXPECT_TRUE(std::isfinite(v) && v >= 0.0);
+    }
+  }
+
+  // 4. Tiny class weights (1e-13), zero class weight under rules="ranger" + extratrees,
+  //    and min_weight_fraction > 0 (device-side root min_weight kernel).
+  {
+    const int32_t n_rows = 48;
+    const int32_t n_feats = 4;
+    std::mt19937_64 rng(2026ULL);
+    std::normal_distribution<float> norm(0.0f, 1.0f);
+    std::vector<float> X(static_cast<size_t>(n_rows) * n_feats);
+    std::vector<float> y2(static_cast<size_t>(n_rows));
+    std::vector<float> y3(static_cast<size_t>(n_rows));
+    for (int32_t r = 0; r < n_rows; ++r) {
+      for (int32_t f = 0; f < n_feats; ++f) X[static_cast<size_t>(r) * n_feats + f] = norm(rng);
+      y2[static_cast<size_t>(r)] = (X[static_cast<size_t>(r) * n_feats + 0] > 0.0f) ? 1.0f : 0.0f;
+      y3[static_cast<size_t>(r)] = static_cast<float>(r % 3);
+    }
+
+    // Tiny uniform class weights {1e-13, 1e-13} must produce identical trees to {1.0, 1.0}.
+    const double cw_tiny[2] = {1e-13, 1e-13};
+    const double cw_unit[2] = {1.0, 1.0};
+    RangerParams p_tiny;
+    p_tiny.task_type = kRangerTaskProbability;
+    p_tiny.split_rule = kRangerSplitGini;
+    p_tiny.num_trees = 4;
+    p_tiny.mtry = 4;
+    p_tiny.min_node_size = 2;
+    p_tiny.min_bucket = 1;
+    p_tiny.min_weight_fraction = 0.1;
+    p_tiny.replace = 0;
+    p_tiny.sample_fraction = 1.0;
+    p_tiny.sklearn_rules = 1;
+    p_tiny.seed = 55u;
+    RangerFitInput in_tiny;
+    in_tiny.x = X.data();
+    in_tiny.y = y2.data();
+    in_tiny.n_rows = n_rows;
+    in_tiny.n_features = n_feats;
+    in_tiny.num_classes = 2;
+    in_tiny.class_weights = cw_tiny;
+    auto m_tiny = FitRangerForestCUDA(in_tiny, p_tiny);
+    in_tiny.class_weights = cw_unit;
+    auto m_unit = FitRangerForestCUDA(in_tiny, p_tiny);
+    std::vector<double> pt(static_cast<size_t>(n_rows) * 2), pu(static_cast<size_t>(n_rows) * 2);
+    m_tiny->Predict(X.data(), n_rows, kRangerSENone, 2, pt.data(), nullptr);
+    m_unit->Predict(X.data(), n_rows, kRangerSENone, 2, pu.data(), nullptr);
+    for (size_t i = 0; i < pt.size(); ++i) {
+      EXPECT_NEAR(pt[i], pu[i], 1e-12) << "tiny class weight mismatch at " << i;
+    }
+
+    // Zero weight for class 2 under rules="ranger" + extratrees: class 2 prob must be 0 and no NaN.
+    const double cw_zero[3] = {1.0, 1.0, 0.0};
+    RangerParams p_zero;
+    p_zero.task_type = kRangerTaskProbability;
+    p_zero.split_rule = Falcata::kRangerSplitExtraTrees;
+    p_zero.num_trees = 4;
+    p_zero.mtry = 4;
+    p_zero.min_node_size = 2;
+    p_zero.replace = 0;
+    p_zero.sample_fraction = 1.0;
+    p_zero.sklearn_rules = 0;
+    p_zero.seed = 77u;
+    RangerFitInput in_zero;
+    in_zero.x = X.data();
+    in_zero.y = y3.data();
+    in_zero.n_rows = n_rows;
+    in_zero.n_features = n_feats;
+    in_zero.num_classes = 3;
+    in_zero.class_weights = cw_zero;
+    auto m_zero = FitRangerForestCUDA(in_zero, p_zero);
+    std::vector<double> pz(static_cast<size_t>(n_rows) * 3);
+    m_zero->Predict(X.data(), n_rows, kRangerSENone, 2, pz.data(), nullptr);
+    for (int32_t r = 0; r < n_rows; ++r) {
+      EXPECT_DOUBLE_EQ(pz[static_cast<size_t>(r) * 3 + 2], 0.0);
+      EXPECT_NEAR(pz[static_cast<size_t>(r) * 3 + 0] + pz[static_cast<size_t>(r) * 3 + 1], 1.0, 1e-12);
+    }
+
+    // Extreme class-weight ratio {1.0, 1e-17} where class 1 is only on missing values:
+    // direct miss_w summation must still separate present vs missing without cancellation.
+    {
+      const float nan_f = std::numeric_limits<float>::quiet_NaN();
+      const std::vector<float> X_ext = {1.0f, 1.0f, 1.0f, 1.0f, nan_f, nan_f, nan_f, nan_f};
+      const std::vector<float> y_ext = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+      const double cw_ext[2] = {1.0, 1e-17};
+      RangerParams p_ext;
+      p_ext.task_type = kRangerTaskProbability;
+      p_ext.split_rule = kRangerSplitGini;
+      p_ext.num_trees = 1;
+      p_ext.mtry = 1;
+      p_ext.min_node_size = 2;
+      p_ext.min_bucket = 1;
+      p_ext.replace = 0;
+      p_ext.sample_fraction = 1.0;
+      p_ext.sklearn_rules = 1;
+      p_ext.seed = 1u;
+      RangerFitInput in_ext;
+      in_ext.x = X_ext.data();
+      in_ext.y = y_ext.data();
+      in_ext.n_rows = 8;
+      in_ext.n_features = 1;
+      in_ext.num_classes = 2;
+      in_ext.class_weights = cw_ext;
+      auto m_ext_cpu = FitRangerForestCPU(in_ext, p_ext);
+      auto m_ext_gpu = FitRangerForestCUDA(in_ext, p_ext);
+      std::vector<double> p_cpu(16), p_gpu(16);
+      m_ext_cpu->Predict(X_ext.data(), 8, kRangerSENone, 1, p_cpu.data(), nullptr);
+      m_ext_gpu->Predict(X_ext.data(), 8, kRangerSENone, 1, p_gpu.data(), nullptr);
+      for (int32_t r = 0; r < 4; ++r) {
+        EXPECT_DOUBLE_EQ(p_gpu[static_cast<size_t>(r) * 2 + 0], 1.0);
+        EXPECT_DOUBLE_EQ(p_gpu[static_cast<size_t>(r) * 2 + 1], 0.0);
+      }
+      for (int32_t r = 4; r < 8; ++r) {
+        EXPECT_DOUBLE_EQ(p_gpu[static_cast<size_t>(r) * 2 + 0], 0.0);
+        EXPECT_DOUBLE_EQ(p_gpu[static_cast<size_t>(r) * 2 + 1], 1.0);
+      }
+      EXPECT_EQ(p_cpu, p_gpu);
+    }
+  }
+}
+#endif
