@@ -59,8 +59,8 @@ models are judged against.
   index-based, so one shared row subset feeds every target's histogram plane
   and the per-plane leaf-splits init just takes the partition's index list),
   no L1/path-smooth/max_delta_step/extra-trees/monotone/interaction/
-  forced-splits/CEGB, fp64 only (`cuda_precision=fp64`; quantized training IS
-  supported, see §3a), max_bin ≤ 256 (shared-memory finder), single GPU.
+  forced-splits/CEGB, fp64 only (since 1.5.0 `cuda_precision=fp32` is supported for the histograms;
+  quantized training IS supported, see §3a), max_bin ≤ 256 (shared-memory finder), single GPU.
 - **Categorical splits (supported).**
   `FindBestSplitsForLeafKernelVectorCategoricalInner` mirrors the scalar
   categorical inner (one-hot + `max_cat_threshold`-sorted many-vs-many) over

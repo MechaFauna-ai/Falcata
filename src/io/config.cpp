@@ -1274,10 +1274,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support CEGB penalties yet.");
       }
-      if (device_type == std::string("cuda") && ResolvedCudaPrecision() != CudaPrecision::kFP64) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-                   "cuda_precision=fp64.");
-      }
       if (num_machines > 1) {
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-machine only.");
@@ -1742,6 +1738,15 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         // learner's deterministic auto-raise picks the finest safe count.
         // An explicit quant_bins=4 (quant_bins_from_auto false) is kept.
         num_grad_quant_bins = 0;
+      }
+    }
+    if (ResolvedCudaPrecision() == CudaPrecision::kFP32) {
+      const bool vector_leaves = tree_mode == std::string("vector_leaf") && num_class > 1;
+      if (tree_growth == std::string("oblivious")) {
+        Log::Warning("cuda_precision=fp32 has no effect with tree_growth=oblivious, which uses double precision.");
+      } else if (vector_leaves && ResolvedQuantMode() != QuantMode::kNone) {
+        Log::Warning("cuda_precision=fp32 has no effect on multi-target vector leaves with quantized gradients: their "
+                     "split gains use double precision.");
       }
     }
     // cegb_penalty_feature_lazy is supported on single-GPU CUDA via per-(feature, row) device bitsets.

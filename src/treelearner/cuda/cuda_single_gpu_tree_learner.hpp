@@ -1132,6 +1132,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Resolve the fp32 histogram mode (FALCATA_FP32_HIST) against the consumers
   // its layout does not cover and hand the result to the best split finder.
   void SyncHistFP32();
+  /*! \brief why these multi-target vector leaves need fp64 histograms (cuda_precision=fp32); nullptr: they do not */
+  const char* VectorHistFP64Reason() const;
+  /*! \brief why the training data or the plan leaves vector leaves with fp64 histograms although fp32 is requested */
+  const char* VectorHistFP64Cause() const;
   // Whether the budget-limited selective mode governs this tree's growth.
   bool UseSelectiveGrowth() const;
   // Exact host replica of FindBestFromAllSplitsKernel's equal-gain tie-break:
@@ -1582,6 +1586,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool ForestSlotShared() const { return forest_slot_ && !forest_solo_; }
   bool forest_private_column_view_ = false;
   bool multigpu_ensemble_shard_ = false;
+  /*! \brief the reason of the last warning that cuda_precision=fp32 has no effect on these vector leaves */
+  std::string warned_fp32_reason_;
   // the learner whose bin matrix (CUDARowData, read-only after its Init) this slot's histogram constructor shares
   const CUDASingleGPUTreeLearner* forest_row_data_source_ = nullptr;
   std::unique_ptr<CUDAColumnData> private_column_view_;

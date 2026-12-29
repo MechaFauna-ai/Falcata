@@ -46,14 +46,6 @@ def _small_data():
 
 
 @_REQUIRES_CUDA
-def test_vector_leaf_cuda_fp32_request_is_rejected():
-    X, labels = _small_data()
-    params = {**_base_params(), "cuda_precision": "fp32"}
-    with pytest.raises(lgb.basic.FalcataError, match="requires cuda_precision=fp64"):
-        lgb.train(params, lgb.Dataset(X, label=labels), num_boost_round=1)
-
-
-@_REQUIRES_CUDA
 def test_vector_leaf_cuda_python_api_smoke():
     X, labels = _small_data()
     train_set = lgb.Dataset(X[:160], label=labels[:160])

@@ -389,6 +389,10 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_best_split_finder_->SetHistogramEvents(
     cuda_histogram_constructor_->subtract_done_events());
   SyncHistFP32();
+  if (FalcataFP32HistRequested() && !config_->use_quantized_grad) {
+    Log::Debug("CUDAHistogramConstructor: fp32 histogram mode %s",
+               cuda_histogram_constructor_->hist_fp32() ? "engaged" : "unsupported for this training, using fp64");
+  }
   if (config_->tree_growth == std::string("oblivious")) {
     cuda_best_split_finder_->SetCEGB({}, {}, 0.0, 0.0, train_data_);
     if (ObliviousCEGBState::HasPenaltyConfig(config_)) {
@@ -586,11 +590,64 @@ void CUDASingleGPUTreeLearner::MaybeInitColMajorFill() {
   cuda_histogram_constructor_->InitColMajorFill(ColMajorFillReserveBytes());
 }
 
+// cuda_precision=fp32: the split search of vector leaves takes the rounding errors of histogram subtraction for
+// real sums when they exceed its fp64 tolerances: a target without labels in a node has Hessian 0 there, the imputed
+// bin depends on which bins are empty, and a monotone split on whether the outputs of the children differ.
+const char* CUDASingleGPUTreeLearner::VectorHistFP64Reason() const {
+  if (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr || multigpu_ensemble_shard_) {
+    return "training on several GPUs";
+  }
+  if (config_->era_split_mode != std::string("none")) {
+    return "era_split_mode";
+  }
+  if (vec_hessian_planes_ > 0) {
+    return LabelMetadata().label_missing() != nullptr ? "missing labels" : "an objective with a Hessian per target";
+  }
+  if (config_->missing_value_policy != std::string("default_direction")) {
+    return "missing_value_policy";
+  }
+  if (!config_->monotone_constraints.empty()) {
+    return "monotone_constraints";
+  }
+  return nullptr;
+}
+
+const char* CUDASingleGPUTreeLearner::VectorHistFP64Cause() const {
+  if (config_->gpu_use_dp) {
+    return "gpu_use_dp=true";
+  }
+  if (FalcataPlan::Get().nonquant_deterministic) {
+    return "deterministic histograms (deterministic=true or cuda_plan key nonquant_deterministic)";
+  }
+  if (cuda_histogram_constructor_->sparse_row_data()) {
+    return "sparse histograms";
+  }
+  if (cuda_histogram_constructor_->has_categorical_feature()) {
+    return "categorical features";
+  }
+  return "histograms that were set up in double precision";  // e.g. a changed parameter
+}
+
 // The fp32 histogram layout does not cover the large-bin global-memory find
 // path or forced splits (their gather kernel reads hist_t): fall back to fp64
 // there, take cross-rank consensus under NCCL so every rank uses the same
 // collective element type, then hand the resolved mode to the best split finder.
 void CUDASingleGPUTreeLearner::SyncHistFP32() {
+  if (vec_num_targets_ > 1 && !GrowsObliviousVectorTrees() && !config_->use_quantized_grad) {
+    const bool requested = config_->ResolvedCudaPrecision() == CudaPrecision::kFP32;
+    const char* reason = VectorHistFP64Reason();
+    if (!requested || reason != nullptr) {
+      cuda_histogram_constructor_->DisableHistFP32();
+    }
+    if (requested && !cuda_histogram_constructor_->hist_fp32()) {
+      reason = reason != nullptr ? reason : VectorHistFP64Cause();
+      if (warned_fp32_reason_ != reason && forest_row_data_source_ == nullptr && nccl_gpu_rank_ <= 0 && fp_rank_ <= 0) {
+        warned_fp32_reason_ = reason;
+        Log::Warning("cuda_precision=fp32 has no effect on multi-target vector leaves with %s: they use double "
+                     "precision.", reason);
+      }
+    }
+  }
   if (cuda_histogram_constructor_->hist_fp32() &&
       (cuda_best_split_finder_->use_global_memory() ||
        !config_->forcedsplits_filename.empty())) {
@@ -2852,10 +2909,6 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
       (forced_split_json_ != nullptr && !forced_split_json_->is_null())) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "forcedsplits_filename yet.");
-  }
-  if (cuda_histogram_constructor_->hist_fp32()) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-               "cuda_precision=fp64.");
   }
 }
 
