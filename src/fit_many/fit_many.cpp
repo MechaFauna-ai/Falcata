@@ -767,4 +767,375 @@ void PredictFitManyModelSet(const FitManyModelSet& model_set,
   }
 }
 
+namespace {
+
+constexpr char kFitManyMagic[4] = {'F', 'L', 'F', 'M'};
+constexpr uint32_t kFitManyFormatVersion = 1u;
+constexpr int32_t kFitManyMaxSerializedDepth = 24;
+
+uint32_t ComputeCRC32(const char* data, size_t len) {
+  static const uint32_t* kTable = []() {
+    static uint32_t table[256];
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int bit = 0; bit < 8; ++bit) {
+        c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+      }
+      table[i] = c;
+    }
+    return table;
+  }();
+  uint32_t crc = 0xFFFFFFFFu;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    crc = kTable[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
+  }
+  return ~crc;
+}
+
+size_t CheckedAdd(size_t a, size_t b, const char* context) {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    Log::Fatal("%s: serialized size overflow.", context);
+  }
+  return a + b;
+}
+
+size_t CheckedMul(size_t a, size_t b, const char* context) {
+  if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+    Log::Fatal("%s: serialized size overflow.", context);
+  }
+  return a * b;
+}
+
+size_t FitManyTreePayloadBytes(size_t heap_size, const char* context) {
+  // feature (4) + bin_thr (1) + default_left (1) + value (8) + split_threshold (8) + leaf_count (4) = 26 bytes/node
+  constexpr size_t kBytesPerNode =
+      sizeof(int32_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(double) + sizeof(double) + sizeof(int32_t);
+  return CheckedMul(heap_size, kBytesPerNode, context);
+}
+
+void ValidateFitManyModelSetStructure(const FitManyModelSet& m, const char* context) {
+  if (m.n_models < 0 || m.n_features < 0) {
+    Log::Fatal("%s: negative model or feature count.", context);
+  }
+  if (m.learner_type < kFitManyLearnerGBDT || m.learner_type > kFitManyLearnerExtraTrees) {
+    Log::Fatal("%s: invalid learner_type %d.", context, m.learner_type);
+  }
+  const size_t n_models = static_cast<size_t>(m.n_models);
+  if (m.task_types.size() != n_models || m.base_scores.size() != n_models ||
+      m.tree_offsets.size() != n_models + 1) {
+    Log::Fatal("%s: inconsistent model metadata vector sizes.", context);
+  }
+  if (m.trees.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    Log::Fatal("%s: too many trees (%zu).", context, m.trees.size());
+  }
+  const int32_t n_trees = static_cast<int32_t>(m.trees.size());
+  if (m.tree_offsets[0] != 0 || m.tree_offsets[n_models] != n_trees) {
+    Log::Fatal("%s: invalid tree_offsets endpoints.", context);
+  }
+  for (size_t i = 0; i < n_models; ++i) {
+    if (m.task_types[i] != kFitManyTaskRegression && m.task_types[i] != kFitManyTaskBinary) {
+      Log::Fatal("%s: invalid task_type %d at model %zu.", context, m.task_types[i], i);
+    }
+    if (!std::isfinite(m.base_scores[i])) {
+      Log::Fatal("%s: non-finite base_score at model %zu.", context, i);
+    }
+    if (m.tree_offsets[i] > m.tree_offsets[i + 1]) {
+      Log::Fatal("%s: non-monotonic tree_offsets at model %zu.", context, i);
+    }
+  }
+  for (size_t ti = 0; ti < m.trees.size(); ++ti) {
+    const FitManyTree& t = m.trees[ti];
+    if (t.max_depth < 0 || t.max_depth > kFitManyMaxSerializedDepth) {
+      Log::Fatal("%s: invalid tree max_depth %d at tree %zu.", context, t.max_depth, ti);
+    }
+    const size_t expected_hsz = static_cast<size_t>((1 << (t.max_depth + 1)) - 1);
+    const size_t hsz = t.feature.size();
+    if (hsz != expected_hsz ||
+        t.bin_thr.size() != hsz || t.default_left.size() != hsz ||
+        t.value.size() != hsz || t.split_threshold.size() != hsz || t.leaf_count.size() != hsz) {
+      Log::Fatal("%s: inconsistent node array sizes at tree %zu.", context, ti);
+    }
+  }
+}
+
+template <typename T>
+void WritePod(char* dst, size_t* pos, size_t cap, const T& val) {
+  if (*pos + sizeof(T) > cap) {
+    Log::Fatal("SerializeFitManyModelSet: destination buffer too small.");
+  }
+  std::memcpy(dst + *pos, &val, sizeof(T));
+  *pos += sizeof(T);
+}
+
+template <typename T>
+void WriteVec(char* dst, size_t* pos, size_t cap, const std::vector<T>& vec) {
+  const size_t nbytes = CheckedMul(vec.size(), sizeof(T), "SerializeFitManyModelSet");
+  if (nbytes == 0) return;
+  if (*pos > cap || nbytes > cap - *pos) {
+    Log::Fatal("SerializeFitManyModelSet: destination buffer too small.");
+  }
+  std::memcpy(dst + *pos, vec.data(), nbytes);
+  *pos += nbytes;
+}
+
+template <typename T>
+void ReadPod(const char* src, size_t* pos, size_t len, T* out) {
+  if (*pos > len || sizeof(T) > len - *pos) {
+    Log::Fatal("DeserializeFitManyModelSet: truncated buffer.");
+  }
+  std::memcpy(out, src + *pos, sizeof(T));
+  *pos += sizeof(T);
+}
+
+template <typename T>
+void ReadVec(const char* src, size_t* pos, size_t len, size_t count, std::vector<T>* out) {
+  const size_t nbytes = CheckedMul(count, sizeof(T), "DeserializeFitManyModelSet");
+  if (*pos > len || nbytes > len - *pos) {
+    Log::Fatal("DeserializeFitManyModelSet: truncated buffer.");
+  }
+  out->resize(count);
+  if (nbytes > 0) {
+    std::memcpy(out->data(), src + *pos, nbytes);
+    *pos += nbytes;
+  }
+}
+
+}  // namespace
+
+size_t ComputeFitManyModelSetSerializedBytes(const FitManyModelSet& model_set) {
+  ValidateFitManyModelSetStructure(model_set, "ComputeFitManyModelSetSerializedBytes");
+  // Header: magic(4) + version(4) + n_models(4) + n_features(4) + learner_type(4) + n_trees(4)
+  size_t total = 4 + sizeof(uint32_t) + 4 * sizeof(int32_t);
+  const size_t n_models = static_cast<size_t>(model_set.n_models);
+  total = CheckedAdd(total, CheckedMul(n_models, sizeof(int32_t), "ComputeFitManyModelSetSerializedBytes"),
+                     "ComputeFitManyModelSetSerializedBytes");
+  total = CheckedAdd(total, CheckedMul(n_models, sizeof(double), "ComputeFitManyModelSetSerializedBytes"),
+                     "ComputeFitManyModelSetSerializedBytes");
+  total = CheckedAdd(total, CheckedMul(n_models + 1, sizeof(int32_t), "ComputeFitManyModelSetSerializedBytes"),
+                     "ComputeFitManyModelSetSerializedBytes");
+  for (const FitManyTree& t : model_set.trees) {
+    total = CheckedAdd(total, 2 * sizeof(int32_t), "ComputeFitManyModelSetSerializedBytes");
+    total = CheckedAdd(total, FitManyTreePayloadBytes(t.feature.size(), "ComputeFitManyModelSetSerializedBytes"),
+                       "ComputeFitManyModelSetSerializedBytes");
+  }
+  // Trailing IEEE CRC-32 checksum over all preceding header and payload bytes.
+  total = CheckedAdd(total, sizeof(uint32_t), "ComputeFitManyModelSetSerializedBytes");
+  return total;
+}
+
+void SerializeFitManyModelSet(const FitManyModelSet& model_set, char* out_buffer, size_t buffer_len) {
+  const size_t needed = ComputeFitManyModelSetSerializedBytes(model_set);
+  if (out_buffer == nullptr || buffer_len < needed) {
+    Log::Fatal("SerializeFitManyModelSet: destination buffer is null or smaller than required (%zu < %zu).",
+               buffer_len, needed);
+  }
+  size_t pos = 0;
+  std::memcpy(out_buffer + pos, kFitManyMagic, 4);
+  pos += 4;
+  WritePod(out_buffer, &pos, buffer_len, kFitManyFormatVersion);
+  WritePod(out_buffer, &pos, buffer_len, model_set.n_models);
+  WritePod(out_buffer, &pos, buffer_len, model_set.n_features);
+  WritePod(out_buffer, &pos, buffer_len, model_set.learner_type);
+  const int32_t n_trees = static_cast<int32_t>(model_set.trees.size());
+  WritePod(out_buffer, &pos, buffer_len, n_trees);
+  WriteVec(out_buffer, &pos, buffer_len, model_set.task_types);
+  WriteVec(out_buffer, &pos, buffer_len, model_set.base_scores);
+  WriteVec(out_buffer, &pos, buffer_len, model_set.tree_offsets);
+  const int64_t max_feat_out = static_cast<int64_t>(model_set.n_features) * 2;
+  for (size_t ti = 0; ti < model_set.trees.size(); ++ti) {
+    const FitManyTree& t = model_set.trees[ti];
+    WritePod(out_buffer, &pos, buffer_len, t.max_depth);
+    const size_t hsz_u = t.feature.size();
+    const int32_t hsz = static_cast<int32_t>(hsz_u);
+    WritePod(out_buffer, &pos, buffer_len, hsz);
+    WriteVec(out_buffer, &pos, buffer_len, t.feature);
+    // Validate per-node fields in a single write-time pass and canonicalize split-only fields
+    // on leaf/unused nodes (feature < 0) so GPU and CPU models serialize deterministically.
+    std::vector<uint8_t> canon_bin_thr(t.bin_thr);
+    std::vector<uint8_t> canon_default_left(t.default_left);
+    std::vector<double> canon_split_thr(t.split_threshold);
+    for (size_t nid = 0; nid < hsz_u; ++nid) {
+      const int32_t f_out = t.feature[nid];
+      if (f_out < -1) {
+        Log::Fatal("SerializeFitManyModelSet: invalid feature index %d at tree %zu node %zu.", f_out, ti, nid);
+      }
+      if (!std::isfinite(t.value[nid])) {
+        Log::Fatal("SerializeFitManyModelSet: non-finite node value at tree %zu node %zu.", ti, nid);
+      }
+      if (t.leaf_count[nid] < 0) {
+        Log::Fatal("SerializeFitManyModelSet: negative leaf_count %d at tree %zu node %zu.",
+                   t.leaf_count[nid], ti, nid);
+      }
+      if (f_out < 0) {
+        canon_bin_thr[nid] = 0u;
+        canon_default_left[nid] = 0u;
+        canon_split_thr[nid] = 0.0;
+      } else {
+        if (model_set.n_features <= 0 || static_cast<int64_t>(f_out) >= max_feat_out) {
+          Log::Fatal("SerializeFitManyModelSet: feature index %d out of range [0, %lld) at tree %zu node %zu.",
+                     f_out, static_cast<long long>(max_feat_out), ti, nid);  // NOLINT(runtime/int)
+        }
+        if (static_cast<int64_t>(nid) * 2 + 2 >= static_cast<int64_t>(hsz_u)) {
+          Log::Fatal("SerializeFitManyModelSet: internal node %zu lacks children in heap_size %zu at tree %zu.",
+                     nid, hsz_u, ti);
+        }
+        if (t.default_left[nid] > 1u) {
+          Log::Fatal("SerializeFitManyModelSet: invalid default_left flag %u at tree %zu node %zu.",
+                     static_cast<unsigned int>(t.default_left[nid]), ti, nid);
+        }
+        if (!std::isfinite(t.split_threshold[nid])) {
+          Log::Fatal("SerializeFitManyModelSet: non-finite split_threshold at tree %zu node %zu.", ti, nid);
+        }
+      }
+    }
+    WriteVec(out_buffer, &pos, buffer_len, canon_bin_thr);
+    WriteVec(out_buffer, &pos, buffer_len, canon_default_left);
+    WriteVec(out_buffer, &pos, buffer_len, t.value);
+    WriteVec(out_buffer, &pos, buffer_len, canon_split_thr);
+    WriteVec(out_buffer, &pos, buffer_len, t.leaf_count);
+  }
+  const uint32_t crc = ComputeCRC32(out_buffer, pos);
+  WritePod(out_buffer, &pos, buffer_len, crc);
+  if (pos != needed) {
+    Log::Fatal("SerializeFitManyModelSet: internal size mismatch (%zu != %zu).", pos, needed);
+  }
+}
+
+void DeserializeFitManyModelSet(const char* buffer,
+                                size_t buffer_len,
+                                std::unique_ptr<FitManyModelSet>* out_model) {
+  if (out_model == nullptr) {
+    Log::Fatal("DeserializeFitManyModelSet: out_model cannot be null.");
+  }
+  constexpr size_t kHeaderBytes = 4 + sizeof(uint32_t) + 4 * sizeof(int32_t);
+  if (buffer == nullptr || buffer_len < kHeaderBytes + sizeof(uint32_t)) {
+    Log::Fatal("DeserializeFitManyModelSet: buffer is null or truncated.");
+  }
+  if (std::memcmp(buffer, kFitManyMagic, 4) != 0) {
+    Log::Fatal("DeserializeFitManyModelSet: invalid magic header (expected FLFM).");
+  }
+  const size_t payload_len = buffer_len - sizeof(uint32_t);
+  size_t pos = 4;
+  uint32_t version = 0;
+  ReadPod(buffer, &pos, payload_len, &version);
+  if (version != kFitManyFormatVersion) {
+    Log::Fatal("DeserializeFitManyModelSet: unsupported format version %u.", version);
+  }
+  uint32_t stored_crc = 0;
+  std::memcpy(&stored_crc, buffer + payload_len, sizeof(uint32_t));
+  const uint32_t computed_crc = ComputeCRC32(buffer, payload_len);
+  if (stored_crc != computed_crc) {
+    Log::Fatal("DeserializeFitManyModelSet: checksum mismatch (corrupted buffer).");
+  }
+
+  auto m = std::make_unique<FitManyModelSet>();
+  int32_t n_trees = 0;
+  ReadPod(buffer, &pos, payload_len, &m->n_models);
+  ReadPod(buffer, &pos, payload_len, &m->n_features);
+  ReadPod(buffer, &pos, payload_len, &m->learner_type);
+  ReadPod(buffer, &pos, payload_len, &n_trees);
+
+  if (m->n_models < 0 || m->n_features < 0 || n_trees < 0) {
+    Log::Fatal("DeserializeFitManyModelSet: negative header count.");
+  }
+  if (m->learner_type < kFitManyLearnerGBDT || m->learner_type > kFitManyLearnerExtraTrees) {
+    Log::Fatal("DeserializeFitManyModelSet: invalid learner_type %d.", m->learner_type);
+  }
+  const size_t n_models = static_cast<size_t>(m->n_models);
+  ReadVec(buffer, &pos, payload_len, n_models, &m->task_types);
+  ReadVec(buffer, &pos, payload_len, n_models, &m->base_scores);
+  ReadVec(buffer, &pos, payload_len, n_models + 1, &m->tree_offsets);
+
+  if (m->tree_offsets[0] != 0 || m->tree_offsets[n_models] != n_trees) {
+    Log::Fatal("DeserializeFitManyModelSet: invalid tree_offsets endpoints.");
+  }
+  for (size_t i = 0; i < n_models; ++i) {
+    if (m->task_types[i] != kFitManyTaskRegression && m->task_types[i] != kFitManyTaskBinary) {
+      Log::Fatal("DeserializeFitManyModelSet: invalid task_type %d at model %zu.", m->task_types[i], i);
+    }
+    if (!std::isfinite(m->base_scores[i])) {
+      Log::Fatal("DeserializeFitManyModelSet: non-finite base_score at model %zu.", i);
+    }
+    if (m->tree_offsets[i] > m->tree_offsets[i + 1]) {
+      Log::Fatal("DeserializeFitManyModelSet: non-monotonic tree_offsets at model %zu.", i);
+    }
+  }
+
+  // Every tree requires at least 2*sizeof(int32_t) header + 1 node payload (26 bytes) = 34 bytes.
+  const size_t min_tree_bytes = CheckedAdd(2 * sizeof(int32_t), FitManyTreePayloadBytes(1, "DeserializeFitManyModelSet"),
+                                           "DeserializeFitManyModelSet");
+  const size_t min_total_tree_bytes = CheckedMul(static_cast<size_t>(n_trees), min_tree_bytes,
+                                                 "DeserializeFitManyModelSet");
+  if (min_total_tree_bytes > payload_len - pos) {
+    Log::Fatal("DeserializeFitManyModelSet: buffer too small for %d trees.", n_trees);
+  }
+
+  m->trees.resize(static_cast<size_t>(n_trees));
+  const int64_t max_feat_out = static_cast<int64_t>(m->n_features) * 2;
+  for (int32_t ti = 0; ti < n_trees; ++ti) {
+    FitManyTree& t = m->trees[static_cast<size_t>(ti)];
+    int32_t hsz = 0;
+    ReadPod(buffer, &pos, payload_len, &t.max_depth);
+    ReadPod(buffer, &pos, payload_len, &hsz);
+    if (t.max_depth < 0 || t.max_depth > kFitManyMaxSerializedDepth) {
+      Log::Fatal("DeserializeFitManyModelSet: invalid max_depth %d at tree %d.", t.max_depth, ti);
+    }
+    const int32_t expected_hsz = (1 << (t.max_depth + 1)) - 1;
+    if (hsz <= 0 || hsz != expected_hsz) {
+      Log::Fatal("DeserializeFitManyModelSet: invalid heap_size %d (expected %d) at tree %d.",
+                 hsz, expected_hsz, ti);
+    }
+    const size_t hsz_u = static_cast<size_t>(hsz);
+    const size_t payload_bytes = FitManyTreePayloadBytes(hsz_u, "DeserializeFitManyModelSet");
+    if (payload_bytes > payload_len - pos) {
+      Log::Fatal("DeserializeFitManyModelSet: truncated tree %d.", ti);
+    }
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.feature);
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.bin_thr);
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.default_left);
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.value);
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.split_threshold);
+    ReadVec(buffer, &pos, payload_len, hsz_u, &t.leaf_count);
+
+    // Validate internal node structural, feature-index, numeric, flag, and leaf-count bounds.
+    for (int32_t nid = 0; nid < hsz; ++nid) {
+      const size_t uid = static_cast<size_t>(nid);
+      const int32_t f_out = t.feature[uid];
+      if (f_out < -1) {
+        Log::Fatal("DeserializeFitManyModelSet: invalid feature index %d at tree %d node %d.", f_out, ti, nid);
+      }
+      if (t.default_left[uid] > 1u) {
+        Log::Fatal("DeserializeFitManyModelSet: invalid default_left flag %u at tree %d node %d.",
+                   static_cast<unsigned int>(t.default_left[uid]), ti, nid);
+      }
+      if (!std::isfinite(t.value[uid])) {
+        Log::Fatal("DeserializeFitManyModelSet: non-finite node value at tree %d node %d.", ti, nid);
+      }
+      if (!std::isfinite(t.split_threshold[uid])) {
+        Log::Fatal("DeserializeFitManyModelSet: non-finite split_threshold at tree %d node %d.", ti, nid);
+      }
+      if (t.leaf_count[uid] < 0) {
+        Log::Fatal("DeserializeFitManyModelSet: negative leaf_count %d at tree %d node %d.",
+                   t.leaf_count[uid], ti, nid);
+      }
+      if (f_out >= 0) {
+        if (m->n_features <= 0 || static_cast<int64_t>(f_out) >= max_feat_out) {
+          Log::Fatal("DeserializeFitManyModelSet: feature index %d out of range [0, %lld) at tree %d node %d.",
+                     f_out, static_cast<long long>(max_feat_out), ti, nid);  // NOLINT(runtime/int)
+        }
+        if (static_cast<int64_t>(nid) * 2 + 2 >= static_cast<int64_t>(hsz)) {
+          Log::Fatal("DeserializeFitManyModelSet: internal node %d lacks children in heap_size %d at tree %d.",
+                     nid, hsz, ti);
+        }
+      }
+    }
+  }
+
+  if (pos != payload_len) {
+    Log::Fatal("DeserializeFitManyModelSet: unexpected trailing bytes (%zu != %zu).", pos, payload_len);
+  }
+  *out_model = std::move(m);
+}
+
 }  // namespace Falcata

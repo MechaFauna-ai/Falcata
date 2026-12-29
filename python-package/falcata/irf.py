@@ -117,59 +117,60 @@ class IRFResult:
 
 def export_decision_paths(result: FitManyResult) -> DecisionPaths:
     """Export every reachable root-to-leaf decision path from a ``fit_many(..., keep_models=True)`` result."""
-    if result._model_handle is None:
-        raise ValueError("export_decision_paths requires a FitManyResult created with keep_models=True.")
-    n_paths_c = ctypes.c_int32(0)
-    n_entries_c = ctypes.c_int32(0)
-    _safe_call(
-        _LIB.FLC_FitManyExportPaths(
-            result._model_handle,
-            ctypes.byref(n_paths_c),
-            ctypes.byref(n_entries_c),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+    with result._acquire_model_handle(
+        "export_decision_paths requires a FitManyResult created with keep_models=True."
+    ) as (handle, n_models, _):
+        n_paths_c = ctypes.c_int32(0)
+        n_entries_c = ctypes.c_int32(0)
+        _safe_call(
+            _LIB.FLC_FitManyExportPaths(
+                handle,
+                ctypes.byref(n_paths_c),
+                ctypes.byref(n_entries_c),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
         )
-    )
-    n_paths = int(n_paths_c.value)
-    n_entries = int(n_entries_c.value)
-    model_idx = np.empty(n_paths, dtype=np.int32)
-    tree_idx = np.empty(n_paths, dtype=np.int32)
-    leaf_value = np.empty(n_paths, dtype=np.float64)
-    leaf_weight = np.empty(n_paths, dtype=np.int32)
-    indptr = np.empty(n_paths + 1, dtype=np.int32)
-    features = np.empty(max(1, n_entries), dtype=np.int32)
-    signs = np.empty(max(1, n_entries), dtype=np.int8)
+        n_paths = int(n_paths_c.value)
+        n_entries = int(n_entries_c.value)
+        model_idx = np.empty(n_paths, dtype=np.int32)
+        tree_idx = np.empty(n_paths, dtype=np.int32)
+        leaf_value = np.empty(n_paths, dtype=np.float64)
+        leaf_weight = np.empty(n_paths, dtype=np.int32)
+        indptr = np.empty(n_paths + 1, dtype=np.int32)
+        features = np.empty(max(1, n_entries), dtype=np.int32)
+        signs = np.empty(max(1, n_entries), dtype=np.int8)
 
-    _safe_call(
-        _LIB.FLC_FitManyExportPaths(
-            result._model_handle,
-            ctypes.byref(n_paths_c),
-            ctypes.byref(n_entries_c),
-            model_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            tree_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            leaf_value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            leaf_weight.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            indptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            features.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            signs.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+        _safe_call(
+            _LIB.FLC_FitManyExportPaths(
+                handle,
+                ctypes.byref(n_paths_c),
+                ctypes.byref(n_entries_c),
+                model_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                tree_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                leaf_value.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                leaf_weight.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                indptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                features.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                signs.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            )
         )
-    )
-    return DecisionPaths(
-        n_models=int(result._n_models),
-        n_paths=n_paths,
-        model_idx=model_idx,
-        tree_idx=tree_idx,
-        leaf_value=leaf_value,
-        leaf_weight=leaf_weight,
-        indptr=indptr,
-        features=features[:n_entries].copy(),
-        signs=signs[:n_entries].copy(),
-    )
+        return DecisionPaths(
+            n_models=int(n_models),
+            n_paths=n_paths,
+            model_idx=model_idx,
+            tree_idx=tree_idx,
+            leaf_value=leaf_value,
+            leaf_weight=leaf_weight,
+            indptr=indptr,
+            features=features[:n_entries].copy(),
+            signs=signs[:n_entries].copy(),
+        )
 
 
 def generalized_rit(

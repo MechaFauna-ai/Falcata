@@ -1,9 +1,11 @@
 """Shared batched multi-model trainer over one binned feature matrix (CPU and CUDA)."""
 
+import contextlib
 import ctypes
+import threading
 import weakref
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -75,6 +77,74 @@ class FitManyBinnedMatrix:
             self._handle = None
 
 
+_STATE_SWAP_LOCK = threading.RLock()
+
+
+def _free_fit_many_raw_handle(raw_handle: int) -> None:
+    if raw_handle:
+        try:
+            _LIB.FLC_FitManyModelFree(ctypes.c_void_p(raw_handle))
+        except Exception:
+            pass
+
+
+class _FitManyHandleBox:
+    """Thread-safe ref-counted owner of a native FitManyModelHandle and its immutable dimensions."""
+
+    def __init__(self, raw_handle: ctypes.c_void_p, n_models: int, n_features: int) -> None:
+        self._lock = _STATE_SWAP_LOCK
+        self._handle: Optional[int] = int(raw_handle.value or 0) or None
+        self.n_models = int(n_models)
+        self.n_features = int(n_features)
+        self._in_use = 0
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _free_fit_many_raw_handle, self._handle or 0)
+        # Do not run the finalizer during interpreter shutdown while daemon threads may still
+        # hold an active native lease; OS exit reclaims process memory safely.
+        self._finalizer.atexit = False  # type: ignore[misc]
+
+    def _detach_for_free_locked(self) -> Optional[int]:
+        if self._handle is None:
+            return None
+        h = self._handle
+        self._handle = None
+        return h if self._finalizer.detach() is not None else None
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return not self._closed and self._handle is not None and self._finalizer.alive
+
+    def try_acquire(self) -> Optional[Tuple[ctypes.c_void_p, int, int]]:
+        with self._lock:
+            if self._closed or self._handle is None or not self._finalizer.alive:
+                return None
+            h = self._handle
+            self._in_use += 1
+        return ctypes.c_void_p(h), self.n_models, self.n_features
+
+    def release(self) -> None:
+        to_free: Optional[int] = None
+        with self._lock:
+            self._in_use -= 1
+            if self._closed and self._in_use == 0:
+                to_free = self._detach_for_free_locked()
+        if to_free is not None:
+            _free_fit_many_raw_handle(to_free)
+
+    def close(self) -> None:
+        to_free: Optional[int] = None
+        with self._lock:
+            self._closed = True
+            if self._in_use == 0:
+                to_free = self._detach_for_free_locked()
+        if to_free is not None:
+            _free_fit_many_raw_handle(to_free)
+
+
+_LIVE_BOXES_BY_FINALIZER: "weakref.WeakValueDictionary[int, _FitManyHandleBox]" = weakref.WeakValueDictionary()
+
+
 @dataclass
 class FitManyResult:
     """Streaming outputs and optional retained models from ``falcata.fit_many()``."""
@@ -92,32 +162,158 @@ class FitManyResult:
     _n_features: int = 0
     _finalizer: Optional[weakref.finalize] = None
 
+    def __post_init__(self) -> None:
+        if self._finalizer is not None and "_handle_box" not in self.__dict__:
+            with _STATE_SWAP_LOCK:
+                box = _LIVE_BOXES_BY_FINALIZER.get(id(self._finalizer))
+                if box is not None and box._finalizer is self._finalizer:
+                    self.__dict__["_handle_box"] = box
+
+    def _set_model_handle(self, handle: ctypes.c_void_p) -> None:
+        box = _FitManyHandleBox(handle, self._n_models, self._n_features)
+        with _STATE_SWAP_LOCK:
+            old_box = self.__dict__.get("_handle_box")
+            _LIVE_BOXES_BY_FINALIZER[id(box._finalizer)] = box
+            self.__dict__["_handle_box"] = box
+            self._model_handle = handle
+            self._finalizer = box._finalizer
+        if old_box is not None and old_box is not box:
+            old_box.close()
+
+    def _has_live_model_handle(self) -> bool:
+        with _STATE_SWAP_LOCK:
+            box = self.__dict__.get("_handle_box")
+            return box is not None and box.is_open
+
+    @contextlib.contextmanager
+    def _acquire_model_handle(self, error_message: str) -> Iterator[Tuple[ctypes.c_void_p, int, int]]:
+        with _STATE_SWAP_LOCK:
+            box = self.__dict__.get("_handle_box")
+            lease = box.try_acquire() if box is not None else None
+        if box is None or lease is None:
+            raise ValueError(error_message)
+        try:
+            yield lease
+        finally:
+            box.release()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with _STATE_SWAP_LOCK:
+            state = dict(self.__dict__)
+            box = state.pop("_handle_box", None)
+            state.pop("_finalizer", None)
+            state.pop("_model_handle", None)
+            lease = box.try_acquire() if box is not None else None
+        if box is not None and lease is not None:
+            try:
+                handle, n_models, n_features = lease
+                state["_n_models"] = n_models
+                state["_n_features"] = n_features
+                save_fn = _LIB.FLC_FitManyModelSaveToBuffer
+                save_fn.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p]
+                save_fn.restype = ctypes.c_int
+                size = ctypes.c_int64(0)
+                _safe_call(save_fn(handle, ctypes.c_int64(0), ctypes.byref(size), None))
+                buf = ctypes.create_string_buffer(size.value)
+                _safe_call(save_fn(handle, size, ctypes.byref(size), buf))
+                state["_model_bytes"] = buf.raw
+            finally:
+                box.release()
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        state = dict(state)
+        state.pop("_handle_box", None)
+        state.pop("_finalizer", None)
+        state.pop("_model_handle", None)
+        model_bytes = state.pop("_model_bytes", None)
+        new_handle: Optional[ctypes.c_void_p] = None
+        new_box: Optional[_FitManyHandleBox] = None
+        if model_bytes is not None:
+            if not isinstance(model_bytes, (bytes, bytearray)):
+                raise TypeError("Serialized FitManyResult model payload must be bytes.")
+            raw = bytes(model_bytes)
+            load_fn = _LIB.FLC_FitManyModelLoadFromBuffer
+            load_fn.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p)]
+            load_fn.restype = ctypes.c_int
+            handle = ctypes.c_void_p()
+            try:
+                _safe_call(load_fn(raw, ctypes.c_int64(len(raw)), ctypes.byref(handle)))
+                info_fn = _LIB.FLC_FitManyModelGetInfo
+                info_fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                info_fn.restype = ctypes.c_int
+                native_models = ctypes.c_int32(0)
+                native_features = ctypes.c_int32(0)
+                _safe_call(info_fn(handle, ctypes.byref(native_models), ctypes.byref(native_features), None))
+                state_models = state.get("_n_models")
+                state_features = state.get("_n_features")
+                if state_models is not None and int(state_models) != int(native_models.value):
+                    raise ValueError(
+                        f"Serialized FitManyResult _n_models ({state_models}) does not match native model ({native_models.value})."
+                    )
+                if state_features is not None and int(state_features) != int(native_features.value):
+                    raise ValueError(
+                        f"Serialized FitManyResult _n_features ({state_features}) does not match native model ({native_features.value})."
+                    )
+                state["_n_models"] = int(native_models.value)
+                state["_n_features"] = int(native_features.value)
+                new_handle = handle
+                new_box = _FitManyHandleBox(new_handle, state["_n_models"], state["_n_features"])
+            except BaseException:
+                if new_box is None and handle.value:
+                    _free_fit_many_raw_handle(int(handle.value))
+                raise
+
+        # Release any previously held native handle only after the replacement loaded cleanly.
+        with _STATE_SWAP_LOCK:
+            old_box = self.__dict__.get("_handle_box")
+            state["_model_handle"] = new_handle
+            state["_finalizer"] = new_box._finalizer if new_box is not None else None
+            self.__dict__.update(state)
+            if new_box is not None:
+                _LIVE_BOXES_BY_FINALIZER[id(new_box._finalizer)] = new_box
+                self.__dict__["_handle_box"] = new_box
+            else:
+                self.__dict__.pop("_handle_box", None)
+        if old_box is not None:
+            old_box.close()
+
     def predict(self, X: Any, *, raw_score: bool = False, num_threads: int = 0) -> np.ndarray:
         """Predict with retained models (requires ``keep_models=True``). Returns shape ``(n_rows, n_models)``."""
-        if self._model_handle is None:
-            raise ValueError("Models were not retained; pass keep_models=True to fit_many() to call predict().")
+        err_msg = "Models were not retained; pass keep_models=True to fit_many() to call predict()."
+        if not self._has_live_model_handle():
+            raise ValueError(err_msg)
         arr = _to_f32_2d(X, "X")
-        if arr.shape[1] != self._n_features:
-            raise ValueError(f"Expected {self._n_features} features, got {arr.shape[1]}.")
-        n_rows = int(arr.shape[0])
-        out_tm = np.empty((self._n_models, n_rows), dtype=np.float64)
-        _safe_call(
-            _LIB.FLC_FitManyModelPredict(
-                self._model_handle,
-                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.c_int32(n_rows),
-                ctypes.c_int32(1 if raw_score else 0),
-                ctypes.c_int32(int(num_threads)),
-                out_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        with self._acquire_model_handle(err_msg) as (handle, n_models, n_features):
+            if arr.shape[1] != n_features:
+                raise ValueError(f"Expected {n_features} features, got {arr.shape[1]}.")
+            n_rows = int(arr.shape[0])
+            out_tm = np.empty((n_models, n_rows), dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_FitManyModelPredict(
+                    handle,
+                    arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int32(n_rows),
+                    ctypes.c_int32(1 if raw_score else 0),
+                    ctypes.c_int32(int(num_threads)),
+                    out_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
             )
-        )
-        return out_tm.T.copy()
+            return out_tm.T.copy()
 
     def close(self) -> None:
         """Release retained native models immediately."""
-        if self._model_handle is not None and self._finalizer is not None:
-            self._finalizer()
+        with _STATE_SWAP_LOCK:
+            old_box = self.__dict__.pop("_handle_box", None)
+            self._finalizer = None
             self._model_handle = None
+        if old_box is not None:
+            old_box.close()
 
 
 def _encode_feature_masks(
@@ -447,12 +643,12 @@ def fit_many(
             train_predictions=train_tm.T.copy() if train_tm is not None else None,
             test_predictions=test_tm.T.copy() if test_tm is not None else None,
             peak_gpu_mb=float(peak_gpu_mb.value),
-            _model_handle=model_handle if keep_models else None,
+            _model_handle=None,
             _n_models=n_models,
             _n_features=n_features,
         )
         if keep_models and model_handle.value:
-            res._finalizer = weakref.finalize(res, _LIB.FLC_FitManyModelFree, model_handle)
+            res._set_model_handle(model_handle)
         return res
     finally:
         if owned_binned:

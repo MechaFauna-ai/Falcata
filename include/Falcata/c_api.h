@@ -14752,6 +14752,46 @@ FALCATA_C_EXPORT int FLC_FitManyModelPredict(FitManyModelHandle model_handle,
                                              double* out_preds);
 
 /*!
+ * \brief Serialize a retained FitManyModelHandle into a caller-provided binary buffer ("FLFM" v1 format).
+ *
+ * \param model_handle    Retained model set handle from FLC_FitManyRun or FLC_FitManyModelLoadFromBuffer
+ * \param buffer_len      Capacity of ``out_buffer`` in bytes (0 to query the required size only)
+ * \param[out] out_len    Serialized size in bytes
+ * \param[out] out_buffer Destination buffer (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelSaveToBuffer(FitManyModelHandle model_handle,
+                                                  int64_t buffer_len,
+                                                  int64_t* out_len,
+                                                  char* out_buffer);
+
+/*!
+ * \brief Load a FitManyModelHandle serialized by ``FLC_FitManyModelSaveToBuffer``. Corrupted buffers are refused.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param[out] out_handle Created FitManyModelHandle (free with ``FLC_FitManyModelFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelLoadFromBuffer(const char* buffer,
+                                                    int64_t buffer_len,
+                                                    FitManyModelHandle* out_handle);
+
+/*!
+ * \brief Query dimensions and learner type of a retained FitManyModelHandle.
+ *
+ * \param model_handle      Retained model set handle from FLC_FitManyRun or FLC_FitManyModelLoadFromBuffer
+ * \param[out] out_n_models Optional model count
+ * \param[out] out_n_features Optional feature count
+ * \param[out] out_learner_type Optional learner code (0=gbdt, 1=rf, 2=extra_trees)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyModelGetInfo(FitManyModelHandle model_handle,
+                                             int32_t* out_n_models,
+                                             int32_t* out_n_features,
+                                             int32_t* out_learner_type);
+
+/*!
  * \brief Free a FitManyModelHandle created by FLC_FitManyRun with keep_models=1.
  *
  * \param handle Retained model set handle to release

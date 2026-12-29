@@ -163,6 +163,17 @@ void PredictFitManyModelSet(const FitManyModelSet& model_set,
                             int32_t num_threads,
                             double* out_preds);  // shape [n_models, n_rows]
 
+/*! \brief Exact byte length of a serialized FitManyModelSet ("FLFM" v1 format). */
+size_t ComputeFitManyModelSetSerializedBytes(const FitManyModelSet& model_set);
+
+/*! \brief Serialize a FitManyModelSet into a contiguous binary buffer ("FLFM" v1 format). */
+void SerializeFitManyModelSet(const FitManyModelSet& model_set, char* out_buffer, size_t buffer_len);
+
+/*! \brief Deserialize a FitManyModelSet from bytes produced by SerializeFitManyModelSet. Refuses corrupted inputs. */
+void DeserializeFitManyModelSet(const char* buffer,
+                                size_t buffer_len,
+                                std::unique_ptr<FitManyModelSet>* out_model);
+
 /*! \brief CSR representation of all root-to-leaf decision paths exported from a FitManyModelSet. */
 struct FitManyExportedPaths {
   int32_t n_paths = 0;

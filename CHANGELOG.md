@@ -7,6 +7,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: `FitManyResult` (with `keep_models=True`), `IRFResult`,
+  `IterativeRandomForest`, `MultiOutputFalcataClassifier`,
+  `MultiOutputFalcataRegressor`, `FalcataClassifierChain`, and
+  `FalcataClassifierChainEnsemble` could not be pickled or deep-copied because
+  the retained native `FitManyModelHandle` lacked serialization support. Added
+  native binary serialization (`FLC_FitManyModelSaveToBuffer` /
+  `FLC_FitManyModelLoadFromBuffer`) and `__getstate__`/`__setstate__` on
+  `FitManyResult` (#1492).
 - Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
   `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
   and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted

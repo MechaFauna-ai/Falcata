@@ -21,12 +21,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "c_api_internal.hpp"
 
 using Falcata::BinMatrixFitMany;
+using Falcata::ComputeFitManyModelSetSerializedBytes;
+using Falcata::DeserializeFitManyModelSet;
 using Falcata::ExportFitManyPaths;
 using Falcata::FitManyBatchInput;
 using Falcata::FitManyBinnedMatrix;
@@ -40,6 +43,7 @@ using Falcata::Log;
 using Falcata::PredictFitManyModelSet;
 using Falcata::RunFitManyCPU;
 using Falcata::RunGeneralizedRIT;
+using Falcata::SerializeFitManyModelSet;
 #ifdef USE_CUDA
 using Falcata::RunFitManyCUDA;
 #endif  // USE_CUDA
@@ -54,6 +58,20 @@ void DispatchFitManyBackend(const char* api_name,
                             const FitManyBatchInput& input,
                             const FitManyParams& params,
                             FitManyOutput* output) {
+  if (params.learner_type < Falcata::kFitManyLearnerGBDT ||
+      params.learner_type > Falcata::kFitManyLearnerExtraTrees) {
+    Log::Fatal("%s: invalid learner_type %d (expected 0=gbdt, 1=rf, or 2=extra_trees).",
+               api_name, params.learner_type);
+  }
+  if (input.task_types != nullptr && input.n_models > 0) {
+    for (int32_t t = 0; t < input.n_models; ++t) {
+      if (input.task_types[t] != Falcata::kFitManyTaskRegression &&
+          input.task_types[t] != Falcata::kFitManyTaskBinary) {
+        Log::Fatal("%s: invalid task_type %d at model %d (expected 0=regression or 1=binary).",
+                   api_name, input.task_types[t], t);
+      }
+    }
+  }
   const int32_t device_type = params.device_type;
   bool use_cuda = false;
   bool use_metal = false;
@@ -271,6 +289,63 @@ int FLC_FitManyModelPredict(FitManyModelHandle model_handle,
   }
   const auto* mset = reinterpret_cast<const FitManyModelSet*>(model_handle);
   PredictFitManyModelSet(*mset, x_row_major, n_rows, raw_score, num_threads, out_preds);
+  API_END();
+}
+
+int FLC_FitManyModelSaveToBuffer(FitManyModelHandle model_handle,
+                                 int64_t buffer_len,
+                                 int64_t* out_len,
+                                 char* out_buffer) {
+  API_BEGIN();
+  const auto* mset = reinterpret_cast<const FitManyModelSet*>(model_handle);
+  if (mset == nullptr || out_len == nullptr || buffer_len < 0) {
+    Log::Fatal("FLC_FitManyModelSaveToBuffer: needs a handle, out_len, and buffer_len >= 0.");
+  }
+  const size_t needed = ComputeFitManyModelSetSerializedBytes(*mset);
+  if (needed > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+    Log::Fatal("FLC_FitManyModelSaveToBuffer: serialized buffer exceeds int64_t.");
+  }
+  *out_len = static_cast<int64_t>(needed);
+  if (buffer_len > 0) {
+    if (out_buffer == nullptr || buffer_len < *out_len) {
+      Log::Fatal("FLC_FitManyModelSaveToBuffer: out_buffer is null or smaller than out_len.");
+    }
+    SerializeFitManyModelSet(*mset, out_buffer, static_cast<size_t>(buffer_len));
+  }
+  API_END();
+}
+
+int FLC_FitManyModelLoadFromBuffer(const char* buffer,
+                                   int64_t buffer_len,
+                                   FitManyModelHandle* out_handle) {
+  API_BEGIN();
+  if (out_handle == nullptr || buffer_len < 0) {
+    Log::Fatal("FLC_FitManyModelLoadFromBuffer: needs out_handle and buffer_len >= 0.");
+  }
+  std::unique_ptr<FitManyModelSet> mset;
+  DeserializeFitManyModelSet(buffer, static_cast<size_t>(buffer_len), &mset);
+  *out_handle = mset.release();
+  API_END();
+}
+
+int FLC_FitManyModelGetInfo(FitManyModelHandle model_handle,
+                            int32_t* out_n_models,
+                            int32_t* out_n_features,
+                            int32_t* out_learner_type) {
+  API_BEGIN();
+  const auto* mset = reinterpret_cast<const FitManyModelSet*>(model_handle);
+  if (mset == nullptr) {
+    Log::Fatal("FLC_FitManyModelGetInfo: model_handle cannot be null.");
+  }
+  if (out_n_models != nullptr) {
+    *out_n_models = mset->n_models;
+  }
+  if (out_n_features != nullptr) {
+    *out_n_features = mset->n_features;
+  }
+  if (out_learner_type != nullptr) {
+    *out_learner_type = mset->learner_type;
+  }
   API_END();
 }
 
