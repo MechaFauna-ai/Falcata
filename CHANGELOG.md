@@ -7,6 +7,41 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: `DiverseEnsemble` with `multiclassova` families (or mixed multiclass
+  families where only `multiclassova` members receive weight) scored and selected
+  weights for a softmax, while the merged booster kept `objective=multiclassova`
+  and predicted independent per-class sigmoids (rows did not sum to 1 and held-out
+  log loss diverged from `selection_.oof_metric`). The merged booster now uses
+  `objective=multiclass` (softmax) matching the selector, and mixed `multiclass` /
+  `multiclassova` / forest blends merge natively via
+  `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
+  `merge_boosters(..., softmax_output=True)` (#1462).
+
+## [1.5.0] - RELEASE DATE NOT SET
+
+- New modules for many outputs and bioinformatics on CPU and CUDA: `falcata.grn` (GRNBoost2, GENIE3), `falcata.select`
+  (Boruta, Altmann, Vita), `falcata.irf` (iterative random forests), `falcata.impute` (missForest), `falcata.multilabel`,
+  and readers for PLINK and packed-bit files. Also new: `objective=negative_binomial`, `gbm_step`, `strict_params` and
+  `get_version_info()`. Several fitted objects of these modules cannot be pickled yet; see the release notes.
+- **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
+  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
+- Changed: NaN labels are an error for single-target objectives. They were trained as 0 (#1347).
+- **Models change:** GOSS (#1145), `pos_bagging_fraction`/`neg_bagging_fraction` and `bagging_by_query` (#1159) draw their rows
+  on the GPU with `device_type=cuda`, so other rows are drawn. If a falling learning rate brings training
+  back into the full-data phase of GOSS, all rows are used now, also on the CPU.
+- Fixed: on CUDA, forced splits with `feature_fraction < 1` were skipped or wrong (#1167), `quant_mode=fixedpoint` ignored
+  `feature_fraction` together with `interaction_constraints` (#1084), and `rank_xendcg` ignored row weights (#920).
+- Fixed: on the CPU, `cegb_penalty_feature_coupled` could miss the best split, and
+  `cegb_penalty_feature_lazy` charged the wrong rows with bagging or GOSS (#1011).
+- Fixed: advanced monotone constraints on the CPU, and forced splits that violate a constraint, which are now dropped (#1260).
+- Fixed: early stopping on `metric=r2` in Python used the wrong direction (#1082), and `cv` and `Dataset.subset` dropped
+  ranking positions (#920).
+- Fixed: `rollback_one_iter` with `boosting=dart` did not restore the earlier model (#1436).
+- Fixed: `refit` replaced the leaves of `rf_breiman_leaves` forests by ordinary leaves (#1435). `refit` of a boosted model
+  whose first tree holds no average (for example trained on exactly 50% positives) can change too (#1468).
+- Changed: `random_local_imputation` can choose other splits on data with NaN, on CPU and CUDA (#1460).
+- Changed: text models with `split_axis=sparse_oblique` do not load in Falcata 1.4.0 (#1213).
+- Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
 - Fixed: labels of rows masked out with `set_row_mult` (`row_mult == 0`) could
   still affect `is_unbalance` class weights (binary and one-vs-all), Nesterov
   adaptive gradient restarts, divergence gradient-norm checks, stochastic
@@ -87,9 +122,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   keep the term and give no warning. A model whose first three trees find no split
   without the term either is not tried again (a random forest warns once). A model
   loaded from a file starts with the term.
-
-## [1.5.0] - 2026-12-24
-
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
   `DiverseEnsemble` and `ModelSpec` trains `cross_entropy` on labels in `[0, 1]`.
   `Ensemble` and the batched ensemble C API now accept `objective="cross_entropy"`.
@@ -130,15 +162,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   again, for example 0.594 instead of 5.941. This includes forests merged with other
   families, if a forest came first. Refit of merged forests now equals merging the
   refitted forests. Also in 1.4.0; predictions of merged models were correct (#1463).
-- Fixed: `DiverseEnsemble` with `multiclassova` families (or mixed multiclass
-  families where only `multiclassova` members receive weight) scored and selected
-  weights for a softmax, while the merged booster kept `objective=multiclassova`
-  and predicted independent per-class sigmoids (rows did not sum to 1 and held-out
-  log loss diverged from `selection_.oof_metric`). The merged booster now uses
-  `objective=multiclass` (softmax) matching the selector, and mixed `multiclass` /
-  `multiclassova` / forest blends merge natively via
-  `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
-  `merge_boosters(..., softmax_output=True)` (#1462).
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models
@@ -423,11 +446,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   robust-scale histograms, multi-GPU quantized scaling, `honest=true,
   deterministic=true` ordered leaf reduction, and `boost_from_average=false`
   constant-first-tree bias changed (#957). Of 148 committed CUDA golden MD5
-  fingerprints (152 lattice cells total; 4 metric-only), 143 are unchanged
-  (`route/r14a-sparse` rebaselined in #926 with identical holdout predictions;
-  4 non-quantized `max_bin > 256` wide-bin cells rebaselined after #972: in two
-  the same trees are stored in level-wise order; in two, with missing values,
-  the models changed). Non-quantized CUDA training above 256 bins with missing
+  fingerprints (152 lattice cells total; 4 metric-only), 130 are unchanged. Of
+  the other 18, 15 are models that changed (10 quantized with categorical
+  features or `path_smooth`, #1379; 2 with GOSS, #1145; 1 with forced splits,
+  #1167; 2 above 256 bins with missing values, #972), and 3 predict the same
+  (`route/r14a-sparse`, #926; 2 stored in level-wise order, #972).
+  Non-quantized CUDA training above 256 bins with missing
   values can choose another split among equal-gain ones (threshold, missing
   direction, occasionally the feature) and so predict unseen rows differently; depth-limited non-quantized
   training above 256 bins can number nodes and leaves differently, which changes
