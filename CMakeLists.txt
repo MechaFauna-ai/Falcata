@@ -1686,6 +1686,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_monotone_forced_cat.cpp
         tests/cpp_tests/test_cuda_rf_count_hist_invalidation.cpp
         tests/cpp_tests/test_cuda_iforest_catctr_fp.cpp
+        tests/cpp_tests/test_cuda_ordinal_cdf.cpp
         tests/cpp_tests/test_cuda_predict_parity.cpp
     )
     set_target_properties(

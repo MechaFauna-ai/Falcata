@@ -28,10 +28,11 @@ class CUDAOrdinalCDFLoss : public CUDAObjectiveInterface<OrdinalCDFLoss> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     CUDAObjectiveInterface<OrdinalCDFLoss>::Init(metadata, num_data);
-    cuda_thresholds_.InitFromHostVector(thresholds_);
   }
 
  private:
+  void InitLabelsAndBinStatistics(const Metadata& metadata, data_size_t num_data) override;
+
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
   const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input,

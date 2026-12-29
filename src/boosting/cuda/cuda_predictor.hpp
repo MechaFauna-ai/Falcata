@@ -260,6 +260,19 @@ struct EarlyStopPlan {
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
 
+/*!
+ * \brief Convert row-major ordinal_cdf raw scores [num_row][num_output] to tail probabilities and reduce each row
+ *        to its expected value [num_row] on device (fuses into registers when num_output <= 64). May overwrite raw
+ *        in place when num_output > 64.
+ */
+void LaunchConvertOrdinalCDFToMeanKernel(double* raw, int64_t num_row, int num_output, int num_lower,
+                                         double avg_div, const double* coef, double center, double* out_mean,
+                                         cudaStream_t stream);
+
+/*! \brief Reduce row-major ordinal_cdf tail probabilities [num_row][num_output] to expected values [num_row]. */
+void LaunchOrdinalExpectedValueKernel(const double* probabilities, int64_t num_row, int num_output,
+                                      const double* coef, double center, double* out_mean, cudaStream_t stream);
+
 /*! \brief Set *invalid to 1 if any offset is non-finite or any exposure is non-positive (cuda_predictor.cu) */
 void LaunchValidateOffsetKernel(const double* offset, int64_t num_offset, bool is_exposure, int* invalid,
                                 cudaStream_t stream);
@@ -361,6 +374,7 @@ struct CUDACSRPredictRequest {
   int predict_type = 0;
   int device_id = -1;
   bool deterministic = false;
+  bool ordinal_mean = false;
   EarlyStopConfig early_stop;
   void* out = nullptr;
 };
@@ -372,6 +386,7 @@ struct CUDAArrowPredictRequest {
   int predict_type = 0;
   int device_id = -1;
   bool deterministic = false;
+  bool ordinal_mean = false;
   EarlyStopConfig early_stop;
   void* out = nullptr;
 };
@@ -588,8 +603,9 @@ struct CUDAPredictRequest {
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on
   bool deterministic = false;   // raw scores: sum in tree order (bit-identical to the CPU), else the pairwise sum
   bool snap_zero = true;        // snap |x| <= 1e-35f to 0.0 (true for dense matrices, false for CSR/Arrow)
+  bool ordinal_mean = false;    // when predict_type == NORMAL on ordinal_cdf, reduce each chunk to E[y|x] on device
   EarlyStopConfig early_stop;
-  void* out = nullptr;          // doubles [num_row][num_output], or int32 [num_row][num_tree] for leaf indices
+  void* out = nullptr;          // doubles [num_row][num_output], [num_row] for ordinal_mean, or int32 [num_row][num_tree]
 };
 
 /*! \brief Sparse contribution output from CUDAPredictor::PredictCSRSparseContrib */

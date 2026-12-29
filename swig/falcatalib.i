@@ -170,6 +170,10 @@
 %ignore FLC_BoosterPGBMIntervals;
 %ignore FLC_BoosterDistributionalIntervals;
 %ignore FLC_BoosterOrdinalExpectedValue;
+%ignore FLC_BoosterPredictOrdinalMeanForMatCUDA;
+%ignore FLC_BoosterPredictOrdinalMeanForCSRCUDA;
+%ignore FLC_BoosterPredictOrdinalMeanForCSCCUDA;
+%ignore FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA;
 %ignore FLC_BoosterGetOrdinalInfo;
 %ignore FLC_BoosterConvertOutput;
 %ignore FLC_BoosterApplyOffset;

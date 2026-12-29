@@ -3,6 +3,10 @@
  * See LICENSE file in the project root for license information.
  */
 #include "cuda_predictor_common.cuh"
+#include "../../objective/distributional_math.hpp"
+#include "../../objective/multi_quantile_math.hpp"
+#include "../../objective/ordinal_cdf_math.hpp"
+#include "../../objective/rmse_with_uncertainty_math.hpp"
 
 #ifdef USE_CUDA
 
@@ -169,7 +173,8 @@ __global__ void PredictPDPRecursionKernel(const DeviceForestView<double> forest,
   }
 }
 
-__device__ __forceinline__ void ApplyRowwiseConvertDevice(double* vals, int num_out, int conv_kind, double avg_div) {
+__device__ __forceinline__ void ApplyRowwiseConvertDevice(double* vals, int num_out, int conv_kind,
+                                                          double conv_param, double avg_div) {
   if (avg_div > 1.0) {
     for (int k = 0; k < num_out; ++k) {
       vals[k] = __ddiv_rn(vals[k], avg_div);
@@ -194,14 +199,61 @@ __device__ __forceinline__ void ApplyRowwiseConvertDevice(double* vals, int num_
     }
   } else if (conv_kind == static_cast<int>(Boosting::OutputConversion::kNormalize)) {
     double sum_v = 0.0;
+    double max_val = 0.0;
+    bool has_nan = false;
     for (int k = 0; k < num_out; ++k) {
-      sum_v += vals[k];
+      if (isnan(vals[k])) {
+        has_nan = true;
+      } else {
+        const double clamped = vals[k] > 0.0 ? vals[k] : 0.0;
+        vals[k] = clamped;
+        if (clamped > max_val) {
+          max_val = clamped;
+        }
+        sum_v += clamped;
+      }
     }
-    if (fabs(sum_v) > 1e-15) {
+    if (has_nan) {
+      for (int k = 0; k < num_out; ++k) {
+        vals[k] = static_cast<double>(NAN);
+      }
+    } else if (isinf(sum_v) && isfinite(max_val) && max_val > 0.0) {
+      double scaled_sum = 0.0;
+      for (int k = 0; k < num_out; ++k) {
+        vals[k] /= max_val;
+        scaled_sum += vals[k];
+      }
+      for (int k = 0; k < num_out; ++k) {
+        vals[k] /= scaled_sum;
+      }
+    } else if (sum_v > 0.0) {
       for (int k = 0; k < num_out; ++k) {
         vals[k] /= sum_v;
       }
+    } else {
+      const double uniform = 1.0 / static_cast<double>(num_out);
+      for (int k = 0; k < num_out; ++k) {
+        vals[k] = uniform;
+      }
     }
+  } else if (conv_kind == static_cast<int>(Boosting::OutputConversion::kMeanVariance)) {
+    if (num_out >= 2) {
+      vals[1] = UncertaintyLogStdToVariance(vals[1]);
+    }
+  } else if (conv_kind == static_cast<int>(Boosting::OutputConversion::kSortQuantiles)) {
+    SortQuantilesInPlace(vals, num_out);
+  } else if (conv_kind == static_cast<int>(Boosting::OutputConversion::kDistributional)) {
+    double raw[3] = {0.0, 0.0, 0.0};
+    for (int c = 0; c < num_out && c < 3; ++c) {
+      raw[c] = vals[c];
+    }
+    double conv_out[3] = {0.0, 0.0, 0.0};
+    DistConvertOutput(static_cast<DistFamily>(static_cast<int>(conv_param + 0.5)), raw, conv_out);
+    for (int c = 0; c < num_out && c < 3; ++c) {
+      vals[c] = conv_out[c];
+    }
+  } else if (conv_kind == static_cast<int>(Boosting::OutputConversion::kOrdinalCDF)) {
+    OrdinalConvertRow(vals, 1, vals, 1, num_out, static_cast<int>(conv_param));
   }
 }
 
@@ -264,7 +316,7 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
                : NumericalNext<double, double, false>(n, x);
   };
 
-  if (!VECTOR_LEAF && num_out == 1) {
+  if (!VECTOR_LEAF && num_out == 1 && !rowwise_convert) {
     double thread_sum = 0.0;
     for (int64_t r = r_start; r < rows.num_row; r += row_step) {
       const double w = (sample_weight != nullptr) ? sample_weight[r] : 1.0;
@@ -328,7 +380,7 @@ __global__ void PredictPDPBruteKernel(const DeviceForestView<double> forest,
     }
     if (apply_convert) {
       if (rowwise_convert) {
-        ApplyRowwiseConvertDevice(vals, num_out, scalar_conv.kind, scalar_conv.avg_div);
+        ApplyRowwiseConvertDevice(vals, num_out, scalar_conv.kind, scalar_conv.param, scalar_conv.avg_div);
       } else {
         for (int k = 0; k < num_out; ++k) {
           vals[k] = ApplyScalarOutputConversion(vals[k], scalar_conv);

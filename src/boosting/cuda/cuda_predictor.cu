@@ -304,6 +304,38 @@ __global__ void ConvertOrdinalCDFKernel(double* out, int64_t num_row, int num_ou
   OrdinalConvertRow(p, 1, p, 1, num_output, num_lower);
 }
 
+constexpr int kOrdinalMeanFusedMaxOutputs = 64;
+
+__global__ void ConvertOrdinalCDFToMeanFusedKernel(const double* __restrict__ raw, int64_t num_row, int num_output,
+                                                   int num_lower, double avg_div, const double* __restrict__ coef,
+                                                   double center, double* __restrict__ out_mean) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= num_row) {
+    return;
+  }
+  const double* src = raw + row * static_cast<int64_t>(num_output);
+  double probs[kOrdinalMeanFusedMaxOutputs];
+  if (avg_div > 1.0) {
+    for (int c = 0; c < num_output; ++c) {
+      probs[c] = __ddiv_rn(src[c], avg_div);
+    }
+    OrdinalConvertRow(probs, 1, probs, 1, num_output, num_lower);
+  } else {
+    OrdinalConvertRow(src, 1, probs, 1, num_output, num_lower);
+  }
+  out_mean[row] = OrdinalExpectedValue(probs, 1, coef, num_output, center);
+}
+
+__global__ void OrdinalExpectedValueRowKernel(const double* __restrict__ probabilities, int64_t num_row,
+                                              int num_output, const double* __restrict__ coef, double center,
+                                              double* __restrict__ out_mean) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; row < num_row; row += stride) {
+    out_mean[row] = OrdinalExpectedValue(probabilities + row * static_cast<int64_t>(num_output), 1, coef, num_output,
+                                         center);
+  }
+}
+
 __global__ void ConvertDistributionalKernel(double* out, int64_t num_row, int num_output, int family_int,
                                             double avg_div) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
@@ -620,6 +652,35 @@ void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
     scalar.avg_div = avg_div;
     LaunchScalarConvertKernel(out, num_row * num_output, scalar, stream);
   }
+}
+
+void LaunchConvertOrdinalCDFToMeanKernel(double* raw, int64_t num_row, int num_output, int num_lower,
+                                         double avg_div, const double* coef, double center, double* out_mean,
+                                         cudaStream_t stream) {
+  if (num_row <= 0 || num_output <= 0) {
+    return;
+  }
+  if (num_output <= kOrdinalMeanFusedMaxOutputs) {
+    ConvertOrdinalCDFToMeanFusedKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+        raw, num_row, num_output, num_lower, avg_div, coef, center, out_mean);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else {
+    ConvertOrdinalCDFKernel<<<Blocks(num_row, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+        raw, num_row, num_output, num_lower, avg_div);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    LaunchOrdinalExpectedValueKernel(raw, num_row, num_output, coef, center, out_mean, stream);
+  }
+}
+
+void LaunchOrdinalExpectedValueKernel(const double* probabilities, int64_t num_row, int num_output,
+                                      const double* coef, double center, double* out_mean, cudaStream_t stream) {
+  if (num_row <= 0 || num_output <= 0) {
+    return;
+  }
+  const unsigned int blocks = std::min(Blocks(num_row, kRowBlockSize), 1u << 20);
+  OrdinalExpectedValueRowKernel<<<blocks, kRowBlockSize, 0, stream>>>(
+      probabilities, num_row, num_output, coef, center, out_mean);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 void LaunchVirtualEnsemblePrefixSumKernel(double* segments, int64_t num_row, int num_members,

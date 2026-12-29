@@ -1615,6 +1615,20 @@ class FalcataModel(_FalcataModelBase):
                 else:
                     result = self._compressed_model.predict(X, raw_score=raw_score, **comp_pred_kw)
                 return result if raw_score else self._ordinal_mean_for_regressor(result)
+        if (
+            isinstance(self, FalcataRegressor)
+            and not (raw_score or pred_leaf or pred_contrib or pred_interactions)
+            and offset is None
+            and exposure is None
+            and self._Booster.ordinal_info() is not None  # type: ignore[union-attr]
+        ):
+            return self._Booster.predict_ordinal_mean(  # type: ignore[union-attr]
+                X,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                validate_features=validate_features,
+                **predict_params,
+            )
         result = self._Booster.predict(  # type: ignore[union-attr]
             X,
             raw_score=raw_score,
