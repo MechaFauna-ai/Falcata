@@ -611,11 +611,9 @@ class RegressionPoissonLoss: public RegressionL2loss {
       Log::Fatal("[%s]: at least one target label is negative", GetName());
     }
     // The sum is over all rows: one machine or one GPU can hold only zeros. The Booster checks it on the full data
-    // before it hands the shards to several GPUs.
-    if (Network::num_machines() > 1) {
-      sumy = Network::GlobalSyncUpBySum(sumy);
-    }
-    if (sumy == 0.0f && !IsDataShard()) {
+    // before it hands the shards to several GPUs; several machines check it in BoostFromScore, which all of them call
+    // (Init does not: a machine whose labels change rebuilds its objective alone).
+    if (sumy == 0.0f && Network::num_machines() <= 1 && !IsDataShard()) {
       Log::Fatal("[%s]: sum of labels is zero", GetName());
     }
   }
@@ -668,7 +666,11 @@ class RegressionPoissonLoss: public RegressionL2loss {
   }
 
   double BoostFromScore(int) const override {
-    return Common::SafeLog(RegressionL2loss::BoostFromScore(0));
+    const double mean = RegressionL2loss::BoostFromScore(0);
+    if (mean == 0.0 && Network::num_machines() > 1) {
+      Log::Fatal("[%s]: sum of labels is zero", GetName());
+    }
+    return Common::SafeLog(mean);
   }
 
   double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
@@ -1315,14 +1317,35 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
     RegressionPoissonLoss::Init(metadata, num_data);
     iter_count_ = 0;
     dispersion_history_.clear();
+    // the moments of this machine's or GPU's rows only: SyncInitialDispersion takes those of all rows
+    dispersion_is_local_ = estimate_dispersion_ && (Network::num_machines() > 1 || IsDataShard());
     if (estimate_dispersion_) {
-      dispersion_ = EstimateMoMDispersion();
+      dispersion_ = EstimateMoMDispersion(/*all_rows=*/false);
     }
     staged_dispersion_ = dispersion_;
   }
 
-  double EstimateMoMDispersion() const {
-    if (num_data_ <= 0) {
+  /*! \brief sums over all rows of the machines (CUDA: of the GPUs) from the sums over the local ones; every rank calls
+   *  it together, so only the gradients use it */
+  virtual void SumOverShards(double* values, int count) const {
+    if (Network::num_machines() > 1) {
+      for (int i = 0; i < count; ++i) {
+        values[i] = Network::GlobalSyncUpBySum(values[i]);
+      }
+    }
+  }
+
+  /*! \brief the first gradients of a sharded training: every rank takes the dispersion of all rows. Ranks with their
+   *  own dispersion would add up gradients of different losses */
+  void SyncInitialDispersion() const {
+    if (dispersion_is_local_ && iter_count_ == 0) {
+      dispersion_ = EstimateMoMDispersion(/*all_rows=*/true);
+      dispersion_is_local_ = false;
+    }
+  }
+
+  double EstimateMoMDispersion(const bool all_rows) const {
+    if (num_data_ <= 0 && !all_rows) {
       return dispersion_;
     }
     double sum_w = 0.0;
@@ -1334,6 +1357,13 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
       sum_w += w;
       sum_wy += w * y;
       sum_wy2 += w * y * y;
+    }
+    if (all_rows) {
+      double sums[3] = {sum_w, sum_wy, sum_wy2};
+      SumOverShards(sums, 3);
+      sum_w = sums[0];
+      sum_wy = sums[1];
+      sum_wy2 = sums[2];
     }
     if (sum_w <= 0.0) {
       return 1.0;
@@ -1396,6 +1426,11 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
           sum_hf += w * hf;
         }
       }
+      double sums[3] = {sum_g, sum_h, sum_hf};
+      SumOverShards(sums, 3);
+      sum_g = sums[0];
+      sum_h = sums[1];
+      sum_hf = sums[2];
       const double denom = (std::isfinite(sum_h) && sum_h >= 0.1 * sum_hf && sum_h > 1e-12)
                                ? sum_h
                                : std::max(sum_hf, 1e-12);
@@ -1412,6 +1447,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
 
   void GetGradients(const double* score, score_t* gradients,
                     score_t* hessians) const override {
+    SyncInitialDispersion();
     double active_r = dispersion_;
     if (estimate_dispersion_ && iter_count_ > 0 && (iter_count_ % kDispersionUpdateInterval == 0)) {
       active_r = EstimateProfileMLEDispersionHost(score, dispersion_);
@@ -1564,6 +1600,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
         dispersion_ = prev_nb->dispersion_;
         staged_dispersion_ = prev_nb->staged_dispersion_;
         dispersion_history_ = prev_nb->dispersion_history_;
+        dispersion_is_local_ = prev_nb->dispersion_is_local_;
       } else {
         dispersion_history_.assign(prev_nb->dispersion_history_.size(), dispersion_);
       }
@@ -1574,6 +1611,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
     if (prev_r > 0.0 && std::isfinite(prev_r)) {
       dispersion_ = prev_r;
       staged_dispersion_ = prev_r;
+      dispersion_is_local_ = false;
     }
   }
 
@@ -1605,6 +1643,8 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
   mutable int iter_count_ = 0;
   mutable std::vector<double> dispersion_history_;
   bool estimate_dispersion_ = false;
+  /*! \brief dispersion_ is the estimate of this machine's or GPU's rows alone */
+  mutable bool dispersion_is_local_ = false;
   #ifdef USE_METAL
   bool use_metal_ = false;
   #endif  // USE_METAL

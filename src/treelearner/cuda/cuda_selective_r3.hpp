@@ -12,9 +12,8 @@
  *      stack order), every right-child leaf pushed onto the LIFO free list;
  *   3. the records of the selected frontier candidates in pop order, right-child leaves popped from the free list
  *      (else fresh).
- *  SelectiveTieBreak is a fixed total order on classic leaves (SelectiveR3TieKey: the shuffle-down reduction keeps the
- *  receiving lane on a tie, so the occupied lane, and then warp, with the smallest bit-reversed index wins, and the
- *  smallest leaf within a lane), so the simulation is a heap on (gain desc, key asc) for any number of tied leaves.
+ *  SelectiveTieBreak is a fixed total order on classic leaves (the lowest leaf wins, SelectiveR3TieKey), so the
+ *  simulation is a heap on (gain desc, key asc) for any number of tied leaves.
  *  P8a runs it in shadow mode only (FALCATA_DEBUG=r3shadow): the host simulation decides, the learner compares.
  *
  *  The parallel R3 (P8c, LaunchSelectiveR3Parallel) produces the same results without a simulation. It keeps the last
@@ -148,24 +147,14 @@ struct CUDASelectiveR3Config {
   int gap_copy_once = 0;                  // 1: skip re-copying leaves already synced across both ping-pong buffers
 };
 
-/*! \brief the tie-break order of FindBestFromAllSplitsKernel (256 threads, strided scan, 8-warp shuffle-down with
- *  keep-on-tie, see SelectiveTieBreak) as a key: among equal gains the smallest key wins */
+/*! \brief the tie-break order of FindBestFromAllSplitsKernel (OtherLeafIsBetter) as a key: among equal gains the
+ *  smallest key, the lowest classic leaf, wins */
 __host__ __device__ inline uint32_t SelectiveR3TieKey(const int classic_leaf) {
-  const uint32_t leaf = static_cast<uint32_t>(classic_leaf);
-  const uint32_t w = (leaf >> 5) & 7u;
-  const uint32_t l = leaf & 31u;
-  const uint32_t w_rev = ((w & 1u) << 2) | (w & 2u) | ((w >> 2) & 1u);
-  const uint32_t l_rev = ((l & 1u) << 4) | ((l & 2u) << 2) | (l & 4u) | ((l >> 2) & 2u) | ((l >> 4) & 1u);
-  return (w_rev << 28) | (l_rev << 23) | (leaf >> 8);
+  return static_cast<uint32_t>(classic_leaf);
 }
 
 __host__ __device__ inline int SelectiveR3KeyLeaf(const uint32_t key) {
-  const uint32_t w_rev = key >> 28;
-  const uint32_t l_rev = (key >> 23) & 31u;
-  const uint32_t w = ((w_rev & 1u) << 2) | (w_rev & 2u) | ((w_rev >> 2) & 1u);
-  const uint32_t l = ((l_rev & 1u) << 4) | ((l_rev & 2u) << 2) | (l_rev & 4u) | ((l_rev >> 2) & 2u) |
-                     ((l_rev >> 4) & 1u);
-  return static_cast<int>(((key & ((1u << 23) - 1u)) << 8) | (w << 5) | l);
+  return static_cast<int>(key);
 }
 
 /*! \brief bytes of the scratch the config's void pointers need */

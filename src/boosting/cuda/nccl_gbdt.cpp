@@ -276,6 +276,19 @@ NCCLGBDT<GBDT_T>::ScopedNCCLFeatureViewGuard::~ScopedNCCLFeatureViewGuard() {
 }
 
 template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::SyncObjectiveStateFromMaster() {
+  if (this->objective_function_ == nullptr || !(this->objective_function_->GetNegBinDispersion() > 0.0)) {
+    return;
+  }
+  const ObjectiveFunction* booster_objective = this->objective_function_;
+  nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [booster_objective](NCCLGBDTComponent* thread_data) {
+        booster_objective->TransferStateFrom(thread_data->objective_function());
+      });
+}
+
+template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::SyncNCCLCEGBUsedFeaturesFromModels(const bool reset_existing) {
   if (nccl_gbdt_components_.empty()) {
     return;
@@ -565,6 +578,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
           thread_data->objective_function()->OnResetState();
         }
       });
+  SyncObjectiveStateFromMaster();
 
   if (this->linear_tree_) {
     int max_leaves = this->config_->num_leaves;
@@ -752,6 +766,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               thread_data->objective_function()->OnResetState();
             }
           });
+      SyncObjectiveStateFromMaster();
       if (GBDT::IsForestMemberKind(kind)) {
         const bool member_breiman =
             (kind == GBDT::MergedMemberKind::kForestBreiman) && this->num_tree_per_iteration_ == 1 &&
@@ -972,6 +987,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                   thread_data->objective_function()->OnCommitIter();
                 }
               });
+          SyncObjectiveStateFromMaster();
         }
       }
       span_start = span_end;
@@ -1096,6 +1112,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             thread_data->objective_function()->OnCommitIter();
           }
         });
+    SyncObjectiveStateFromMaster();
   }
   }
   if (this->num_init_iteration_ > 0) {
@@ -1494,6 +1511,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
           thread_data->objective_function()->OnRollbackIter();
         }
       });
+  SyncObjectiveStateFromMaster();
   this->SyncQuantRidgeAfterShrink();
   this->InvalidateFlatForest();
 }
@@ -1926,6 +1944,7 @@ void NCCLGBDT<GBDT_T>::RollbackToIteration(int target_iteration) {
           }
         }
       });
+  SyncObjectiveStateFromMaster();
   this->RollbackOOBEarlyStopping();
   this->InvalidateFlatForest();
 }
@@ -3886,6 +3905,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
           thread_data->objective_function()->OnCommitIter();
         }
       });
+  SyncObjectiveStateFromMaster();
   ++this->iter_;
   nccl_first_iter_guard.Dismiss();
   return false;

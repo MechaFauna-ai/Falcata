@@ -338,7 +338,7 @@ void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int leve
   // multiple of 32 threads, so clamping against cudaFuncAttributes::maxThreadsPerBlock avoids
   // cudaErrorLaunchOutOfResources without altering builds where 1024 threads fit.
   if (cfg_device != nullptr) {
-    if (leaves > 2 * kDeviceTreeSharedSplits) {
+    if (leaves > 2 * kDeviceTreeSharedSplits || max_splits > kDeviceTreeSharedSplits) {
       constexpr auto kFn = DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits, true>;
       LaunchLevelChainKernel(
         PdlLevelChainEnabled(), kFn, dim3(1),
@@ -365,7 +365,7 @@ void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int leve
     }
     return;
   }
-  if (leaves > 2 * kDeviceTreeSharedSplits) {
+  if (leaves > 2 * kDeviceTreeSharedSplits || max_splits > kDeviceTreeSharedSplits) {
     // a level wider than the shared select: the same select over global scratch (DeviceLevelBitonicSortGlobal)
     constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits, true>;
     LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),

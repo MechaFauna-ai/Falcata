@@ -26,7 +26,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from run to run; `deterministic=true` prevents it.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
-  same for zero weights on one machine.
+  same for zero weights.
+- **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
+  each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
+  34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on
+  several GPUs also use the refined dispersion instead of the first estimate.
+- **Models change:** when two leaves have exactly the same gain, leaf-wise growth on CUDA splits the one with the lower
+  index first, as the CPU does. It could take the other one, which changes the tree if `num_leaves` is reached first.
+- Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on
+  the data, and with 65,536 leaves or more it stopped with "invalid argument".
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`
   (`device_mode=1` of `FLC_CatCTRTransformEx` and `FLC_FeaturePoolTransformEx`) (#1544).
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).

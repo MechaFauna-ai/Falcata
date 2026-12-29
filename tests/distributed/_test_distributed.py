@@ -259,7 +259,8 @@ def test_machine_whose_labels_or_weights_are_all_zero_trains(executable, objecti
     label = np.zeros(2000)
     label[1000:] = rng.poisson(1.5, size=1000) if objective == "poisson" else rng.uniform(size=1000)
     columns = [label, X]
-    train_params = {"objective": objective, "num_machines": 2}
+    # (the metric is created with the training data's labels and weights too)
+    train_params = {"objective": objective, "num_machines": 2, "is_provide_training_metric": True}
     if objective == "cross_entropy":
         weight = np.zeros(2000)
         weight[1000:] = 1.0

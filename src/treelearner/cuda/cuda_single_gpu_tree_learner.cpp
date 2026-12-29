@@ -7205,50 +7205,7 @@ void CUDASingleGPUTreeLearner::SelectiveDiscoverFrontier(const std::vector<int>&
 }
 
 int CUDASingleGPUTreeLearner::SelectiveTieBreak(const std::vector<int>& tied_classic_leaves) const {
-  // FindBestFromAllSplitsKernel runs with 256 threads: thread t scans leaves
-  // t, t + 256, ... with a strict-greater update (the SMALLEST tied leaf wins
-  // within a thread), then an 8-warp shuffle-down reduction and a final warp
-  // reduction combine the threads, each with a strict-greater comparison that
-  // KEEPS the receiving lane's value on ties. Candidates with smaller gains
-  // can never displace a max-gain candidate and are always displaced by one,
-  // so only the tied candidates' lane positions matter: simulate the exact
-  // reduction over occupied/empty lanes.
-  constexpr int kThreads = 256;  // NUM_THREADS_FIND_BEST_LEAF
-  std::array<int, kThreads> thread_winner;
-  thread_winner.fill(-1);
-  for (const int leaf : tied_classic_leaves) {
-    const int t = leaf % kThreads;
-    if (thread_winner[t] < 0 || leaf < thread_winner[t]) {
-      thread_winner[t] = leaf;
-    }
-  }
-  // shuffle-down reduction over 32 lanes: lane i takes lane i + offset's value
-  // only when lane i holds no tied candidate (out-of-warp reads return the
-  // caller's own value); all lanes update simultaneously from the pre-step state
-  const auto reduce32 = [](std::array<int, 32> lanes) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      std::array<int, 32> next = lanes;
-      for (int i = 0; i + offset < 32; ++i) {
-        if (lanes[i] < 0 && lanes[i + offset] >= 0) {
-          next[i] = lanes[i + offset];
-        }
-      }
-      lanes = next;
-    }
-    return lanes[0];
-  };
-  std::array<int, 32> lanes;
-  std::array<int, 32> warp_winner_lanes;
-  warp_winner_lanes.fill(-1);
-  for (int w = 0; w < kThreads / 32; ++w) {
-    for (int l = 0; l < 32; ++l) {
-      lanes[l] = thread_winner[w * 32 + l];
-    }
-    warp_winner_lanes[w] = reduce32(lanes);
-  }
-  const int winner = reduce32(warp_winner_lanes);
-  CHECK_GE(winner, 0);
-  return winner;
+  return *std::min_element(tied_classic_leaves.begin(), tied_classic_leaves.end());
 }
 
 int CUDASingleGPUTreeLearner::RunSelectiveLevel() {

@@ -159,6 +159,9 @@ class NCCLGBDT: public GBDT_T {
   void InitNCCLNesterovBuffers();
 
   void SyncNCCLCEGBUsedFeaturesFromModels(bool reset_existing);
+  /*! \brief the Booster's own objective takes the dispersion the GPUs' objectives trained with: the metrics and the
+   *  saved model read it from there */
+  void SyncObjectiveStateFromMaster();
 
   int FindFeatureViewIndex(const Dataset* ds) const;
 

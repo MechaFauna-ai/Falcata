@@ -2266,9 +2266,6 @@ __global__ void NegBinProfileMLEFinalReduceKernel(
 }
 
 double CUDARegressionNegBinLoss::EstimateProfileMLEDispersionCUDA(const double* score, double init_r) const {
-  if (num_data_ <= 0) {
-    return init_r;
-  }
   const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
   if (cuda_mle_block_buf_.Size() < static_cast<size_t>(num_blocks) * 3) {
     cuda_mle_block_buf_.Resize(static_cast<size_t>(num_blocks) * 3);
@@ -2282,20 +2279,23 @@ double CUDARegressionNegBinLoss::EstimateProfileMLEDispersionCUDA(const double* 
     const double r = std::exp(log_r);
     const double psi_r = DistDigamma(r);
     const double psi1_r = DistTrigamma(r);
-    if (cuda_weights_ == nullptr) {
+    if (num_data_ <= 0) {
+      std::fill(h_res, h_res + 3, 0.0);  // a GPU without rows still takes part in the sum below
+    } else if (cuda_weights_ == nullptr) {
       NegBinProfileMLEBlockReduceKernel<false><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
           score, cuda_labels_, nullptr, num_data_, log_r, r, psi_r, psi1_r, cuda_mle_block_buf_.RawData());
     } else {
       NegBinProfileMLEBlockReduceKernel<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
           score, cuda_labels_, cuda_weights_, num_data_, log_r, r, psi_r, psi1_r, cuda_mle_block_buf_.RawData());
     }
-    if (num_blocks == 1) {
+    if (num_data_ > 0 && num_blocks == 1) {
       CopyFromCUDADeviceToHost<double>(h_res, cuda_mle_block_buf_.RawData(), 3, __FILE__, __LINE__);
-    } else {
+    } else if (num_data_ > 0) {
       NegBinProfileMLEFinalReduceKernel<<<1, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(
           cuda_mle_block_buf_.RawData(), num_blocks, cuda_mle_out_.RawData());
       CopyFromCUDADeviceToHost<double>(h_res, cuda_mle_out_.RawData(), 3, __FILE__, __LINE__);
     }
+    SumOverShards(h_res, 3);
     const double sum_g = h_res[0];
     const double sum_h = h_res[1];
     const double sum_hf = h_res[2];
@@ -2356,14 +2356,15 @@ __global__ void GetGradientsKernel_RegressionNegBin(
 
 void CUDARegressionNegBinLoss::LaunchGetGradientsKernel(
     const double* score, score_t* gradients, score_t* hessians) const {
-  if (num_data_ <= 0) {
-    return;
-  }
+  SyncInitialDispersion();
   double active_r = dispersion_;
   if (estimate_dispersion_ && iter_count_ > 0 && (iter_count_ % kDispersionUpdateInterval == 0)) {
     active_r = EstimateProfileMLEDispersionCUDA(score, dispersion_);
   }
   staged_dispersion_ = active_r;
+  if (num_data_ <= 0) {
+    return;
+  }
   const double log_r = std::log(active_r);
   const int num_blocks = CUDABlockCount(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
   if (cuda_weights_ == nullptr) {

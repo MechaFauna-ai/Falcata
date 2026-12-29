@@ -74,11 +74,8 @@ class CrossEntropy: public ObjectiveFunction {
       if (minw < 0.0f) {
         Log::Fatal("[%s]: at least one weight is negative", GetName());
       }
-      // over all machines: one of them can hold only zero weights
-      if (Network::num_machines() > 1) {
-        sumw = Network::GlobalSyncUpBySum(sumw);
-      }
-      if (sumw == 0.0f) {
+      // the sum is over all rows: one machine or one GPU can hold only zero weights (RegressionPoissonLoss::Init)
+      if (sumw == 0.0f && Network::num_machines() <= 1 && !IsDataShard()) {
         Log::Fatal("[%s]: sum of weights is zero", GetName());
       }
     }
@@ -187,6 +184,9 @@ class CrossEntropy: public ObjectiveFunction {
     if (Network::num_machines() > 1) {
       suml = Network::GlobalSyncUpBySum(suml);
       sumw = Network::GlobalSyncUpBySum(sumw);
+    }
+    if (sumw == 0.0 && Network::num_machines() > 1) {
+      Log::Fatal("[%s]: sum of weights is zero", GetName());
     }
     double pavg = suml / sumw;
     pavg = std::min(pavg, 1.0 - kEpsilon);

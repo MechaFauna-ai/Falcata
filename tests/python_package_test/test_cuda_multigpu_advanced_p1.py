@@ -317,3 +317,54 @@ def test_all_zero_labels_are_still_refused_on_two_gpus():
     params = {"objective": "poisson", "device_type": "cuda", "num_gpu": 2, "verbose": -1}
     with pytest.raises(flc.basic.FalcataError, match="sum of labels is zero"):
         flc.train(params, flc.Dataset(X, label=np.zeros(400)), num_boost_round=2)
+
+
+def test_shard_whose_weights_are_all_zero_trains():
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((4000, 5))
+    y = rng.uniform(size=4000)
+    w = np.r_[np.zeros(2000), np.ones(2000)]
+    params = {
+        "objective": "cross_entropy",
+        "device_type": "cuda",
+        "deterministic": True,
+        "num_leaves": 15,
+        "verbose": -1,
+    }
+    one = flc.train(params, flc.Dataset(X, label=y, weight=w), num_boost_round=5)
+    two = flc.train({**params, "num_gpu": 2}, flc.Dataset(X, label=y, weight=w), num_boost_round=5)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("sort_rows", [False, True])
+def test_negative_binomial_dispersion_is_estimated_over_all_gpus(tree_learner, sort_rows):
+    """Each GPU estimated the dispersion of its own rows, and the saved model kept the first estimate."""
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(8000, 6))
+    mu = np.exp(0.6 * X[:, 0] + 0.3 * X[:, 1])
+    y = rng.negative_binomial(1.7, 1.7 / (1.7 + mu)).astype(np.float64)
+    if sort_rows:
+        order = np.argsort(y, kind="stable")
+        X, y = X[order], y[order]
+    params = {
+        "objective": "negative_binomial",
+        "negbin_estimate_dispersion": True,
+        "device_type": "cuda",
+        "num_leaves": 15,
+        "deterministic": True,
+        "verbose": -1,
+    }
+
+    def fit(**extra):
+        booster = flc.train({**params, **extra}, flc.Dataset(X, label=y), num_boost_round=25)
+        line = next(s for s in booster.model_to_string().splitlines() if s.startswith("objective="))
+        return booster, float(line.split("dispersion:")[1])
+
+    one, dispersion_one = fit()
+    two, dispersion_two = fit(num_gpu=2, tree_learner=tree_learner)
+    assert dispersion_two == pytest.approx(dispersion_one, rel=1e-9)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+    one.rollback_one_iter()
+    two.rollback_one_iter()
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
