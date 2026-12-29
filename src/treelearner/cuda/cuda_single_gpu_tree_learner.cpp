@@ -445,7 +445,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     }
     if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
-        LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+        LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
       cuda_leaf_constraints_->SetFeatureMeta(train_data_);
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
       monotone_best_splits_.resize(static_cast<size_t>(config_->num_leaves));
@@ -11327,7 +11327,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
     }
     if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
-        LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+        LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
       cuda_leaf_constraints_->SetFeatureMeta(train_data_);
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
       monotone_best_splits_.resize(static_cast<size_t>(config_->num_leaves));

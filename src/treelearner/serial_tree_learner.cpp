@@ -110,7 +110,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
 
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
-  constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_.reset(LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
   constraints_->SetFeatureMeta(train_data_);
 
   // initialize splits for leaf
@@ -152,7 +152,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
       ObliviousCEGBState::HasPenaltyConfig(config_)) {
-    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+    oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/false);
   } else {
     oblivious_cegb_.Reset();
   }
@@ -258,7 +258,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     }
     if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
         ObliviousCEGBState::HasPenaltyConfig(config_)) {
-      oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+      oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/false);
     } else {
       oblivious_cegb_.Reset();
     }
@@ -329,11 +329,11 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
       (ObliviousCEGBState::HasPenaltyConfig(config_) || oblivious_cegb_.TrackLazyHistory())) {
-    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/true);
+    oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/true);
   } else {
     oblivious_cegb_.Reset();
   }
-  constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_.reset(LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
   constraints_->SetFeatureMeta(train_data_);
   if (!config_->honest && honest_est_active_) {
     honest_est_active_ = false;
@@ -5168,7 +5168,7 @@ bool SerialTreeLearner::SyncRareBinaryStepLimitConfig(bool rare_override_active,
     config_ = source;
   }
   const bool changed = (prev_max_delta != config_->max_delta_step);
-  if (refresh_subcomponents && changed) {
+  if (refresh_subcomponents && (changed || (!IsCUDATreeLearner() && prev_config != config_))) {
     OnRareBinaryStepLimitConfigChanged(prev_config);
   }
   return changed;

@@ -1072,3 +1072,48 @@ def test_rare_binary_cuda_ensemble_auto_step_limit():
         num_boost_round=25,
     ).fit(ds, fold_ids=fold_ids, member_fold_ids=[0, 1])
     assert _model_trees(ens.boosters_[1]) == _model_trees(ens_bal_exp.boosters_[1])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_reset_training_data_monotone_transition(device: str):
+    """Replacing rare binary data with aligned balanced data under intermediate monotone constraints must be safe."""
+    X_r, y_r, _, _ = _make_rare_binary(seed=350, pos_fraction=0.02, n_train=2000, n_test=100)
+    y_b = np.zeros(len(y_r), dtype=np.float32)
+    y_b[np.argsort(X_r[:, 0] + 0.2 * X_r[:, 1])[-600:]] = 1.0  # 30% balanced
+    base = {
+        **_base_params(device),
+        "num_leaves": 31,
+        "max_depth": 5,
+        "quant_mode": "fixedpoint",
+        "monotone_constraints": [1] + [0] * (X_r.shape[1] - 1),
+        "monotone_constraints_method": "intermediate",
+    }
+
+    ds_r = flc.Dataset(X_r, label=y_r, params=base).construct()
+    ds_b = flc.Dataset(X_r, label=y_b, params=base, reference=ds_r).construct()
+    b_auto = flc.Booster(base, ds_r)
+    for _ in range(3):
+        b_auto.update()
+    b_auto.update(train_set=ds_b)
+    for _ in range(5):
+        b_auto.update()
+
+    # Reference switches explicitly from rare arm6+cap to balanced pre-#1245 settings.
+    p_rare = {
+        **base,
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+        "cuda_plan": "auto,robust_scale:off",
+        "max_delta_step": 10.0,
+    }
+    ds_rr = flc.Dataset(X_r, label=y_r, params=p_rare).construct()
+    ds_br = flc.Dataset(X_r, label=y_b, params=p_rare, reference=ds_rr).construct()
+    b_ref = flc.Booster(p_rare, ds_rr)
+    for _ in range(3):
+        b_ref.update()
+    b_ref.reset_parameter({"quant_bins": 64, "quant_train_renew_leaf": False, "max_delta_step": 0.0})
+    b_ref.update(train_set=ds_br)
+    for _ in range(5):
+        b_ref.update()
+
+    assert _model_trees(b_auto) == _model_trees(b_ref)
