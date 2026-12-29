@@ -2843,7 +2843,7 @@ void GBDT::RefitMergedMembers(
           } else {
             const double rf_bias = rf_init[static_cast<size_t>(tree_id)];
             if (std::fabs(rf_bias) > kEpsilon) {
-              new_tree->AddBias((1.0 - d) * rf_bias);
+              new_tree->AddBiasToLeaves((1.0 - d) * rf_bias);
             }
           }
           new_tree->Shrinkage(entry.scale);

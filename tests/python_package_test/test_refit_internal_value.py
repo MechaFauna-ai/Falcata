@@ -51,11 +51,16 @@ def _models(kind, device):
     if kind == "merged_forests":
         forests = [_train("regression", device, seed=s, **RF) for s in (1, 2)]
         return flc.merge_boosters(forests, weights=[0.3, 0.9], intercept=0.05)
+    if kind == "merged_mixed":
+        members = [_train("regression", device, **RF), _train("regression", device)]
+        return flc.merge_boosters(members, weights=[0.3, 0.9], intercept=0.05)
     return _train(kind.removeprefix("rf_"), device, **RF)
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("kind", ["rf_regression", "rf_binary", "rf_multiclass", "breiman", "merged_forests", "gbdt"])
+@pytest.mark.parametrize(
+    "kind", ["rf_regression", "rf_binary", "rf_multiclass", "breiman", "merged_forests", "merged_mixed", "gbdt"]
+)
 def test_refit_keeps_internal_values(kind, device):
     model = _models(kind, device)
     X, y = _data("binary" if kind in ("breiman", "rf_binary") else "multiclass" if kind == "rf_multiclass" else "")
