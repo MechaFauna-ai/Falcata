@@ -757,8 +757,8 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
 double Config::AutoStepLimit() const {
   const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm" ||
                                  objective == "ordinal_cdf";
-  const bool classification = sigmoid_objective || objective == "multiclass";
-  if (!classification || (boosting != "gbdt" && boosting != "dart")) {
+  const bool auto_capped = sigmoid_objective || objective == "multiclass" || objective == "survival_cox";
+  if (!auto_capped || (boosting != "gbdt" && boosting != "dart")) {
     return 0.0;
   }
   // Bound the applied score step, rather than imposing the same raw leaf

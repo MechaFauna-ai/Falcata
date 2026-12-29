@@ -150,6 +150,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
       break;
     }
   }
+  LinearLeafSolver::ComputeFeatureRobustScales(train_data, &feature_robust_scales_);
 }
 
 template <typename TREE_LEARNER_TYPE>
@@ -467,6 +468,15 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
   const double shrinkage = tree->shrinkage();
   const double decay_rate = this->config_->refit_decay_rate;
   const double linear_lambda = this->config_->linear_lambda;
+  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*this->config_);
+  const double min_sum_hessian = this->config_->min_sum_hessian_in_leaf;
+  const double learning_rate = this->config_->learning_rate;
+  const bool use_hessian_prior =
+      !this->share_state_->is_constant_hessian &&
+      !LinearLeafSolver::IsFixedHessianObjective(this->config_->objective);
+  const double* const feature_scales_ptr =
+      feature_robust_scales_.empty() ? nullptr : feature_robust_scales_.data();
+  const int num_feature_scales = static_cast<int>(feature_robust_scales_.size());
   const std::vector<int> empty_old_coeff_idx;
 
   auto accumulate_row = [&](int i, double* my_buf, int* my_nonzero, double* curr_row) {
@@ -519,6 +529,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     AccumulateRowNormalEq(num_feat + 1, g_d, h_d, curr_row, leaf_xtg, leaf_xthx);
   };
 
+  double tree_mean_h = 0.0;
   auto solve_leaf = [&](int leaf_num, int total_nonzero, const double* leaf_xtg, const double* leaf_xthx) {
     const int num_feat = leaf_meta_ptr[leaf_num].num_feat;
     if (total_nonzero < num_feat + 1) {
@@ -530,12 +541,23 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
       }
       return;
     }
+    LinearLeafSolver::SolveOptions solve_opts;
+    solve_opts.stabilize = true;
+    solve_opts.use_hessian_prior = use_hessian_prior;
+    solve_opts.leaf_count = total_nonzero;
+    solve_opts.tree_mean_h = tree_mean_h;
+    solve_opts.max_delta_step = max_delta_step;
+    solve_opts.min_sum_hessian = min_sum_hessian;
+    solve_opts.learning_rate = learning_rate;
+    solve_opts.feature_scales = feature_scales_ptr;
+    solve_opts.num_feature_scales = num_feature_scales;
     // Device-agnostic solve + store (shared with the CUDA tree learner).
     LinearLeafSolver::SolveAndStore(
         tree, leaf_num, num_feat, leaf_xthx, leaf_xtg,
         leaf_features_[leaf_num], this->train_data_, linear_lambda,
         is_refit, decay_rate, shrinkage,
-        is_refit ? leaf_old_coeff_idx_[leaf_num] : empty_old_coeff_idx);
+        is_refit ? leaf_old_coeff_idx_[leaf_num] : empty_old_coeff_idx,
+        solve_opts);
   };
 
   constexpr size_t kStackRowCap = 64;
@@ -595,6 +617,33 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
       }
       // Implicit barrier at end of #pragma omp for guarantees all per-thread
       // normal-equation buffers and actual_threads are ready for reduction.
+#pragma omp single
+      {
+        std::vector<double> leaf_h_vec(static_cast<size_t>(num_leaves), 0.0);
+        std::vector<int> leaf_c_vec(static_cast<size_t>(num_leaves), 0);
+        for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+          int cnt = 0;
+          if constexpr (HAS_NAN) {
+            for (int t = 0; t < actual_threads; ++t) {
+              cnt += thread_nonzeros[t][leaf_num];
+            }
+          } else {
+            cnt = this->data_partition_->leaf_count(leaf_num);
+          }
+          leaf_c_vec[static_cast<size_t>(leaf_num)] = cnt;
+          if (cnt <= 0) continue;
+          const LeafMeta& meta = leaf_meta_ptr[leaf_num];
+          const size_t dim = static_cast<size_t>(meta.num_feat) + 1;
+          const size_t last_diag = meta.buf_offset + dim + dim * (dim + 1) / 2 - 1;
+          double leaf_h = 0.0;
+          for (int t = 0; t < actual_threads; ++t) {
+            leaf_h += thread_bufs[t][last_diag];
+          }
+          leaf_h_vec[static_cast<size_t>(leaf_num)] = leaf_h;
+        }
+        tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
+            num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
+      }
 
       double stack_agg[kStackAggCap];
       double* const agg_buf = need_heap_agg ? agg_scratch_by_thread_[tid].data() : stack_agg;
@@ -653,6 +702,23 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     }
     for (int i = 0; i < this->num_data_; ++i) {
       accumulate_row(i, my_buf, my_nonzero, curr_row);
+    }
+
+    {
+      std::vector<double> leaf_h_vec(static_cast<size_t>(num_leaves), 0.0);
+      std::vector<int> leaf_c_vec(static_cast<size_t>(num_leaves), 0);
+      for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+        const int cnt = HAS_NAN ? my_nonzero[leaf_num]
+                                : this->data_partition_->leaf_count(leaf_num);
+        leaf_c_vec[static_cast<size_t>(leaf_num)] = cnt;
+        if (cnt <= 0) continue;
+        const LeafMeta& meta = leaf_meta_ptr[leaf_num];
+        const size_t dim = static_cast<size_t>(meta.num_feat) + 1;
+        const size_t last_diag = meta.buf_offset + dim + dim * (dim + 1) / 2 - 1;
+        leaf_h_vec[static_cast<size_t>(leaf_num)] = my_buf[last_diag];
+      }
+      tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
+          num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
     }
 
     OMP_INIT_EX();

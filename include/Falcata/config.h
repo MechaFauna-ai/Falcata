@@ -625,13 +625,13 @@ struct Config {
   // alias = max_tree_output, max_leaf_output
   // save-as = max_delta_step_from_auto ? -1.0 : max_delta_step
   // desc = used to limit the max output of tree leaves
-  // desc = negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
-  // desc = automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
+  // desc = negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass``, ``multiclassova``, ``fairgbm``, ``ordinal_cdf`` and ``survival_cox`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA / fairgbm / ordinal_cdf) or raw score (softmax / Cox log-hazard)
+  // desc = automatic stabilization prevents enormous Newton updates when classification or Cox Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
   // desc = ``0`` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
   // desc = positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
   // desc = automatic stabilization leaves quantized training (but see ``quant_mode``), regression, custom objectives, other objectives and random forests unconstrained
-  // desc = with ``linear_tree=true``, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
-  // desc = **Note**: this changes non-quantized classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
+  // desc = with ``linear_tree=true``, the limit applies to constant split outputs, the centered leaf intercept, and the feature-standardized linear slope norm; linear predictions at extreme out-of-distribution inputs are not hard-clipped
+  // desc = **Note**: this changes non-quantized classification and ``survival_cox`` training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
   double max_delta_step = -1.0;
 
   // alias = reg_alpha, l1_regularization
@@ -646,6 +646,7 @@ struct Config {
 
   // check = >=0.0
   // desc = linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
+  // desc = for non-constant-Hessian objectives (such as classification, ``ordinal_cdf`` and ``survival_cox``), leaf linear systems also apply a weak scale-invariant unit-Hessian prior in standardized centered coordinates to prevent slope divergence when leaf Hessians collapse
   double linear_lambda = 0.0;
 
   // desc = used only when ``linear_tree=true``

@@ -15249,6 +15249,7 @@ void CUDASingleGPUTreeLearner::InitRawDataCUDA(const Dataset* train_data) {
     }
   }
   CHECK_EQ(col, num_numeric_features_);
+  LinearLeafSolver::ComputeFeatureRobustScales(train_data, &linear_feature_scales_);
   if (num_numeric_features_ == 0) {
     return;
   }
@@ -15303,7 +15304,7 @@ void CUDASingleGPUTreeLearner::InitLinearTreeCUDA(const Dataset* train_data) {
     if (num_col >= 0) {
       const float* values = train_data->raw_index(feat);
       for (data_size_t i = 0; i < train_data->num_data(); ++i) {
-        if (std::isnan(values[i])) {
+        if (!std::isfinite(values[i])) {
           linear_contains_nan_[feat] = 1;
           linear_col_contains_nan_[num_col] = 1;
           break;
@@ -15335,6 +15336,7 @@ void CUDASingleGPUTreeLearner::InitLinearTreeCUDA(const Dataset* train_data) {
     }
   }
 #endif
+  LinearLeafSolver::ComputeFeatureRobustScales(train_data, &linear_feature_scales_);
   if (num_numeric_features_ == 0) {
     return;
   }
@@ -15413,9 +15415,31 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   // features (only categorical ones on its path) counts none and keeps the constant (CPU CalculateLinear<true>)
   const bool has_nan = LinearSplitsContainNan(tree);
   const double lambda = config_->linear_lambda;
+  const bool use_hessian_prior =
+      !share_state_->is_constant_hessian &&
+      !LinearLeafSolver::IsFixedHessianObjective(config_->objective);
+  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_);
+  const double min_sum_hessian = config_->min_sum_hessian_in_leaf;
+  const double learning_rate = config_->learning_rate;
+  const double* const feature_scales_ptr =
+      linear_feature_scales_.empty() ? nullptr : linear_feature_scales_.data();
+  const int num_feature_scales = static_cast<int>(linear_feature_scales_.size());
+  std::vector<double> leaf_h_vec(static_cast<size_t>(num_leaves), 0.0);
+  std::vector<int> leaf_c_vec(static_cast<size_t>(num_leaves), 0);
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = (has_nan && num_feat == 0) ? 0 : h_nonzero[leaf];
+    leaf_c_vec[static_cast<size_t>(leaf)] = complete_rows;
+    if (complete_rows <= 0) continue;
+    const size_t dim = static_cast<size_t>(num_feat) + 1;
+    const double* xthx = h_gram.data() + gram_offset[leaf] + dim;
+    leaf_h_vec[static_cast<size_t>(leaf)] = xthx[dim * (dim + 1) / 2 - 1];
+  }
+  const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
+      num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    const int num_feat = host_num_feat[leaf];
+    const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];
     if (complete_rows < num_feat + 1) {
       // degenerate leaf: constant model (matches CPU non-refit branch)
       tree->SetLeafConst(leaf, tree->LeafOutput(leaf));
@@ -15423,11 +15447,22 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
     }
     const double* xtg = h_gram.data() + gram_offset[leaf];
     const double* xthx = xtg + num_feat + 1;
+    LinearLeafSolver::SolveOptions solve_opts;
+    solve_opts.stabilize = true;
+    solve_opts.use_hessian_prior = use_hessian_prior;
+    solve_opts.leaf_count = complete_rows;
+    solve_opts.tree_mean_h = tree_mean_h;
+    solve_opts.max_delta_step = max_delta_step;
+    solve_opts.min_sum_hessian = min_sum_hessian;
+    solve_opts.learning_rate = learning_rate;
+    solve_opts.feature_scales = feature_scales_ptr;
+    solve_opts.num_feature_scales = num_feature_scales;
     // Device-agnostic solve + store, shared with the CPU LinearTreeLearner.
     LinearLeafSolver::SolveAndStore(
         tree, leaf, num_feat, xthx, xtg,
         leaf_feat_inner[leaf], train_data_, lambda,
-        /*is_refit=*/false, /*decay_rate=*/0.0, /*shrinkage=*/0.0, /*old_coeff_idx=*/{});
+        /*is_refit=*/false, /*decay_rate=*/0.0, /*shrinkage=*/0.0, /*old_coeff_idx=*/{},
+        solve_opts);
   }
 }
 
@@ -15499,9 +15534,31 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector
   const double lambda = config_->linear_lambda;
   const double shrinkage = tree->shrinkage();
   const double decay_rate = config_->refit_decay_rate;
+  const bool use_hessian_prior =
+      !share_state_->is_constant_hessian &&
+      !LinearLeafSolver::IsFixedHessianObjective(config_->objective);
+  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_);
+  const double min_sum_hessian = config_->min_sum_hessian_in_leaf;
+  const double learning_rate = config_->learning_rate;
+  const double* const feature_scales_ptr =
+      linear_feature_scales_.empty() ? nullptr : linear_feature_scales_.data();
+  const int num_feature_scales = static_cast<int>(linear_feature_scales_.size());
+  std::vector<double> leaf_h_vec(static_cast<size_t>(num_leaves), 0.0);
+  std::vector<int> leaf_c_vec(static_cast<size_t>(num_leaves), 0);
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = (has_nan && num_feat == 0) ? 0 : h_nonzero[leaf];
+    leaf_c_vec[static_cast<size_t>(leaf)] = complete_rows;
+    if (complete_rows <= 0) continue;
+    const size_t dim = static_cast<size_t>(num_feat) + 1;
+    const double* xthx = h_gram.data() + gram_offset[leaf] + dim;
+    leaf_h_vec[static_cast<size_t>(leaf)] = xthx[dim * (dim + 1) / 2 - 1];
+  }
+  const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
+      num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    const int num_feat = host_num_feat[leaf];
+    const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];
     if (complete_rows < num_feat + 1) {
       // too few complete rows: a constant leaf, decayed from the old constant (CPU refit branch)
       LinearLeafSolver::StoreRefitConstant(tree, leaf, leaf_feat_inner[leaf], train_data_, decay_rate, shrinkage);
@@ -15509,9 +15566,20 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector
     }
     const double* xtg = h_gram.data() + gram_offset[leaf];
     const double* xthx = xtg + num_feat + 1;
+    LinearLeafSolver::SolveOptions solve_opts;
+    solve_opts.stabilize = true;
+    solve_opts.use_hessian_prior = use_hessian_prior;
+    solve_opts.leaf_count = complete_rows;
+    solve_opts.tree_mean_h = tree_mean_h;
+    solve_opts.max_delta_step = max_delta_step;
+    solve_opts.min_sum_hessian = min_sum_hessian;
+    solve_opts.learning_rate = learning_rate;
+    solve_opts.feature_scales = feature_scales_ptr;
+    solve_opts.num_feature_scales = num_feature_scales;
     LinearLeafSolver::SolveAndStore(
         tree, leaf, num_feat, xthx, xtg, leaf_feat_inner[leaf], train_data_, lambda,
-        /*is_refit=*/true, decay_rate, shrinkage, leaf_old_coeff_idx[leaf]);
+        /*is_refit=*/true, decay_rate, shrinkage, leaf_old_coeff_idx[leaf],
+        solve_opts);
   }
 }
 

@@ -333,7 +333,7 @@ __global__ void ComputeLinearLeafRowValidKernel(
     int is_bad = 0;
     for (int f = 0; f < nf; ++f) {
       const float x = raw_data[static_cast<size_t>(feat_cols[f]) * num_data_stride + idx];
-      is_bad |= isnan(x) ? 1 : 0;
+      is_bad |= !isfinite(x) ? 1 : 0;
     }
     valid = 1 - is_bad;
     row_valid[r] = static_cast<uint8_t>(valid);

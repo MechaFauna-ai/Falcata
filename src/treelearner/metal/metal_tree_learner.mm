@@ -6625,7 +6625,8 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       const bool skip_first_linear = is_first_tree && !config_->linear_split_gain;
       adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*is_refit=*/false,
                             gradients, hessians, skip_first_linear,
-                            metal_->indices_ptr, leaf_begin_, leaf_count_);
+                            metal_->indices_ptr, leaf_begin_, leaf_count_,
+                            is_constant_hessian_);
     }
   };
 
@@ -7728,7 +7729,8 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
   if (old_tree->is_linear() && adv_ != nullptr) {
     adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
                           gradients, hessians, /*is_first_tree=*/false,
-                          metal_->indices_ptr, leaf_begin_, leaf_count_);
+                          metal_->indices_ptr, leaf_begin_, leaf_count_,
+                          is_constant_hessian_);
   }
   return tree.release();
 }
@@ -7781,7 +7783,8 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
     if (old_tree->is_linear() && adv_ != nullptr) {
       adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
                             gradients, hessians, /*is_first_tree=*/false,
-                            metal_->indices_ptr, leaf_begin_, leaf_count_);
+                            metal_->indices_ptr, leaf_begin_, leaf_count_,
+                            is_constant_hessian_);
     }
     return tree.release();
   }

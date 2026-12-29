@@ -4,6 +4,7 @@
  */
 
 #include <Falcata/c_api.h>
+#include <Falcata/config.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -415,4 +416,583 @@ TEST(LinearLeafSolver, SolveAndStorePrunesRefitsAndFallsBackOnNonFinite) {
   ASSERT_EQ(tree.LeafCoeffs(0).size(), 1u);
   EXPECT_NEAR(tree.LeafCoeffs(0)[0], 0.6 * 20.0, 1e-14);
   EXPECT_NEAR(tree.LeafConst(0), 0.6 * 5.0 + 0.4 * 7.25 * 0.5, 1e-14);
+}
+
+TEST(LinearLeafSolver, StabilizedSolveIsAffineAndWeightScaleInvariantAndBounded) {
+  struct DatasetGuard {
+    DatasetHandle handle = nullptr;
+    ~DatasetGuard() {
+      if (handle != nullptr) {
+        FLC_DatasetFree(handle);
+      }
+    }
+  };
+
+  // Build base dataset with 200 rows x 2 features and evaluate stabilized linear fits
+  // under affine feature rescaling x -> a*x + b and weight scaling (g, h) -> w*(g, h).
+  constexpr int kRows = 200;
+  constexpr int kCols = 2;
+  std::mt19937_64 rng(2026);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::vector<double> base_x(static_cast<size_t>(kRows * kCols));
+  for (int i = 0; i < kRows * kCols; ++i) {
+    base_x[static_cast<size_t>(i)] = normal(rng);
+  }
+
+  // Construct an ill-conditioned small-Hessian leaf (1 dominant row + 5 tiny-Hessian rows,
+  // with one tiny-Hessian row carrying an O(1) gradient, mirroring #1489 / #1490).
+  const double row_h[6] = {0.25, 1e-5, 2e-5, 5e-5, 1e-4, 2e-4};
+  const double row_g[6] = {0.05, -0.95, 0.1, -0.2, 0.05, -0.1};
+
+  auto fit_and_eval = [&](bool stabilize, double feat_scale, double feat_shift, double weight_scale,
+                          double max_delta_step, double* out_pred0, double* out_pred1) {
+    std::vector<double> x(static_cast<size_t>(kRows * kCols));
+    for (int i = 0; i < kRows * kCols; ++i) {
+      x[static_cast<size_t>(i)] = base_x[static_cast<size_t>(i)] * feat_scale + feat_shift;
+    }
+    DatasetGuard guard;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(
+                  x.data(), C_API_DTYPE_FLOAT64, kRows, kCols, 1,
+                  "device_type=cpu linear_tree=true min_data_in_bin=1 min_data_in_leaf=1 "
+                  "feature_pre_filter=false verbosity=-1",
+                  nullptr, &guard.handle),
+              0);
+    const auto* dataset = static_cast<const Falcata::Dataset*>(guard.handle);
+
+    // Accumulate normal equations on rows 0..5.
+    double xthx[6] = {0.0};
+    double xtg[3] = {0.0};
+    for (int r = 0; r < 6; ++r) {
+      const double xr[3] = {x[static_cast<size_t>(r * kCols + 0)],
+                            x[static_cast<size_t>(r * kCols + 1)], 1.0};
+      const double g = row_g[r] * weight_scale;
+      const double h = row_h[r] * weight_scale;
+      int idx = 0;
+      for (int a = 0; a < 3; ++a) {
+        xtg[a] += xr[a] * g;
+        for (int b = a; b < 3; ++b) {
+          xthx[idx++] += xr[a] * xr[b] * h;
+        }
+      }
+    }
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 1.0);
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = stabilize;
+    opts.use_hessian_prior = stabilize;
+    opts.leaf_count = 6;
+    opts.tree_mean_h = 0.2 * weight_scale;
+    opts.max_delta_step = max_delta_step;
+
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, /*leaf=*/0, /*num_feat=*/2, xthx, xtg, {0, 1}, dataset,
+        /*lambda=*/0.0, /*is_refit=*/false, /*decay_rate=*/0.0, /*shrinkage=*/0.0,
+        /*old_coeff_idx=*/{}, opts);
+
+    auto eval_row = [&](int r) {
+      double s = tree.LeafConst(0);
+      const auto& feats = tree.LeafFeaturesInner(0);
+      const auto& coeffs = tree.LeafCoeffs(0);
+      for (size_t k = 0; k < feats.size(); ++k) {
+        s += coeffs[k] * x[static_cast<size_t>(r * kCols + feats[k])];
+      }
+      return s;
+    };
+    *out_pred0 = eval_row(0);
+    *out_pred1 = eval_row(50);
+  };
+
+  double p0_raw = 0.0, p1_raw = 0.0;
+  fit_and_eval(false, 1.0, 0.0, 1.0, 0.0, &p0_raw, &p1_raw);
+
+  double p0_ref = 0.0, p1_ref = 0.0;
+  fit_and_eval(true, 1.0, 0.0, 1.0, 0.0, &p0_ref, &p1_ref);
+  EXPECT_TRUE(std::isfinite(p0_ref) && std::isfinite(p1_ref));
+  // Stabilized solve dramatically damps the unregularized small-Hessian blowup.
+  EXPECT_LT(std::abs(p1_ref), 0.1 * std::abs(p1_raw));
+
+  // Pure feature rescaling (x -> a*x) preserves predictions tightly.
+  for (double a : {1e-3, 1e3}) {
+    double p0 = 0.0, p1 = 0.0;
+    fit_and_eval(true, a, 0.0, 1.0, 0.0, &p0, &p1);
+    EXPECT_NEAR(p0, p0_ref, 1e-4 * std::max(1.0, std::abs(p0_ref))) << "a=" << a;
+    EXPECT_NEAR(p1, p1_ref, 1e-4 * std::max(1.0, std::abs(p1_ref))) << "a=" << a;
+  }
+  // Affine shift (x -> x + b) stays bounded and close (within BinMapper bin-boundary discretization).
+  {
+    double p0 = 0.0, p1 = 0.0;
+    fit_and_eval(true, 1.0, 50.0, 1.0, 0.0, &p0, &p1);
+    EXPECT_NEAR(p0, p0_ref, 0.05 * std::max(1.0, std::abs(p0_ref)));
+    EXPECT_NEAR(p1, p1_ref, 0.10 * std::max(1.0, std::abs(p1_ref)));
+  }
+  // Uniform weight scaling ((g, h) -> w*(g, h)) is exact up to floating-point rounding.
+  for (double w : {1e-3, 1e3}) {
+    double p0 = 0.0, p1 = 0.0;
+    fit_and_eval(true, 1.0, 0.0, w, 0.0, &p0, &p1);
+    EXPECT_NEAR(p0, p0_ref, 1e-11 * std::max(1.0, std::abs(p0_ref))) << "w=" << w;
+    EXPECT_NEAR(p1, p1_ref, 1e-11 * std::max(1.0, std::abs(p1_ref))) << "w=" << w;
+  }
+
+  // With max_delta_step > 0, both intercept-only and linear leaves obey the step bound.
+  double p0_cap = 0.0, p1_cap = 0.0;
+  fit_and_eval(true, 1.0, 0.0, 1.0, 2.0, &p0_cap, &p1_cap);
+  EXPECT_TRUE(std::isfinite(p0_cap) && std::isfinite(p1_cap));
+  EXPECT_LT(std::abs(p0_cap), 10.0);
+  EXPECT_LT(std::abs(p1_cap), 10.0);
+
+  // Intercept-only (num_feat == 0) respects max_delta_step.
+  {
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 5.0);
+    const double xthx[1] = {1e-4};
+    const double xtg[1] = {-1.0};
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 10;
+    opts.tree_mean_h = 0.1;
+    opts.max_delta_step = 3.5;
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, /*leaf=*/0, /*num_feat=*/0, xthx, xtg, {}, nullptr,
+        /*lambda=*/0.0, /*is_refit=*/false, /*decay_rate=*/0.0, /*shrinkage=*/0.0,
+        /*old_coeff_idx=*/{}, opts);
+    EXPECT_DOUBLE_EQ(tree.LeafConst(0), 3.5);
+  }
+
+  // Config::AutoStepLimit covers survival_cox for GBDT/DART when max_delta_step < 0.
+  {
+    Falcata::Config cfg;
+    cfg.Set({{"device_type", "cpu"}, {"objective", "survival_cox"}, {"learning_rate", "0.1"}});
+    EXPECT_DOUBLE_EQ(cfg.max_delta_step, 10.0);
+    Falcata::Config cfg_off;
+    cfg_off.Set({{"device_type", "cpu"}, {"objective", "survival_cox"}, {"learning_rate", "0.1"},
+                 {"max_delta_step", "0"}});
+    EXPECT_DOUBLE_EQ(cfg_off.max_delta_step, 0.0);
+  }
+}
+
+TEST(LinearLeafSolver, StabilizedEdgeCasesAndInvariants) {
+  struct DatasetGuard {
+    DatasetHandle handle = nullptr;
+    ~DatasetGuard() {
+      if (handle != nullptr) {
+        FLC_DatasetFree(handle);
+      }
+    }
+  };
+
+  auto make_dataset = [](const std::vector<double>& x, int rows, int cols, DatasetGuard* guard) {
+    ASSERT_EQ(FLC_DatasetCreateFromMat(
+                  x.data(), C_API_DTYPE_FLOAT64, rows, cols, 1,
+                  "device_type=cpu linear_tree=true min_data_in_bin=1 min_data_in_leaf=1 "
+                  "feature_pre_filter=false verbosity=-1",
+                  nullptr, &guard->handle),
+              0);
+  };
+
+  auto build_normal_eq = [](const std::vector<double>& x, int rows, int cols,
+                            const std::vector<double>& g, const std::vector<double>& h,
+                            std::vector<double>* xthx, std::vector<double>* xtg) {
+    const int dim = cols + 1;
+    xthx->assign(static_cast<size_t>(dim * (dim + 1) / 2), 0.0);
+    xtg->assign(static_cast<size_t>(dim), 0.0);
+    std::vector<double> row(static_cast<size_t>(dim), 1.0);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        row[static_cast<size_t>(c)] = x[static_cast<size_t>(r * cols + c)];
+      }
+      row[static_cast<size_t>(cols)] = 1.0;
+      size_t idx = 0;
+      for (int a = 0; a < dim; ++a) {
+        (*xtg)[static_cast<size_t>(a)] += row[static_cast<size_t>(a)] * g[static_cast<size_t>(r)];
+        for (int b = a; b < dim; ++b) {
+          (*xthx)[idx++] +=
+              row[static_cast<size_t>(a)] * row[static_cast<size_t>(b)] * h[static_cast<size_t>(r)];
+        }
+      }
+    }
+  };
+
+  // 1. Fixed-Hessian objective (use_hessian_prior == false) with max_delta_step == 0
+  // matches raw SolveNormalEquations bit-for-bit.
+  {
+    EXPECT_TRUE(Falcata::LinearLeafSolver::IsFixedHessianObjective("regression"));
+    EXPECT_TRUE(Falcata::LinearLeafSolver::IsFixedHessianObjective("quantile"));
+    EXPECT_FALSE(Falcata::LinearLeafSolver::IsFixedHessianObjective("binary"));
+    EXPECT_FALSE(Falcata::LinearLeafSolver::IsFixedHessianObjective("survival_cox"));
+
+    const std::vector<double> x = {0.0, 1.0, 1.0, 3.0, 2.0, 2.0, 3.0, 5.0};
+    const std::vector<double> g = {-1.0, -3.5, -2.5, -6.0};
+    const std::vector<double> h = {2.0, 2.0, 2.0, 2.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 2, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 2, g, h, &xthx, &xtg);
+
+    Falcata::Tree t_raw(2, false, true);
+    Falcata::Tree t_const(2, false, true);
+    Falcata::LinearLeafSolver::SolveOptions raw_opts;
+    raw_opts.stabilize = false;
+    Falcata::LinearLeafSolver::SolveOptions const_opts;
+    const_opts.stabilize = true;
+    const_opts.use_hessian_prior = false;
+    const_opts.leaf_count = 4;
+    const_opts.tree_mean_h = 2.0;
+    const_opts.max_delta_step = 0.0;
+
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_raw, 0, 2, xthx.data(), xtg.data(), {0, 1}, ds, 0.05, false, 0.0, 0.0, {}, raw_opts);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_const, 0, 2, xthx.data(), xtg.data(), {0, 1}, ds, 0.05, false, 0.0, 0.0, {}, const_opts);
+    EXPECT_EQ(t_const.LeafConst(0), t_raw.LeafConst(0));
+    EXPECT_EQ(t_const.LeafCoeffs(0), t_raw.LeafCoeffs(0));
+    EXPECT_EQ(t_const.LeafFeatures(0), t_raw.LeafFeatures(0));
+  }
+
+  // 2. Artificial zero-bin exclusion: strictly positive offset {2001..2004} must match {1..4}
+  // (if the synthetic zero bin were included, {2001..2004} would get span ~2003 vs ~3).
+  {
+    const std::vector<double> x0 = {1.0, 2.0, 3.0, 4.0};
+    const std::vector<double> x_shift = {2001.0, 2002.0, 2003.0, 2004.0};
+    const std::vector<double> g = {-1.0, 0.2, -0.5, 1.3};
+    const std::vector<double> h = {0.2, 0.01, 0.01, 0.02};
+    DatasetGuard g0, gs;
+    make_dataset(x0, 4, 1, &g0);
+    make_dataset(x_shift, 4, 1, &gs);
+    std::vector<double> xthx0, xtg0, xthxs, xtgs;
+    build_normal_eq(x0, 4, 1, g, h, &xthx0, &xtg0);
+    build_normal_eq(x_shift, 4, 1, g, h, &xthxs, &xtgs);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 0.06;
+
+    std::vector<double> scales0, scaless;
+    Falcata::LinearLeafSolver::ComputeFeatureRobustScales(
+        static_cast<const Falcata::Dataset*>(g0.handle), &scales0);
+    Falcata::LinearLeafSolver::ComputeFeatureRobustScales(
+        static_cast<const Falcata::Dataset*>(gs.handle), &scaless);
+    ASSERT_EQ(scales0.size(), 1u);
+    ASSERT_EQ(scaless.size(), 1u);
+    EXPECT_DOUBLE_EQ(scales0[0], Falcata::LinearLeafSolver::FeatureRobustScale(
+        static_cast<const Falcata::Dataset*>(g0.handle), 0));
+    EXPECT_NEAR(scaless[0], scales0[0], 1e-12);
+
+    opts.feature_scales = scales0.data();
+    opts.num_feature_scales = static_cast<int>(scales0.size());
+    Falcata::Tree t0(2, false, true);
+    Falcata::Tree ts(2, false, true);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t0, 0, 1, xthx0.data(), xtg0.data(), {0},
+        static_cast<const Falcata::Dataset*>(g0.handle), 0.0, false, 0.0, 0.0, {}, opts);
+    opts.feature_scales = scaless.data();
+    opts.num_feature_scales = static_cast<int>(scaless.size());
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &ts, 0, 1, xthxs.data(), xtgs.data(), {0},
+        static_cast<const Falcata::Dataset*>(gs.handle), 0.0, false, 0.0, 0.0, {}, opts);
+    ASSERT_EQ(t0.LeafCoeffs(0).size(), 1u);
+    ASSERT_EQ(ts.LeafCoeffs(0).size(), 1u);
+    EXPECT_NEAR(ts.LeafCoeffs(0)[0], t0.LeafCoeffs(0)[0], 1e-6);
+    const double p0 = t0.LeafConst(0) + t0.LeafCoeffs(0)[0] * 3.0;
+    const double ps = ts.LeafConst(0) + ts.LeafCoeffs(0)[0] * 2003.0;
+    EXPECT_NEAR(ps, p0, 1e-5);
+  }
+
+  // 3. Jacobi diagonal equilibration: a tiny-scale feature (1e-10) with lambda > 0
+  // must NOT inflate max_pivot and wipe out an unrelated normal-scale feature.
+  {
+    const std::vector<double> x = {
+        -1e-10, 0.0,
+         0.0,   1.0,
+         0.5e-10, 2.0,
+         1e-10, 3.0,
+    };
+    const std::vector<double> g = {-1.0, -3.0, -5.0, -7.0};
+    const std::vector<double> h = {1.0, 1.0, 1.0, 1.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 2, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 2, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 1.0;
+
+    Falcata::Tree tree(2, false, true);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 2, xthx.data(), xtg.data(), {0, 1}, ds, 0.05, false, 0.0, 0.0, {}, opts);
+    double slope_feat1 = 0.0;
+    const auto& feats = tree.LeafFeaturesInner(0);
+    const auto& coeffs = tree.LeafCoeffs(0);
+    for (size_t i = 0; i < feats.size(); ++i) {
+      if (feats[i] == 1) slope_feat1 = coeffs[i];
+    }
+    EXPECT_NEAR(slope_feat1, 2.0, 0.1);
+  }
+
+  // 4. Large-offset catastrophic cancellation (x + 1e7): unidentifiable feature slope
+  // is dropped cleanly rather than fitting noise against the prior.
+  {
+    const std::vector<double> x = {1e7, 1e7 + 1e-4, 1e7 + 2e-4, 1e7 + 3e-4};
+    const std::vector<double> g = {-1.0, 1.0, -1.0, 1.0};
+    const std::vector<double> h = {0.5, 0.5, 0.5, 0.5};
+    DatasetGuard guard;
+    make_dataset(x, 4, 1, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 1, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 0.5;
+    opts.max_delta_step = 5.0;
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 0.0);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {}, opts);
+    EXPECT_TRUE(tree.LeafCoeffs(0).empty());
+    EXPECT_NEAR(tree.LeafConst(0), 0.0, 1e-12);
+  }
+
+  // 5. Genuinely negative Hessian curvature (indefinite system) falls back cleanly
+  // without clamping negative diagonal to 0, and respects max_delta_step > 0.
+  {
+    const std::vector<double> x = {0.0, 1.0, 2.0, 3.0};
+    const std::vector<double> g = {-1.0, 0.5, -0.5, 1.0};
+    const std::vector<double> h = {1.0, 1.0, 2.0, -1.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 1, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 1, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts_cap;
+    opts_cap.stabilize = true;
+    opts_cap.use_hessian_prior = true;
+    opts_cap.leaf_count = 4;
+    opts_cap.tree_mean_h = 1.0;
+    opts_cap.max_delta_step = 2.5;
+
+    Falcata::Tree t_cap(2, false, true);
+    t_cap.SetLeafOutput(0, 1.25);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_cap, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {}, opts_cap);
+    EXPECT_TRUE(t_cap.LeafCoeffs(0).empty());
+    EXPECT_DOUBLE_EQ(t_cap.LeafConst(0), 1.25);
+
+    // Without max_delta_step, falls back to uncentered SolveNormalEquations (no artificial clamp).
+    Falcata::LinearLeafSolver::SolveOptions opts_nocap;
+    opts_nocap.stabilize = true;
+    opts_nocap.use_hessian_prior = true;
+    opts_nocap.leaf_count = 4;
+    opts_nocap.tree_mean_h = 1.0;
+    opts_nocap.max_delta_step = 0.0;
+
+    Falcata::Tree t_raw(2, false, true);
+    Falcata::Tree t_nocap(2, false, true);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_raw, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {});
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_nocap, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {}, opts_nocap);
+    EXPECT_EQ(t_nocap.LeafConst(0), t_raw.LeafConst(0));
+    EXPECT_EQ(t_nocap.LeafCoeffs(0), t_raw.LeafCoeffs(0));
+  }
+
+  // 6. Zero-Hessian complete rows with nonzero gradient and max_delta_step > 0 must fall back
+  // to bounded LeafOutput; all-zero (xthx==0, xtg==0) refit applies decay_rate ONCE.
+  {
+    const std::vector<double> x = {0.0, 1.0, 2.0, 3.0};
+    const std::vector<double> g = {-100.0, -200.0, -300.0, -400.0};
+    const std::vector<double> h = {0.0, 0.0, 0.0, 0.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 1, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 1, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 0.1;
+    opts.max_delta_step = 3.0;
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 3.0);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.1, false, 0.0, 0.0, {}, opts);
+    EXPECT_TRUE(tree.LeafCoeffs(0).empty());
+    EXPECT_DOUBLE_EQ(tree.LeafConst(0), 3.0);
+
+    // Zero-weight refit (xthx == 0, xtg == 0): decays old_const and old_coeffs once.
+    const std::vector<double> zero_xthx(3, 0.0);
+    const std::vector<double> zero_xtg(2, 0.0);
+    Falcata::Tree t_refit(2, false, true);
+    t_refit.SetLeafOutput(0, 0.5);  // already decayed by SetRefitLeafOutputs
+    t_refit.SetLeafConst(0, 1.0);
+    t_refit.SetLeafCoeffs(0, {0.4});
+    t_refit.SetLeafFeatures(0, {0});
+    t_refit.SetLeafFeaturesInner(0, {0});
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &t_refit, 0, 1, zero_xthx.data(), zero_xtg.data(), {0}, ds, 0.0, true, 0.5, 1.0, {0}, opts);
+    ASSERT_EQ(t_refit.LeafCoeffs(0).size(), 1u);
+    EXPECT_DOUBLE_EQ(t_refit.LeafCoeffs(0)[0], 0.2);
+    EXPECT_DOUBLE_EQ(t_refit.LeafConst(0), 0.5);
+  }
+
+  // 7. Pruned tiny slope on huge-scale feature (x ~ 1e35) including post-Shrinkage pruning
+  // must not corrupt LeafConst.
+  {
+    const std::vector<double> x = {1.5e38, 1.5e38 + 1e34, 1.5e38 + 2e34, 1.5e38 + 3e34};
+    const std::vector<double> g = {-1.0, -2.0, -3.0, -4.0};
+    const std::vector<double> h = {1.0, 1.0, 1.0, 1.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 1, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 1, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 1.0;
+    opts.learning_rate = 0.1;
+
+    Falcata::Tree tree(2, false, true);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {}, opts);
+    tree.Shrinkage(0.1);
+    EXPECT_TRUE(tree.LeafCoeffs(0).empty());
+    EXPECT_NEAR(tree.LeafConst(0), 0.25, 1e-10);
+  }
+
+  // 8. Complete-row min_sum_hessian guard: when hl < min_sum_hessian on non-refit,
+  // falls back to tree->LeafOutput(leaf) rather than fitting an ill-conditioned model.
+  {
+    const std::vector<double> x = {0.0, 1.0, 2.0, 3.0};
+    const std::vector<double> g = {-1.0, 0.0, 0.0, 0.0};
+    const std::vector<double> h = {1e-8, 1e-8, 1e-8, 1e-8};
+    DatasetGuard guard;
+    make_dataset(x, 4, 1, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, 4, 1, g, h, &xthx, &xtg);
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 4;
+    opts.tree_mean_h = 1e-4;
+    opts.min_sum_hessian = 1e-3;
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 2.5);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 1, xthx.data(), xtg.data(), {0}, ds, 0.0, false, 0.0, 0.0, {}, opts);
+    EXPECT_TRUE(tree.LeafCoeffs(0).empty());
+    EXPECT_DOUBLE_EQ(tree.LeafConst(0), 2.5);
+  }
+
+  // 9. Summation rounding on a 1,000,000-row constant-in-leaf feature drops ONLY that
+  // feature while keeping the linear slope on the second non-constant feature.
+  {
+    const std::vector<double> x = {5.0, 0.0, 5.0, 1.0, 5.0, 2.0, 5.0, 3.0};
+    DatasetGuard guard;
+    make_dataset(x, 4, 2, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    // Simulate a 1,000,000-row leaf where feat 0 is constant at 5.0 with negative rounding
+    // s_00 = xthx_00 - hl * mu_0^2 = -1e-11 * xthx_00, while feat 1 has genuine variance.
+    const double hl = 1e6;
+    const double mu0 = 5.0;
+    const double mu1 = 1.5;
+    const double xthx_00 = hl * mu0 * mu0 * (1.0 - 1e-11);
+    const double xthx_01 = hl * mu0 * mu1;
+    const double xthx_02 = hl * mu0;
+    const double xthx_11 = hl * (mu1 * mu1 + 1.25);
+    const double xthx_12 = hl * mu1;
+    const double xthx[6] = {xthx_00, xthx_01, xthx_02, xthx_11, xthx_12, hl};
+    // g = -2 * (x1 - mu1) -> xtg = [0, -2 * 1.25 * hl, 0]
+    const double xtg[3] = {0.0, -2.5 * hl, 0.0};
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = 1000000;
+    opts.tree_mean_h = 1.0;
+    opts.max_delta_step = 10.0;
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 0.0);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, 2, xthx, xtg, {0, 1}, ds, 0.0, false, 0.0, 0.0, {}, opts);
+    ASSERT_EQ(tree.LeafFeaturesInner(0).size(), 1u);
+    EXPECT_EQ(tree.LeafFeaturesInner(0)[0], 1);
+    EXPECT_NEAR(tree.LeafCoeffs(0)[0], 2.0, 1e-4);
+  }
+
+  // 10. Heap path (num_feat = 40 > kStackMaxDim = 32) + refit path with stabilization.
+  {
+    constexpr int kRows = 120;
+    constexpr int kCols = 40;
+    std::mt19937_64 rng(99);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    std::vector<double> x(static_cast<size_t>(kRows * kCols));
+    std::vector<double> g(static_cast<size_t>(kRows));
+    std::vector<double> h(static_cast<size_t>(kRows));
+    for (int r = 0; r < kRows; ++r) {
+      for (int c = 0; c < kCols; ++c) {
+        x[static_cast<size_t>(r * kCols + c)] = normal(rng);
+      }
+      g[static_cast<size_t>(r)] = -0.5 * x[static_cast<size_t>(r * kCols)] + 0.1 * normal(rng);
+      h[static_cast<size_t>(r)] = (r < 5) ? 0.5 : 1e-3;
+    }
+    DatasetGuard guard;
+    make_dataset(x, kRows, kCols, &guard);
+    const auto* ds = static_cast<const Falcata::Dataset*>(guard.handle);
+    std::vector<double> xthx, xtg;
+    build_normal_eq(x, kRows, kCols, g, h, &xthx, &xtg);
+
+    std::vector<int> feats(static_cast<size_t>(kCols));
+    for (int c = 0; c < kCols; ++c) feats[static_cast<size_t>(c)] = c;
+
+    Falcata::LinearLeafSolver::SolveOptions opts;
+    opts.stabilize = true;
+    opts.use_hessian_prior = true;
+    opts.leaf_count = kRows;
+    opts.tree_mean_h = 0.05;
+    opts.max_delta_step = 5.0;
+
+    Falcata::Tree tree(2, false, true);
+    tree.SetLeafOutput(0, 0.0);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, kCols, xthx.data(), xtg.data(), feats, ds, 0.0, false, 0.0, 0.0, {}, opts);
+    EXPECT_TRUE(std::isfinite(tree.LeafConst(0)));
+    ASSERT_EQ(tree.LeafFeaturesInner(0).size(), static_cast<size_t>(kCols));
+    for (double v : tree.LeafCoeffs(0)) {
+      EXPECT_TRUE(std::isfinite(v));
+      EXPECT_LT(std::abs(v), 50.0);
+    }
+
+    // Now refit the fitted 40-feature leaf with stabilized options.
+    std::vector<int> old_idx(static_cast<size_t>(kCols));
+    for (size_t i = 0; i < old_idx.size(); ++i) old_idx[i] = static_cast<int>(i);
+    Falcata::LinearLeafSolver::SolveAndStore(
+        &tree, 0, kCols, xthx.data(), xtg.data(), feats, ds, 0.0, true, 0.7, 0.1, old_idx, opts);
+    EXPECT_TRUE(std::isfinite(tree.LeafConst(0)));
+    ASSERT_EQ(tree.LeafCoeffs(0).size(), static_cast<size_t>(kCols));
+    for (double v : tree.LeafCoeffs(0)) {
+      EXPECT_TRUE(std::isfinite(v));
+    }
+  }
 }

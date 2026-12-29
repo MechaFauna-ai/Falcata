@@ -1249,7 +1249,7 @@ __global__ void __launch_bounds__(LINEAR_GRAM_BLOCK) CalcLinearGramChunkKernel(
       for (int r = tid; r < nb; r += LINEAR_GRAM_BLOCK) {
         int is_bad = 0;
         for (int f = 0; f < nf; ++f) {
-          is_bad |= isnan(x_stage[r * row_stride + f]) ? 1 : 0;
+          is_bad |= !isfinite(x_stage[r * row_stride + f]) ? 1 : 0;
         }
         bad[r] = is_bad;
         if (e_base == 0) {
@@ -1384,7 +1384,7 @@ __global__ void LinearAddScoreKernel(
   for (int k = 0; k < nc; ++k) {
     const int col = leaf_coeff_col[off + k];
     const float val = raw_data[static_cast<size_t>(col) * num_data_stride + i];
-    if (isnan(val)) {
+    if (!isfinite(val)) {
       nan_found = true;
       break;
     }
