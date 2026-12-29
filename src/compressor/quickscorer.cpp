@@ -1549,7 +1549,7 @@ void QuickScorerModel::PredictFloat32Features(const float* data,
     }
   };
 
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   const int64_t active_trees =
       std::max<int64_t>(1, static_cast<int64_t>(stats_.num_single_word_trees) +
                                static_cast<int64_t>(stats_.num_wide_trees));
@@ -1800,7 +1800,7 @@ void QuickScorerModel::PredictFloat64(const double* data,
   const int64_t chunk = std::min(num_rows, std::max<int64_t>(1024, max_chunk & ~int64_t{7}));
   const std::unique_ptr<float[]> rounded(new float[static_cast<size_t>(chunk * stride)]);
   std::vector<uint8_t> row_ok(static_cast<size_t>(chunk));
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   for (int64_t begin = 0; begin < num_rows; begin += chunk) {
     const int64_t n = std::min(chunk, num_rows - begin);
     const double* rows = data + begin * stride;
@@ -1865,7 +1865,7 @@ void QuickScorerModel::PredictFloat64Scalar(const double* data,
     }
   };
 
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   const int64_t active_trees =
       std::max<int64_t>(1, static_cast<int64_t>(stats_.num_single_word_trees) +
                                static_cast<int64_t>(stats_.num_wide_trees));

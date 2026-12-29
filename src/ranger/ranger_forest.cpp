@@ -1055,7 +1055,7 @@ std::shared_ptr<const RangerPredictCache> BuildPredictCache(const RangerForestMo
     }
   }
 
-  const int32_t n_thr = std::max(1, std::min(T, (num_threads > 0) ? num_threads : OMP_NUM_THREADS()));
+  const int32_t n_thr = std::max(1, std::min(T, OMP_RESOLVE_THREADS(num_threads)));
   if (n_thr > 1 && T > 1) {
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(n_thr) schedule(dynamic, 1)
@@ -1460,7 +1460,7 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
   const bool is_reg = (params.task_type == kRangerTaskRegression);
   const bool is_prob = (params.task_type == kRangerTaskProbability);
   const int32_t out_dim = is_reg ? 1 : C;
-  const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = OMP_RESOLVE_THREADS(params.num_threads);
 
   const bool use_raw = (params.split_rule == kRangerSplitGeurts || params.sklearn_rules != 0);
   // Build compact prediction cache only when raw traversal is actually used (avoid unused host work for binned OOB).
@@ -2600,7 +2600,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& inpu
   const int32_t P = input.n_features;
   const int32_t T = std::max(1, params.num_trees);
   const int32_t C = (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
-  const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = OMP_RESOLVE_THREADS(params.num_threads);
   const int32_t mtry = (params.mtry > 0) ? params.mtry : std::max<int32_t>(1, static_cast<int32_t>(std::sqrt(static_cast<double>(P))));
   const bool air_mode = (params.importance_mode == kRangerImpImpurityCorrected);
 
@@ -2730,7 +2730,7 @@ void RangerForestModel::Predict(const float* x, int32_t n_test, int32_t se_mode,
   }
 #endif
 
-  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_thr = OMP_RESOLVE_THREADS(num_threads);
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
   const double inv_t = 1.0 / static_cast<double>(T);
   const size_t stride = static_cast<size_t>(n_features);
@@ -3000,7 +3000,7 @@ void RangerForestModel::PredictTerminalNodes(const float* x, int32_t n_test, int
   }
 #endif
   const int32_t T = static_cast<int32_t>(trees.size());
-  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_thr = OMP_RESOLVE_THREADS(num_threads);
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
   const int32_t eff_thr = std::max(1, std::min(n_thr, n_test));
   (void)eff_thr;
@@ -3128,7 +3128,7 @@ void RangerForestModel::PredictQuantiles(const float* x, int32_t n_test,
   }
 #endif
 
-  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_thr = OMP_RESOLVE_THREADS(num_threads);
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
   const int32_t eff_thr = std::max(1, std::min(n_thr, n_test));
   (void)eff_thr;

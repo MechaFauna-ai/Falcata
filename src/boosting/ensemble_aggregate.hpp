@@ -35,11 +35,7 @@ inline double StableSigmoid(double x) {
 }
 
 inline int ResolveNumThreads(int num_threads) {
-  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  const int max_cap = OMP_GET_MAX_NUM_THREADS();
-  if (max_cap > 0 && max_threads > max_cap) {
-    max_threads = max_cap;
-  }
+  int max_threads = OMP_RESOLVE_THREADS(num_threads);
   return std::max(1, max_threads);
 }
 

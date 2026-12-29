@@ -8296,6 +8296,8 @@ FALCATA_C_EXPORT int FLC_NetworkInitWithFunctions(int num_machines,
 /*!
  * \brief Set maximum number of threads used by Falcata routines in this process.
  * \param num_threads maximum number of threads used by Falcata. -1 means defaulting to omp_get_num_threads().
+ *        Note: on POSIX builds using GNU libgomp, a child process forked after OpenMP
+ *        thread-pool initialization stays clamped to 1 thread to prevent deadlocks.
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_SetMaxThreads(int num_threads);

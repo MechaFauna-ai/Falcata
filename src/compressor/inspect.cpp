@@ -188,7 +188,7 @@ void ConvertRawScores(const GBDT& gbdt,
   if (nrow <= 0) {
     return;
   }
-  const int eff_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int eff_threads = OMP_RESOLVE_THREADS(num_threads);
   const bool do_avg = GBDTAccess::AverageOutput(gbdt) && num_iteration > 0;
   const double inv_iter = do_avg ? (1.0 / static_cast<double>(num_iteration)) : 1.0;
   const ObjectiveFunction* obj = GBDTAccess::Objective(gbdt);

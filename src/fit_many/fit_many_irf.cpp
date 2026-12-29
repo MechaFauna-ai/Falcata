@@ -22,9 +22,7 @@ namespace Falcata {
 namespace {
 
 inline int32_t ResolveIRFThreads(int32_t num_threads) {
-  if (num_threads > 0) return num_threads;
-  const int32_t t = OMP_NUM_THREADS();
-  return t > 0 ? t : 1;
+  return OMP_RESOLVE_THREADS(num_threads);
 }
 
 inline uint64_t SplitMix64Next(uint64_t* state) {

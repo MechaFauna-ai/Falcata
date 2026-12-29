@@ -1690,7 +1690,7 @@ void FitNeuralTabularCV(const float* X_num,
     }
   }
 
-  const int nthreads = (cfg.num_threads > 0) ? cfg.num_threads : std::max(1, OMP_NUM_THREADS());
+  const int nthreads = OMP_RESOLVE_THREADS(cfg.num_threads);
   auto model = std::make_unique<NeuralTabularModelData>();
   model->task = cfg.task;
   model->num_classes = c_out;
@@ -1924,7 +1924,7 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
   if (n_cat > 0) CHECK_NOTNULL(X_cat);
   CHECK_NOTNULL(out_preds);
 
-  const int nthreads = (num_threads > 0) ? num_threads : std::max(1, OMP_NUM_THREADS());
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   const size_t F = model.folds.size();
   const double inv_F = 1.0 / static_cast<double>(F);
   std::vector<double> avg_prob(static_cast<size_t>(required_len), 0.0);

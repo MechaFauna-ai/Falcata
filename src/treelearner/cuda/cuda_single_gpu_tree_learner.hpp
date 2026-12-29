@@ -2058,8 +2058,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<ExactSumDigit> cuda_refit_exact_buffer_;
   mutable CUDAVector<unsigned int> cuda_refit_nonfin_buffer_;
   mutable data_size_t refit_num_data_ = 0;
-  uint32_t* cuda_bitset_;
-  size_t cuda_bitset_len_;
+  CUDAVector<uint32_t> cuda_bitset_;
+  size_t cuda_bitset_len_ = 0;
   /*! \brief level-batched categorical bitset construction: per-split slab
    *  strides (words) + device staging; ONE kernel + ONE length readback per
    *  level replaces the per-split 4-kernel/2-sync construction swarm */
@@ -2078,11 +2078,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  the journal record slot) of the level's c-th categorical split (CUDADeviceLevelCatConfig::{split_index,record_index}) */
   CUDAVector<int> cuda_device_tree_cat_split_index_;
   CUDAVector<int> cuda_device_tree_cat_record_index_;
-  uint32_t* cuda_bitset_inner_;
-  size_t cuda_bitset_inner_len_;
-  size_t* cuda_block_bitset_len_buffer_;
-  int* cuda_categorical_bin_to_value_;
-  int* cuda_categorical_bin_offsets_;
+  CUDAVector<uint32_t> cuda_bitset_inner_;
+  size_t cuda_bitset_inner_len_ = 0;
+  CUDAVector<size_t> cuda_block_bitset_len_buffer_;
+  CUDAVector<int> cuda_categorical_bin_to_value_;
+  CUDAVector<int> cuda_categorical_bin_offsets_;
 
   /*! \brief gradients on CUDA */
   CUDAVector<score_t> cuda_gradients_;

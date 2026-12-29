@@ -89,9 +89,10 @@ class MultiValBinWrapper {
           : multi_val_bin_.get();
     if (cur_multi_val_bin != nullptr) {
       global_timer.Start("Dataset::sparse_bin_histogram");
+      const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
       n_data_block_ = 1;
       data_block_size_ = num_data;
-      Threading::BlockInfo<data_size_t>(num_threads_, num_data, min_block_size_,
+      Threading::BlockInfo<data_size_t>(eff_threads, num_data, min_block_size_,
                                         &n_data_block_, &data_block_size_);
       if (n_data_block_ > 1 && data_block_size_ > 0) {
         const int64_t needed_blocks =
@@ -144,7 +145,7 @@ class MultiValBinWrapper {
       const int64_t merge_work_threads =
           (static_cast<int64_t>(num_bin_) * merge_passes + 16383) / 16384;
       const int max_merge_threads = static_cast<int>(
-          std::min<int64_t>(num_threads_, std::max<int64_t>(n_data_block_, merge_work_threads)));
+          std::min<int64_t>(eff_threads, std::max<int64_t>(n_data_block_, merge_work_threads)));
       int n_bin_block = 1;
       int bin_block_size = num_bin_;
       Threading::BlockInfo<data_size_t>(max_merge_threads, num_bin_, 256, &n_bin_block,
@@ -161,7 +162,7 @@ class MultiValBinWrapper {
       const int move_cnt = static_cast<int>(hist_move_src_.size());
 
       OMP_INIT_EX();
-      #pragma omp parallel num_threads(num_threads_)
+      #pragma omp parallel num_threads(eff_threads)
       {
         #pragma omp for schedule(static, 1)
         for (int block_id = 0; block_id < n_data_block_; ++block_id) {

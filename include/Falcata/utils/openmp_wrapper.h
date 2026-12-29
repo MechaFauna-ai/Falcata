@@ -57,14 +57,28 @@ FALCATA_EXTERN_C int OMP_GET_DEFAULT_NUM_THREADS();
 /*
     Push/pop a scoped thread-count override on the calling thread.
     OMP_PUSH_SCOPED_NUM_THREADS resolves and pins the effective thread count
-    (including FLC_SetMaxThreads()) once on entry so concurrent cap updates
-    cannot change buffer-sizing vs parallel-region counts mid-call.
+    (including FLC_SetMaxThreads() and any post-fork 1-thread cap) once on entry
+    so concurrent cap updates cannot change buffer-sizing vs parallel-region
+    counts mid-call.
     OMP_PUSH_SCOPED_PIN_CURRENT pins the current effective count only if no
     pinned scope is already active on the calling thread.
 */
 FALCATA_EXTERN_C void OMP_PUSH_SCOPED_NUM_THREADS(int num_threads, int* prev_default, int* prev_pinned);
 FALCATA_EXTERN_C void OMP_PUSH_SCOPED_PIN_CURRENT(int* prev_default, int* prev_pinned);
 FALCATA_EXTERN_C void OMP_POP_SCOPED_NUM_THREADS(int prev_default, int prev_pinned);
+
+/*
+    Clamp a positive thread count by FLC_SetMaxThreads() and enforce the
+    post-fork 1-thread cap on GNU libgomp. Also marks multi-threaded OpenMP
+    usage when the clamped count exceeds 1.
+*/
+FALCATA_EXTERN_C int OMP_CLAMP_THREADS(int num_threads);
+
+/*
+    Resolve a requested thread count (<= 0 falls back to OMP_NUM_THREADS()),
+    clamping by FLC_SetMaxThreads() and enforcing the post-fork 1-thread cap.
+*/
+FALCATA_EXTERN_C int OMP_RESOLVE_THREADS(int requested_threads);
 
 class ThreadExceptionHelper {
  public:
@@ -150,6 +164,8 @@ class ThreadExceptionHelper {
   inline void OMP_POP_SCOPED_NUM_THREADS(int, int) __GOMP_NOTHROW {}
   inline int omp_get_thread_num() __GOMP_NOTHROW {return 0;}
   inline int OMP_NUM_THREADS() __GOMP_NOTHROW { return 1; }
+  inline int OMP_CLAMP_THREADS(int) __GOMP_NOTHROW { return 1; }
+  inline int OMP_RESOLVE_THREADS(int) __GOMP_NOTHROW { return 1; }
 #ifdef __cplusplus
 }  // extern "C"
 #endif
