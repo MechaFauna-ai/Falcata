@@ -62,7 +62,7 @@ Booster::Booster(const Dataset* train_data,
   auto param = Config::Str2Map(parameters);
   config_.Set(param);
   CheckDistributedLinearTree();
-  OMP_SET_NUM_THREADS(config_.num_threads);
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   // create boosting
   if (config_.input_model.size() > 0) {
     Log::Warning("Continued train from model is not supported for c_api,\n"
@@ -111,6 +111,7 @@ Booster::Booster(const Dataset* train_data,
 
 void Booster::MergeFrom(const Booster* other) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   if (other->boosting_->IsComposite()) {
     Log::Fatal("Cannot merge a composite model into a Booster or continue training from it");
@@ -167,6 +168,7 @@ void Booster::KeepRejected(std::unique_ptr<ObjectiveFunction> objective, std::ve
 void Booster::ResetTrainingData(const Dataset* train_data) {
   if (train_data != train_data_) {
     UNIQUE_LOCK(mutex_)
+    const ScopedOmpNumThreads omp_guard(config_.num_threads);
     InvalidateDevicePredictor();
     RequireTrainData("reset its training data");
     // a subset of the extended training Dataset has the same bin mappers as that Dataset, so GBDT would accept
@@ -563,7 +565,7 @@ void Booster::ResetConfig(const char* parameters) {
       }
       config_.Set(param);
     }
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const ScopedOmpNumThreads omp_guard(config_.num_threads);
 
     if (rebuild_boosting_for_ordinal) {
       vector_leaf_cpu::CheckObliviousHessians(&config_, train_data_->metadata());
@@ -742,7 +744,7 @@ void Booster::ResetConfig(const char* parameters) {
     config_ = previous_config;
     ordinal_thresholds_auto_ = prev_ordinal_thresholds_auto;
     ordinal_requested_sketch_outputs_ = prev_ordinal_requested_sketch_outputs;
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const ScopedOmpNumThreads restore_omp_guard(config_.num_threads);
     if (swapped_objective_or_metrics && train_data_ != nullptr) {
       // Restore previous objective and metrics back onto boosting_ before releasing the failed ones.
       ObjectiveFunction* restore_obj = swapped_objective ? prev_objective.get() : objective_fun_.get();
@@ -775,6 +777,7 @@ void Booster::ResetConfig(const char* parameters) {
 
 void Booster::AddValidData(const Dataset* valid_data) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   RequireTrainData("add validation data");
   CheckTrainDataUnchanged();
   // register the validation set only after GBDT accepted it: a rejected one (other bin mappers, ...) used to stay
@@ -789,12 +792,14 @@ void Booster::AddValidData(const Dataset* valid_data) {
 
 std::vector<double> Booster::GetEvalAt(int data_idx) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   RebuildObjectiveIfTrainFieldsChanged();
   return boosting_->GetEvalAt(data_idx);
 }
 
 bool Booster::TrainOneIter() {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   RequireTrainData("train");
   CheckDistributedLinearTree();
@@ -827,6 +832,7 @@ void Booster::TrainManyIters(int num_iters,
   CHECK_GE(num_iters, 0);
   if (num_iters > 0) {
     UNIQUE_LOCK(mutex_)
+    const ScopedOmpNumThreads omp_guard(config_.num_threads);
     InvalidateDevicePredictor();
     RequireTrainData("train");
     CheckDistributedLinearTree();
@@ -1023,6 +1029,7 @@ void Booster::TrainManyItersWithEval(
 
   if (num_iters > 0) {
     UNIQUE_LOCK(mutex_)
+    const ScopedOmpNumThreads omp_guard(config_.num_threads);
     InvalidateDevicePredictor();
     RequireTrainData("train");
     CheckDistributedLinearTree();
@@ -1293,8 +1300,10 @@ void Booster::TrainCVManyItersWithEval(
     const int global_iter = init_iteration + step;
 
     for (int f = 0; f < num_folds; ++f) {
-      boosters[static_cast<size_t>(f)]->CheckDistributedLinearTree();
-      boosters[static_cast<size_t>(f)]->boosting_->TrainOneIter(nullptr, nullptr);
+      Booster* b = boosters[static_cast<size_t>(f)];
+      const ScopedOmpNumThreads fold_omp_guard(b->config_.num_threads);
+      b->CheckDistributedLinearTree();
+      b->boosting_->TrainOneIter(nullptr, nullptr);
     }
     ++completed_iters;
 
@@ -1314,7 +1323,9 @@ void Booster::TrainCVManyItersWithEval(
     }
 
     for (int f = 0; f < num_folds; ++f) {
-      auto* boosting = boosters[static_cast<size_t>(f)]->boosting_.get();
+      Booster* b = boosters[static_cast<size_t>(f)];
+      const ScopedOmpNumThreads fold_omp_guard(b->config_.num_threads);
+      auto* boosting = b->boosting_.get();
       int slot_offset = 0;
       for (int d = 0; d < num_eval_datasets; ++d) {
         auto scores = boosting->GetEvalAt(eval_data_indices[d]);
@@ -1388,6 +1399,7 @@ void Booster::TrainCVManyItersWithEval(
 
 void Booster::Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   CheckTrainDataUnchanged();
   if (config_.objective == std::string("ordinal_cdf")) {
@@ -1454,13 +1466,19 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
   std::unique_ptr<RefitLeaves> leaves;
   const LabelRestorer restore_label(train_data);
   for (int32_t t = 0; t < num_targets; ++t) {
-    train_data->SetFloatField("label", targets + static_cast<size_t>(t) * static_cast<size_t>(nrow), nrow);
+    {
+      const ScopedOmpNumThreads label_omp_guard(train_data->num_threads());
+      train_data->SetFloatField("label", targets + static_cast<size_t>(t) * static_cast<size_t>(nrow), nrow);
+    }
     Booster booster(train_data, parameters, this);  // continues this model, so it keeps ordinal_cdf's thresholds
     if (leaves == nullptr) {
       leaves.reset(new RefitLeaves(get_leaves()));
     }
-    booster.boosting_->RefitTreeShared(leaves.get());
-    booster.RefitObjectiveState();
+    {
+      const ScopedOmpNumThreads refit_omp_guard(booster.config_.num_threads);
+      booster.boosting_->RefitTreeShared(leaves.get());
+      booster.RefitObjectiveState();
+    }
     // drop the training state: it refers to train_data, whose label belongs to one target only
     refitted.push_back(booster.Clone(0, -1));
   }
@@ -1469,6 +1487,7 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
 
 bool Booster::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   RequireTrainData("train");
   CheckDistributedLinearTree();
@@ -1567,6 +1586,7 @@ void Booster::RequireTrainData(const char* operation) const {
 
 void Booster::RollbackOneIter() {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   boosting_->RollbackOneIter();
   // a rollback alone keeps ordinal_cdf's old bin means, a round trained after it drops them
@@ -1575,6 +1595,7 @@ void Booster::RollbackOneIter() {
 
 void Booster::RollbackToIteration(int target_iteration) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   InvalidateDevicePredictor();
   boosting_->RollbackToIteration(target_iteration);
   ordinal_old_means_num_models_ = std::min(ordinal_old_means_num_models_, boosting_->NumberOfTotalModel());
@@ -1586,6 +1607,8 @@ bool Booster::NeedsPrefixRollback(int target_iteration) const {
 }
 
 void Booster::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) const {
+  SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   if (data_idx == 0) {
     RequireTrainData("get the training scores");
   }
@@ -1593,6 +1616,7 @@ void Booster::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) c
 }
 
 int64_t Booster::GetNumPredictAt(int data_idx) const {
+  SHARED_LOCK(mutex_)
   if (data_idx == 0) {
     RequireTrainData("get the training scores");
   }
@@ -1601,6 +1625,7 @@ int64_t Booster::GetNumPredictAt(int data_idx) const {
 
 void Booster::SaveModelToFile(int start_iteration, int num_iteration, int feature_importance_type, const char* filename) const {
   SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   boosting_->SaveModelToFile(start_iteration, num_iteration, feature_importance_type, filename);
 }
 
@@ -1626,6 +1651,7 @@ void Booster::LoadModelFromString(const char* model_str) {
 std::string Booster::SaveModelToString(int start_iteration, int num_iteration,
                               int feature_importance_type) const {
   SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   return boosting_->SaveModelToString(start_iteration,
                                       num_iteration, feature_importance_type);
 }
@@ -1635,6 +1661,7 @@ std::string Booster::SaveModelToBinary(int start_iteration, int num_iteration,
                               bool with_diagnostics, bool f32_leaves,
                               int compress_level) const {
   SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   return boosting_->SaveModelToBinary(start_iteration, num_iteration,
                                       feature_importance_type, with_stats,
                                       with_diagnostics, f32_leaves,
@@ -1700,6 +1727,7 @@ void Booster::LoadModelFromCatBoostJson(const char* buffer, size_t len,
 std::string Booster::DumpModel(int start_iteration, int num_iteration,
                       int feature_importance_type) const {
   SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   return boosting_->DumpModel(start_iteration, num_iteration,
                               feature_importance_type);
 }
@@ -1728,6 +1756,7 @@ void Booster::TreesToDataFrame(int start_iteration,
                       const TreeDataFrameBuffers& bufs,
                       uint32_t* out_flags) const {
   SHARED_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   boosting_->TreesToDataFrame(start_iteration, num_iteration,
                               num_nodes, node_index_buf_len, cat_threshold_buf_len,
                               bufs, out_flags);
@@ -2058,6 +2087,7 @@ int FLC_BoosterResetParameter(BoosterHandle handle, const char* parameters) {
 
 void Booster::SetRowMult(const uint8_t* row_mult, int32_t num_data) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   boosting_->SetRowMult(row_mult, static_cast<data_size_t>(num_data));
   has_row_mult_ = (row_mult != nullptr);
 }
@@ -2071,6 +2101,7 @@ int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t
 
 void Booster::SetFeatureViews(const std::vector<const Dataset*>& views) {
   UNIQUE_LOCK(mutex_)
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
   boosting_->SetFeatureViews(views);
   feature_views_ = views;
 }
@@ -2235,7 +2266,6 @@ int FLC_BoosterRefitManyForMat(BoosterHandle handle,
   Config refit_config;
   refit_config.Set(Config::Str2Map(parameters));
   const Config predict_config = Config::ForPrediction(predict_parameters);
-  OMP_SET_NUM_THREADS(predict_config.num_threads);
   // a snapshot: the leaves and the refits must see the same trees if another thread trains the source meanwhile
   const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
   if (nrow != p_train_data->num_data()) {
@@ -2244,6 +2274,7 @@ int FLC_BoosterRefitManyForMat(BoosterHandle handle,
   auto refitted = source->RefitMany(
       p_train_data, parameters,
       [&]() {
+        const Falcata::ScopedOmpNumThreads predict_omp_guard(predict_config.num_threads);
         return source->PredictRefitLeaves(data, data_type, nrow, ncol, is_row_major, predict_config, refit_config);
       },
       targets, num_targets);
@@ -3380,16 +3411,12 @@ int FLC_NetworkInitWithFunctions(int num_machines, int rank,
 
 int FLC_SetMaxThreads(int num_threads) {
   API_BEGIN();
-  if (num_threads <= 0) {
-    FLC_MAX_NUM_THREADS = -1;
-  } else {
-    FLC_MAX_NUM_THREADS = num_threads;
-  }
+  OMP_SET_MAX_NUM_THREADS(num_threads);
   API_END();
 }
 
 int FLC_GetMaxThreads(int* out) {
   API_BEGIN();
-  *out = FLC_MAX_NUM_THREADS;
+  *out = OMP_GET_MAX_NUM_THREADS();
   API_END();
 }

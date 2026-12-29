@@ -1204,8 +1204,16 @@ int FLC_EnsembleTrainCUDAEx3(
     }
   }
   const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
+  const std::string base_param_str = (base_parameters != nullptr) ? std::string(base_parameters) : std::string();
+  Config base_cfg;
+  if (!base_param_str.empty()) {
+    auto base_map = Config::Str2Map(base_param_str.c_str());
+    Falcata::ParameterAlias::KeyAliasTransform(&base_map);
+    base_cfg.Set(base_map);
+  }
+  const Falcata::ScopedOmpNumThreads omp_guard(base_cfg.num_threads);
   EnsembleTrainResult res = CUDAEnsembleTrainer::TrainMultiGPU(
-      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      ds, base_param_str,
       specs, fold_ids, base_row_mult, shared_feature_sampling != 0, base_row_mult_exempt_fold,
       num_iterations, early_stopping_rounds,
       static_cast<EnsembleEarlyStoppingMode>(early_stopping_mode),

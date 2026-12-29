@@ -1659,6 +1659,10 @@ class Dataset {
   /*! \brief Get the maximum number of OpenMP threads to allocate for. */
   inline int omp_max_threads() const { return omp_max_threads_; }
 
+  /*! \brief Configured OpenMP thread budget for follow-up operations on this Dataset (0 = default). */
+  inline int num_threads() const { return num_threads_; }
+  inline void set_num_threads(int num_threads) { num_threads_ = num_threads; }
+
   /*! \brief Set whether the Dataset is finished automatically when last row is pushed or with a manual
    *         MarkFinished API call.  Set to true for thread-safe streaming and/or if will be coalesced later.
    *         FinishLoad should not be called on any Dataset that will be coalesced.
@@ -1900,6 +1904,7 @@ class Dataset {
   std::vector<std::vector<double>> raw_data_double_;
   bool wait_for_manual_finish_ = false;
   int omp_max_threads_ = -1;
+  int num_threads_ = 0;
   /*! \brief External threads registered by InitStreaming; 0 when the Dataset was not initialized for streaming */
   int streaming_num_threads_ = 0;
   /*! \brief Incremented by every Set*Field call (label, weight, group, ...), see field_version() */

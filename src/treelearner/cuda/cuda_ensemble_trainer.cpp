@@ -4360,10 +4360,14 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (ob_workers <= 1) {
           run_ob_worker(0);
         } else {
+          const int saved_omp_threads = OMP_NUM_THREADS();
           std::vector<std::thread> workers;
           workers.reserve(static_cast<size_t>(ob_workers - 1));
           for (int w = 1; w < ob_workers; ++w) {
-            workers.emplace_back(run_ob_worker, w);
+            workers.emplace_back([&, w, saved_omp_threads]() {
+              const ScopedOmpNumThreads omp_guard(saved_omp_threads);
+              run_ob_worker(w);
+            });
           }
           run_ob_worker(0);
           for (auto& th : workers) {
@@ -5482,6 +5486,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   std::exception_ptr first_any_error;
   const LogLevel saved_log_level = Log::CurrentLevel();
   const Log::Callback saved_log_cb = Log::CurrentCallBack();
+  const int saved_omp_threads = OMP_NUM_THREADS();
 
   std::vector<std::thread> workers;
   workers.reserve(static_cast<size_t>(G));
@@ -5504,6 +5509,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
     workers.emplace_back([&, g]() {
       Log::ResetLogLevel(saved_log_level);
       Log::ResetCallBack(saved_log_cb);
+      const ScopedOmpNumThreads omp_guard(saved_omp_threads);
       try {
         const int dev = gpu_ids[static_cast<size_t>(g)];
         SetCUDADevice(dev, __FILE__, __LINE__);

@@ -198,6 +198,16 @@ int FalcataPlan::ReadZeroCopyCols() {
   return Mutable().zerocopy_cols;
 }
 
+bool FalcataPlan::ReadEFBPrecheck() {
+  std::lock_guard<std::mutex> lock(GlobalPlanMutex());
+  return Mutable().efb_precheck;
+}
+
+int FalcataPlan::ReadPinBins() {
+  std::lock_guard<std::mutex> lock(GlobalPlanMutex());
+  return Mutable().pin_bins;
+}
+
 void FalcataPlan::ResolveFromConfig(const Config& config) {
   bool overridden = false;
   const FalcataPlan plan = FromConfig(config, &overridden);

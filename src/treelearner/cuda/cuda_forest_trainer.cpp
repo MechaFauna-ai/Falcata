@@ -327,10 +327,14 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     grow(0);
     solo->SetForestSoloTree(false);
   } else {
+    const int saved_omp_threads = OMP_NUM_THREADS();
     std::vector<std::thread> threads;
     threads.reserve(num_jobs - 1);
     for (int k = 1; k < num_jobs; ++k) {
-      threads.emplace_back(grow, k);
+      threads.emplace_back([&, k, saved_omp_threads]() {
+        const ScopedOmpNumThreads omp_guard(saved_omp_threads);
+        grow(k);
+      });
     }
     grow(0);
     for (std::thread& thread : threads) {

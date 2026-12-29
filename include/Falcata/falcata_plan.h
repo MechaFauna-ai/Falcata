@@ -1281,6 +1281,10 @@ struct FalcataPlan {
   FALCATA_EXPORT static bool ReadUnifiedMemory();
   /*! \brief Thread-safe read of the process-global zerocopy_cols policy synchronized with ResolveFromConfig(). */
   FALCATA_EXPORT static int ReadZeroCopyCols();
+  /*! \brief Thread-safe read of the process-global efb_precheck flag synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static bool ReadEFBPrecheck();
+  /*! \brief Thread-safe read of the process-global pin_bins policy synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static int ReadPinBins();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from

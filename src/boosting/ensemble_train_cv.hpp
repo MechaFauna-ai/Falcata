@@ -212,6 +212,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   ParameterAlias::KeyAliasTransform(&base_map);
   Config base_config;
   base_config.Set(base_map);
+  const ScopedOmpNumThreads base_omp_guard(base_config.num_threads);
   const int num_classes = std::max(1, base_config.num_class);
   if (use_nested_ctr && num_classes > EmbeddedCatCTRPool::kMaxTargets) {
     Log::Fatal("FLC_EnsembleTrainFoldMembersEx: nested CatCTR supports num_class in [1, %d], got %d",
