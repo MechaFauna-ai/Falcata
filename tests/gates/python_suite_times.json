@@ -15,7 +15,6 @@
     "tests/python_package_test/test_collection_no_cuda.py": 2,
     "tests/python_package_test/test_collection_order.py": 4,
     "tests/python_package_test/test_colmajor_fill.py": 21,
-    "tests/python_package_test/test_compact_fill.py": 35,
     "tests/python_package_test/test_composite_boosting.py": 3,
     "tests/python_package_test/test_compressor_add.py": 3,
     "tests/python_package_test/test_compressor_auto.py": 8,
