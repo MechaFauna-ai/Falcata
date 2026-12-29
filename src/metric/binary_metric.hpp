@@ -459,20 +459,18 @@ inline double EvalBinaryRankingMetricFallback(
   return acc.Finalize(sum_weights);
 }
 
-// The team Common::ParallelSort uses for num_data rows: one thread per chunk of at
-// least 1,024 rows, at most OMP_NUM_THREADS(). The radix sort asks for the same team
-// as the comparison sort it replaces, so libgomp's thread pool goes through the same
-// changes as before: a different num_threads() would make libgomp retire or re-create
-// pool threads where the comparison sort does not.
+// Team size for the parallel radix sort: either the full OMP_NUM_THREADS()
+// team (once each thread gets at least 1,024 rows) or 1 (serial). Never asks
+// OpenMP for a shrunk team, avoiding libgomp pool teardown/clone3() churn
+// between regions (#752) and avoiding barrier wakeups when underfilled.
 inline int ComparisonSortTeamSize(data_size_t num_data) {
   constexpr int64_t kMinInnerLen = 1024;
   const int64_t max_threads = std::max(1, OMP_NUM_THREADS());
   const int64_t n = num_data;
-  if (n <= kMinInnerLen || max_threads <= 1) {
+  if (max_threads <= 1 || n < max_threads * kMinInnerLen) {
     return 1;
   }
-  const int64_t inner = std::max((n + max_threads - 1) / max_threads, kMinInnerLen);
-  return static_cast<int>((n + inner - 1) / inner);
+  return static_cast<int>(max_threads);
 }
 
 template <typename Accumulator>
