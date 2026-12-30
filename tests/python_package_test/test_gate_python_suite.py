@@ -460,6 +460,8 @@ def test_stop_signals_all_groups_within_shared_deadline(tmp_path):
 
 def test_stop_skips_cleanly_ended_groups(monkeypatch):
     shown = []
+    sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    before = {s: signal.getsignal(s) for s in sigs}
 
     class StubGroup:
         def __init__(self, name, seconds, ended):
@@ -470,15 +472,6 @@ def test_stop_skips_cleanly_ended_groups(monkeypatch):
         def show(self):
             shown.append(self.name)
 
-    groups = runner.Groups()
-    groups.extend(
-        [
-            StubGroup("running", None, True),
-            StubGroup("stuck", 14, False),
-            StubGroup("done", 10, True),
-            StubGroup("zero", 0, True),
-        ]
-    )
     recorded = {}
 
     def fake_end_sessions(target, timeout=runner.END_SECONDS):
@@ -488,9 +481,20 @@ def test_stop_skips_cleanly_ended_groups(monkeypatch):
     monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
     monkeypatch.setattr(runner, "end_sessions", fake_end_sessions)
 
+    groups = runner.Groups()
+    groups.extend(
+        [
+            StubGroup("running", None, True),
+            StubGroup("stuck", 14, False),
+            StubGroup("done", 10, True),
+            StubGroup("zero", 0, True),
+        ]
+    )
+
     with pytest.raises(SystemExit) as exc:
         groups.stop(signal.SIGTERM, None)
 
     assert exc.value.code == 128 + signal.SIGTERM
     assert recorded == {"names": ["running", "stuck"], "timeout": runner.STOP_SECONDS}
     assert shown == ["running", "stuck", "done", "zero"]
+    assert {s: signal.getsignal(s) for s in sigs} == before
