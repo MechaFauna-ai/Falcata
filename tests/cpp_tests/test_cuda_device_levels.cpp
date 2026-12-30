@@ -18,11 +18,8 @@
 #include <Falcata/utils/json11.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <random>
@@ -42,7 +39,9 @@ namespace {
 #ifdef USE_CUDA
 
 using json11_internal_lightgbm::Json;
+using train_harness::BitData;
 using train_harness::Booster;
+using train_harness::TempFile;
 using train_harness::Data;
 using train_harness::Dataset;
 using train_harness::ScopedSwitch;
@@ -68,22 +67,6 @@ class DeviceLevelsOnCard : public testing::Test {
       GTEST_SKIP() << "no CUDA device is visible";
     }
   }
-};
-
-struct TempFile {
-  std::string path;
-  TempFile(const std::string& name, const std::string& contents) {
-    static std::atomic<uint64_t> counter{0};
-    std::random_device rd;
-    std::ostringstream fname;
-    fname << testing::TempDir() << "/" << rd() << "_" << counter.fetch_add(1) << "_" << name;
-    path = fname.str();
-    std::ofstream out(path);
-    out << contents;
-    out.flush();
-    EXPECT_TRUE(out.good()) << "failed to write temp fixture " << path;
-  }
-  ~TempFile() { std::remove(path.c_str()); }
 };
 
 std::string JoinParams(const Params& base, const Params& extra = {}) {
@@ -440,17 +423,7 @@ TEST_F(DeviceLevelsOnCard, ShallowLargeBudget) {
 }
 
 TEST_F(DeviceLevelsOnCard, DeepHostContinuation) {
-  constexpr int32_t kRows = 32768, kCols = 13;
-  Data data{kRows, kCols, std::vector<float>(static_cast<size_t>(kRows) * kCols), {}, std::vector<float>(kRows)};
-  for (int32_t r = 0; r < kRows; ++r) {
-    float s = 0.0f;
-    for (int32_t c = 0; c < kCols; ++c) {
-      const float bit = static_cast<float>((static_cast<uint32_t>(r) >> c) & 1u);
-      data.x[static_cast<size_t>(r) * kCols + c] = bit;
-      s += bit * static_cast<float>(c + 1);
-    }
-    data.y[r] = s;
-  }
+  const Data data = BitData(32768, 13);
   AssertSame(BaseParams("regression", 4095, 12, "fixedpoint", {{"min_data_in_leaf", "2"}, {"quant_bins", "16"}}),
              data, 4);
 }

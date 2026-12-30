@@ -14,8 +14,11 @@
 #include <Falcata/falcata_plan.h>
 #include <Falcata/utils/log.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -63,6 +66,38 @@ inline Data RandomData(int32_t rows, int32_t cols, int values, uint32_t seed, bo
   }
   return data;
 }
+
+/*! \brief Row i holds the low `bits` bits of i; the label weighs bit b with b + 1. */
+inline Data BitData(int32_t rows, int bits) {
+  Data data{rows, bits, std::vector<float>(static_cast<size_t>(rows) * bits), {}, std::vector<float>(rows)};
+  for (int32_t r = 0; r < rows; ++r) {
+    for (int b = 0; b < bits; ++b) {
+      const float bit = static_cast<float>((static_cast<uint32_t>(r) >> b) & 1u);
+      data.x[static_cast<size_t>(r) * bits + b] = bit;
+      data.y[r] += bit * static_cast<float>(b + 1);
+    }
+  }
+  return data;
+}
+
+/*! \brief Writes a unique temporary fixture file under gtest's temp dir and removes it on scope exit. */
+struct TempFile {
+  std::string path;
+  explicit TempFile(const std::string& name, const std::string& contents) {
+    static std::atomic<uint64_t> counter{0};
+    std::random_device rd;
+    std::ostringstream fname;
+    fname << testing::TempDir() << "/" << rd() << "_" << counter.fetch_add(1) << "_" << name;
+    path = fname.str();
+    std::ofstream out(path);
+    out << contents;
+    out.flush();
+    EXPECT_TRUE(out.good()) << "failed to write temp fixture " << path;
+  }
+  ~TempFile() { std::remove(path.c_str()); }
+  TempFile(const TempFile&) = delete;
+  TempFile& operator=(const TempFile&) = delete;
+};
 
 /*! \brief The model text without the line that echoes the plan string, which differs between compared settings. */
 inline std::string WithoutPlanEcho(const std::string& model) {

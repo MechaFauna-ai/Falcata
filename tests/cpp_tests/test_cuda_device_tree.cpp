@@ -39,6 +39,7 @@
 namespace {
 
 using json11_internal_lightgbm::Json;
+using train_harness::BitData;
 using train_harness::Booster;
 using train_harness::Data;
 using train_harness::Dataset;
@@ -89,19 +90,6 @@ void Set(Params* params, const Params& more) {
 
 Data Empty(int32_t rows, int32_t cols) {
   return {rows, cols, std::vector<float>(static_cast<size_t>(rows) * cols), {}, std::vector<float>(rows)};
-}
-
-/*! \brief Row i holds the low `bits` bits of i; the label weighs bit b with b + 1. */
-Data BitData(int32_t rows, int bits) {
-  Data data = Empty(rows, bits);
-  for (int32_t r = 0; r < rows; ++r) {
-    for (int b = 0; b < bits; ++b) {
-      const float bit = static_cast<float>((r >> b) & 1);
-      data.x[static_cast<size_t>(r) * bits + b] = bit;
-      data.y[r] += bit * (b + 1);
-    }
-  }
-  return data;
 }
 
 float At(const Data& data, int32_t row, int32_t col) { return data.x[static_cast<size_t>(row) * data.cols + col]; }
