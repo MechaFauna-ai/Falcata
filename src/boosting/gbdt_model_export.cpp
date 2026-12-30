@@ -50,7 +50,7 @@ namespace ModelExport {
 namespace {
 
 constexpr const char* kProducerName = "Falcata";
-constexpr const char* kProducerVersion = "1.4";
+constexpr const char* kProducerVersion = "1.5";
 constexpr size_t kMaxProtobufBytes = static_cast<size_t>(2147483647u);
 
 std::string JsonQuote(const std::string& s) {
@@ -110,6 +110,30 @@ std::string FormatDoubleStrict(double v, const char* context) {
   return oss.str();
 }
 
+// A split that only separates missing values has the threshold +inf, which JSON cannot hold: write the largest double.
+// Only an input of +inf can tell the two apart.
+std::string FormatThresholdJson(double thr, const char* context) {
+  return FormatDoubleStrict(thr == std::numeric_limits<double>::infinity() ? std::numeric_limits<double>::max() : thr,
+                            context);
+}
+
+// "field <= thr" and "field > thr" in PMML. Every value that is not missing is <= +inf.
+std::string PmmlLessOrEqual(const std::string& fname, double thr) {
+  if (thr == std::numeric_limits<double>::infinity()) {
+    return "<SimplePredicate field=\"" + fname + "\" operator=\"isNotMissing\"/>";
+  }
+  return "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" +
+         FormatDoubleStrict(thr, "PMML threshold") + "\"/>";
+}
+
+std::string PmmlGreaterThan(const std::string& fname, double thr) {
+  if (thr == std::numeric_limits<double>::infinity()) {
+    return "<False/>";
+  }
+  return "<SimplePredicate field=\"" + fname + "\" operator=\"greaterThan\" value=\"" +
+         FormatDoubleStrict(thr, "PMML threshold") + "\"/>";
+}
+
 // Compute the largest float32 <= thr so float32 BRANCH_LEQ matches double(x) <= thr
 // for every float32 input x (avoids upward rounding across a real input value).
 float DoubleToFloatLeqThreshold(double thr) {
@@ -117,7 +141,8 @@ float DoubleToFloatLeqThreshold(double thr) {
     Log::Fatal("ExportOnnx: encountered NaN split threshold.");
   }
   if (thr >= static_cast<double>(std::numeric_limits<float>::max())) {
-    return std::numeric_limits<float>::infinity();
+    // an input of +inf goes left only if the threshold is +inf itself
+    return std::isinf(thr) ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::max();
   }
   if (thr < -static_cast<double>(std::numeric_limits<float>::max())) {
     return -std::numeric_limits<float>::infinity();
@@ -1577,7 +1602,7 @@ struct Exporter {
           } else {
             oss << ",\"node_type\":\"numerical_test_node\""
                 << ",\"comparison_op\":" << JsonQuote(n.cmp_op)
-                << ",\"threshold\":" << FormatDoubleStrict(n.threshold, "Treelite threshold");
+                << ",\"threshold\":" << FormatThresholdJson(n.threshold, "Treelite threshold");
           }
           oss << ",\"left_child\":" << n.cleft
               << ",\"right_child\":" << n.cright;
@@ -2420,9 +2445,9 @@ struct Exporter {
         const auto h = ExtractObliqueHyperplane(tree, node);
         const int32_t ob_idx = obq_map.at(h);
         const std::string fname = XmlEscape(PmmlFieldName(gbdt, num_aug + ob_idx, num_raw, num_aug));
-        const std::string thr = FormatDoubleStrict(tree.threshold_[static_cast<size_t>(node)], "PMML oblique threshold");
-        left_pred = "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + thr + "\"/>";
-        right_pred = "<SimplePredicate field=\"" + fname + "\" operator=\"greaterThan\" value=\"" + thr + "\"/>";
+        const double thr_d = tree.threshold_[static_cast<size_t>(node)];
+        left_pred = PmmlLessOrEqual(fname, thr_d);
+        right_pred = PmmlGreaterThan(fname, thr_d);
       } else {
         const int32_t feat = tree.split_feature_[static_cast<size_t>(node)];
         const int8_t dt = tree.decision_type_[static_cast<size_t>(node)];
@@ -2441,7 +2466,8 @@ struct Exporter {
         } else {
           const std::string fname = XmlEscape(PmmlFieldName(gbdt, feat, num_raw, num_aug));
           const double thr_d = tree.threshold_[static_cast<size_t>(node)];
-          const std::string thr = FormatDoubleStrict(thr_d, "PMML threshold");
+          const std::string leq_pred = PmmlLessOrEqual(fname, thr_d);
+          const std::string gt_pred = PmmlGreaterThan(fname, thr_d);
           const uint8_t mtype = Tree::GetMissingType(dt);
           const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
           const bool nan_left = (mtype == MissingType::NaN || mtype == MissingType::Zero)
@@ -2456,12 +2482,12 @@ struct Exporter {
                           "<SimplePredicate field=\"" + fname + "\" operator=\"lessThan\" value=\"" + neg_eps_s + "\"/>"
                           "<CompoundPredicate booleanOperator=\"and\">"
                           "<SimplePredicate field=\"" + fname + "\" operator=\"greaterThan\" value=\"" + eps_s + "\"/>"
-                          "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + thr + "\"/>"
+                          + leq_pred +
                           "</CompoundPredicate></CompoundPredicate>";
             } else {
               // x <= thr OR (x >= -eps AND x <= +eps) OR isMissing
               left_pred = "<CompoundPredicate booleanOperator=\"or\">"
-                          "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + thr + "\"/>"
+                          + leq_pred +
                           "<CompoundPredicate booleanOperator=\"and\">"
                           "<SimplePredicate field=\"" + fname + "\" operator=\"greaterOrEqual\" value=\"" + neg_eps_s + "\"/>"
                           "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + eps_s + "\"/>"
@@ -2472,14 +2498,14 @@ struct Exporter {
             right_pred = "<True/>";
           } else if (nan_left) {
             left_pred = "<CompoundPredicate booleanOperator=\"or\">"
-                        "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + thr + "\"/>"
+                        + leq_pred +
                         "<SimplePredicate field=\"" + fname + "\" operator=\"isMissing\"/>"
                         "</CompoundPredicate>";
-            right_pred = "<SimplePredicate field=\"" + fname + "\" operator=\"greaterThan\" value=\"" + thr + "\"/>";
+            right_pred = gt_pred;
           } else {
-            left_pred = "<SimplePredicate field=\"" + fname + "\" operator=\"lessOrEqual\" value=\"" + thr + "\"/>";
+            left_pred = leq_pred;
             right_pred = "<CompoundPredicate booleanOperator=\"or\">"
-                         "<SimplePredicate field=\"" + fname + "\" operator=\"greaterThan\" value=\"" + thr + "\"/>"
+                         + gt_pred +
                          "<SimplePredicate field=\"" + fname + "\" operator=\"isMissing\"/>"
                          "</CompoundPredicate>";
           }
@@ -2697,11 +2723,19 @@ struct Exporter {
           } else {
             Log::Fatal("ExportPmml: unsupported FeaturePool interaction op %d.", op);
           }
+          // As in EmbeddedFeaturePool, the feature is missing if an operand or the result is missing or infinite. min and
+          // max alone would skip a missing operand and return the clamp value.
+          const auto is_finite = [](const std::string& x) {
+            return "<Apply function=\"lessOrEqual\"><Apply function=\"abs\">" + x +
+                   "</Apply><Constant dataType=\"double\">1.7976931348623157e+308</Constant></Apply>";
+          };
           oss << "  <DerivedField name=\"" << XmlEscape(PmmlFieldName(gbdt, col_cursor++, num_raw, num_aug))
               << "\" optype=\"continuous\" dataType=\"double\">\n"
-              << "    <Apply function=\"max\"><Constant dataType=\"double\">" << neg_max_abs
+              << "    <Apply function=\"if\"><Apply function=\"and\">" << is_finite("<FieldRef field=\"" + fa + "\"/>")
+              << is_finite("<FieldRef field=\"" + fb + "\"/>") << is_finite(expr) << "</Apply>"
+              << "<Apply function=\"max\"><Constant dataType=\"double\">" << neg_max_abs
               << "</Constant><Apply function=\"min\"><Constant dataType=\"double\">" << max_abs << "</Constant>"
-              << expr << "</Apply></Apply>\n"
+              << expr << "</Apply></Apply></Apply>\n"
               << "  </DerivedField>\n";
         }
         for (int32_t fi = 0; fi < fp.num_freq; ++fi) {

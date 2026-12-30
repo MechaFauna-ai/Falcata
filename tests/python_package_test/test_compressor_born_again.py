@@ -1,6 +1,7 @@
 # coding: utf-8
 """Tests for Born-Again Tree Ensembles lossless compression (Vidal & Schiffer, ICML 2020)."""
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -254,3 +255,43 @@ def test_unknown_compression_method_raises() -> None:
     bst = flc.train({"objective": "regression", "verbosity": -1}, flc.Dataset(X, label=y), num_boost_round=2)
     with pytest.raises(flc.basic.FalcataError, match="Unknown compression method"):
         bst.compress("not-a-real-compressor")
+
+
+def test_born_again_warns_when_max_leaves_makes_the_tree_wrong() -> None:
+    X = np.random.default_rng(3).normal(size=(1000, 4))
+    y = X[:, 0] + np.sin(3 * X[:, 1]) + X[:, 2] * X[:, 3]
+    bst = flc.train({"objective": "regression", "num_leaves": 7, "verbosity": -1}, flc.Dataset(X, y), 5)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        exact = bst.compress("born-again")
+    assert exact.stats.extra["lossless"] is True
+    np.testing.assert_allclose(exact.predict(X), bst.predict(X), atol=1e-6)
+
+    with pytest.warns(UserWarning, match="is not exact"):
+        capped = bst.compress("born-again", max_leaves=8)
+    assert capped.stats.extra["lossless"] is False
+
+
+def test_auto_compression_does_not_use_an_inexact_born_again_tree() -> None:
+    """The auto compressor returned the wrong tree without a word when born-again reached its limit of leaves."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(3000, 12))
+    y = X @ rng.normal(size=12) + np.sin(3 * X[:, 0]) * X[:, 1]
+    bst = flc.train({"num_leaves": 31, "max_depth": 6, "verbosity": -1}, flc.Dataset(X, y), 10)
+    compressed = flc.compress(bst, "auto", goal="interpretability")
+    np.testing.assert_allclose(compressed.predict(X), bst.predict(X), atol=1e-6)
+    assert "no exact single tree" in compressed.plan["reason"]
+
+
+def test_auto_compression_does_not_choose_add_for_a_model_with_pools() -> None:
+    """ADD sees only the trees, so predicting raw rows failed for want of the pool's columns."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(1000, 4))
+    y = (X[:, 0] - X[:, 1] > 0).astype(float)
+    pool = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.0, max_freq_cols=0)
+    X_pool = pool.fit_transform(X, y, numeric_cols=[0, 1, 2, 3], categorical_cols=[])
+    bst = flc.train({"objective": "binary", "num_leaves": 2, "verbosity": -1}, flc.Dataset(X_pool, y), 31)
+    bst.set_feature_pool(pool)
+    compressed = flc.compress(bst, "auto", goal="interpretability", sign_only=True)
+    np.testing.assert_array_equal(compressed.predict(X) > 0.5, bst.predict(X) > 0.5)

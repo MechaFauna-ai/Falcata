@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, Optional, Union
 
 import numpy as np
 
-from ..basic import _LIB, Booster, FalcataError, _safe_call
+from ..basic import _LIB, Booster, FalcataError, _log_warning, _safe_call
 from .base import CompressedModel, CompressorStats, register_compressor
 
 __all__ = [
@@ -154,7 +154,8 @@ def compress_born_again(
     max_dp_states : int, default=500000
         Safety cap on DP memoized states.
     max_leaves : int, default=1000000
-        Safety cap on emitted tree leaves.
+        Safety cap on emitted tree leaves. If it is reached, the tree is no longer exact and can predict
+        something else than the booster: Falcata warns and ``stats.extra["lossless"]`` is ``False``.
     time_limit_s : float, default=30.0
         Wall-clock time limit for DP search in seconds.
     fallback_to_heuristic : bool, default=True
@@ -234,6 +235,11 @@ def compress_born_again(
             "hit_budget": bool(flags & 4),
         },
     )
+    if not stats.extra["lossless"]:
+        _log_warning(
+            f"born-again: construction stopped at max_leaves={max_leaves}, so the compressed tree is not exact and "
+            "can predict something else than the original model. Raise max_leaves, compress a smaller model or use another method."
+        )
     return BornAgainModel(booster=compressed_bst, stats=stats, mode=resolved_mode)
 
 

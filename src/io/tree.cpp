@@ -3207,8 +3207,8 @@ Tree::Tree(const char* str, size_t* used_len) {
     }
     const int n_terms = oblique_boundaries_.back();
     oblique_features_ = CommonC::StringToArrayFast<int>(key_vals["oblique_features"], n_terms);
-    oblique_weights_ = CommonC::StringToArrayFast<double>(key_vals["oblique_weights"], n_terms);
-    oblique_imputes_ = CommonC::StringToArrayFast<double>(key_vals["oblique_imputes"], n_terms);
+    oblique_weights_ = CommonC::StringToArray<double>(key_vals["oblique_weights"], n_terms);
+    oblique_imputes_ = CommonC::StringToArray<double>(key_vals["oblique_imputes"], n_terms);
     RebuildObliqueNodeMap();
   }
 }
