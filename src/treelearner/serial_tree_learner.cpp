@@ -79,6 +79,22 @@ SerialTreeLearner::SerialTreeLearner(const Config* config)
 SerialTreeLearner::~SerialTreeLearner() {
 }
 
+namespace {
+/*! \brief Number of leaves whose histograms fit into histogram_pool_size, at least 2 */
+int MaxCachedHistograms(const Dataset& train_data, const Config& config) {
+  size_t histogram_size = 0;
+  for (int i = 0; i < train_data.num_features(); ++i) {
+    histogram_size += kHistEntrySize * train_data.FeatureNumBin(i);
+  }
+  // data without a usable feature has no histograms
+  if (config.histogram_pool_size <= 0 || histogram_size == 0) {
+    return config.num_leaves;
+  }
+  const double fitting = config.histogram_pool_size * 1024 * 1024 / static_cast<double>(histogram_size);
+  return std::min(config.num_leaves, static_cast<int>(std::max(2.0, std::min<double>(fitting, config.num_leaves))));
+}
+}  // namespace
+
 void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian) {
   train_data_ = train_data;
   full_train_data_ = train_data;
@@ -86,20 +102,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   num_features_ = train_data_->num_features();
   small_node_search_.InvalidateColumns();
   small_node_bins_ok_ = -1;
-  int max_cache_size = 0;
-  // Get the max size of pool
-  if (config_->histogram_pool_size <= 0) {
-    max_cache_size = config_->num_leaves;
-  } else {
-    size_t total_histogram_size = 0;
-    for (int i = 0; i < train_data_->num_features(); ++i) {
-      total_histogram_size += kHistEntrySize * train_data_->FeatureNumBin(i);
-    }
-    max_cache_size = static_cast<int>(config_->histogram_pool_size * 1024 * 1024 / total_histogram_size);
-  }
-  // at least need 2 leaves
-  max_cache_size = std::max(2, max_cache_size);
-  max_cache_size = std::min(max_cache_size, config_->num_leaves);
+  int max_cache_size = MaxCachedHistograms(*train_data_, *config_);
   // In wide p >> n col-wise bynode mode, histograms are built directly for only mtry features per node
   // (no parent subtraction), so 2 pool slots suffice and avoid multi-GB host allocations at p >= 100k.
   if (!IsCUDATreeLearner() && !config_->force_row_wise && !config_->use_quantized_grad &&
@@ -294,20 +297,7 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   if (config_->num_leaves != config->num_leaves || config_->histogram_pool_size != config->histogram_pool_size ||
       pool_too_small) {
     config_ = config;
-    int max_cache_size = 0;
-    // Get the max size of pool
-    if (config->histogram_pool_size <= 0) {
-      max_cache_size = config_->num_leaves;
-    } else {
-      size_t total_histogram_size = 0;
-      for (int i = 0; i < train_data_->num_features(); ++i) {
-        total_histogram_size += kHistEntrySize * train_data_->FeatureNumBin(i);
-      }
-      max_cache_size = static_cast<int>(config_->histogram_pool_size * 1024 * 1024 / total_histogram_size);
-    }
-    // at least need 2 leaves
-    max_cache_size = std::max(2, max_cache_size);
-    max_cache_size = std::min(max_cache_size, config_->num_leaves);
+    const int max_cache_size = MaxCachedHistograms(*train_data_, *config_);
     if (!HostGrowthStateUnused()) {
       histogram_pool_.DynamicChangeSize(train_data_,
       share_state_->num_hist_total_bin(),

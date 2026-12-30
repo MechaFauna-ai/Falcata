@@ -184,3 +184,11 @@ def test_node_wise_feature_weights_keep_the_constraints(method):
         "feature_fraction_bynode": 1.0,
     }
     assert not _breaks_a_constraint(flc.train(params, flc.Dataset(X, y), 20), X, constraints)
+
+
+def test_histogram_pool_size_can_be_reset_without_usable_features():
+    params = {"num_leaves": 7, "device_type": "cpu", "verbosity": -1}
+    booster = flc.Booster(params, flc.Dataset(np.ones((100, 2)), np.arange(100.0)))
+    booster.reset_parameter({"histogram_pool_size": 2})
+    booster.update()
+    np.testing.assert_allclose(booster.predict(np.ones((1, 2))), [49.5])
