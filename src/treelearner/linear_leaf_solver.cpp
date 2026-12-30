@@ -771,8 +771,10 @@ bool PlainLeavesKeepConstant(const Tree* old_tree, double lambda_l1) {
     return false;
   }
   bool seen = false;
+  bool has_slopes = false;
   for (int leaf = 0; leaf < old_tree->num_leaves(); ++leaf) {
     if (!old_tree->LeafFeatures(leaf).empty()) {
+      has_slopes = true;
       continue;
     }
     const double leaf_const = old_tree->LeafConst(leaf);
@@ -781,10 +783,11 @@ bool PlainLeavesKeepConstant(const Tree* old_tree, double lambda_l1) {
     if (std::fabs(leaf_const - leaf_output) > 2e-7 * std::max(std::fabs(leaf_const), std::fabs(leaf_output))) {
       return false;
     }
-    // both rules give 0 for gradients that cancel, but only the constant output is 0 because of an L1 penalty
-    seen = seen || lambda_l1 > 0.0 || std::fabs(leaf_output) > kZeroThreshold;
+    seen = seen || std::fabs(leaf_output) > kZeroThreshold;  // both rules give 0 for gradients that cancel
   }
-  return seen;
+  // Only 0 in all leaves: the gradients cannot cancel in every leaf, the splits would have had no gain. The L1 penalty,
+  // which intercepts do not have, set them to 0.
+  return seen || (lambda_l1 > 0.0 && !has_slopes);
 }
 
 void StoreRefitConstant(Tree* tree, const Tree& old_tree, int leaf,
