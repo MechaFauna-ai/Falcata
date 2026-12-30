@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
@@ -363,7 +364,7 @@ def _pack_set_columns_ctypes(
     return off_arr, tok_arr, voc_arr
 
 
-class CatSetForest:
+class CatSetForest(_SklearnParamsMixin):
     """Native CPU & CUDA Categorical-Set Decision Forest (arXiv:2009.09991).
 
     Trains gradient-boosted trees (``boosting_type="gbdt"``) or random forests
@@ -372,6 +373,9 @@ class CatSetForest:
     two-way Fisher-ordered min-rank 1D histogram reductions and deterministic
     int64 fixed-point accumulation on both CPU and CUDA.
     """
+
+    def _sklearn_estimator_type(self) -> str:
+        return "classifier" if str(self.objective).strip().lower() in ("binary", "multiclass") else "regressor"
 
     def __init__(
         self,

@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import _LIB, _safe_call
 
 __all__ = [
@@ -412,7 +413,7 @@ class _FittedEBMState:
     classes: Optional[np.ndarray]
 
 
-class _BaseEBM:
+class _BaseEBM(_SklearnParamsMixin):
     """Shared implementation for EBMRegressor and EBMClassifier."""
 
     def __init__(
@@ -442,33 +443,49 @@ class _BaseEBM:
         random_state: int = 42,
         n_jobs: int = 0,
     ) -> None:
-        self.max_bins = _validate_int("max_bins", max_bins, 2, 256)
-        self.max_interaction_bins = _validate_int("max_interaction_bins", max_interaction_bins, 2, 32)
-        self.outer_bags = _validate_int("outer_bags", outer_bags, 1, 65535)
-        self.validation_size = _validate_float("validation_size", validation_size, 0.0, 1.0, strict_max=True)
-        self.max_rounds = _validate_int("max_rounds", max_rounds, 0, _INT32_MAX)
-        self.max_interaction_rounds = _validate_int("max_interaction_rounds", max_interaction_rounds, 0, _INT32_MAX)
-        self.early_stopping_rounds = _validate_int(
-            "early_stopping_rounds", early_stopping_rounds, _INT32_MIN, _INT32_MAX
-        )
-        self.learning_rate = _validate_float("learning_rate", learning_rate, 0.0, strict_min=True)
-        ilr = learning_rate if interaction_learning_rate is None else interaction_learning_rate
-        self.interaction_learning_rate = _validate_float("interaction_learning_rate", ilr, 0.0, strict_min=True)
-        self.max_leaves = _validate_int("max_leaves", max_leaves, 2, 256)
-        self.max_interaction_leaves = _validate_int("max_interaction_leaves", max_interaction_leaves, 2, 256)
-        self.min_samples_leaf = _validate_int("min_samples_leaf", min_samples_leaf, 1, _INT32_MAX)
-        self.min_hessian_leaf = _validate_float("min_hessian_leaf", min_hessian_leaf, 0.0)
-        self.l2_reg = _validate_float("l2_reg", l2_reg, 0.0)
+        _validate_int("max_bins", max_bins, 2, 256)
+        _validate_int("max_interaction_bins", max_interaction_bins, 2, 32)
+        _validate_int("outer_bags", outer_bags, 1, 65535)
+        _validate_float("validation_size", validation_size, 0.0, 1.0, strict_max=True)
+        _validate_int("max_rounds", max_rounds, 0, _INT32_MAX)
+        _validate_int("max_interaction_rounds", max_interaction_rounds, 0, _INT32_MAX)
+        _validate_int("early_stopping_rounds", early_stopping_rounds, _INT32_MIN, _INT32_MAX)
+        _validate_float("learning_rate", learning_rate, 0.0, strict_min=True)
+        if interaction_learning_rate is not None:
+            _validate_float("interaction_learning_rate", interaction_learning_rate, 0.0, strict_min=True)
+        _validate_int("max_leaves", max_leaves, 2, 256)
+        _validate_int("max_interaction_leaves", max_interaction_leaves, 2, 256)
+        _validate_int("min_samples_leaf", min_samples_leaf, 1, _INT32_MAX)
+        _validate_float("min_hessian_leaf", min_hessian_leaf, 0.0)
+        _validate_float("l2_reg", l2_reg, 0.0)
+        _resolve_device(device)
+        _validate_int("gpu_device_id", gpu_device_id, 0, _INT32_MAX)
+        _validate_int("random_state", random_state, 0, _UINT64_MAX)
+        _validate_int("n_jobs", n_jobs, _INT32_MIN, _INT32_MAX)
+
+        self.max_bins = max_bins
+        self.max_interaction_bins = max_interaction_bins
+        self.outer_bags = outer_bags
+        self.validation_size = validation_size
+        self.max_rounds = max_rounds
+        self.max_interaction_rounds = max_interaction_rounds
+        self.early_stopping_rounds = early_stopping_rounds
+        self.learning_rate = learning_rate
+        self.interaction_learning_rate = interaction_learning_rate
+        self.max_leaves = max_leaves
+        self.max_interaction_leaves = max_interaction_leaves
+        self.min_samples_leaf = min_samples_leaf
+        self.min_hessian_leaf = min_hessian_leaf
+        self.l2_reg = l2_reg
         self.interactions = interactions
-        self.shuffle_features = bool(shuffle_features)
-        self.purify = bool(purify)
+        self.shuffle_features = shuffle_features
+        self.purify = purify
         self.categorical_features = categorical_features
         self.monotone_constraints = monotone_constraints
-        _resolve_device(device)
         self.device = device
-        self.gpu_device_id = _validate_int("gpu_device_id", gpu_device_id, 0, _INT32_MAX)
-        self.random_state = _validate_int("random_state", random_state, 0, _UINT64_MAX)
-        self.n_jobs = _validate_int("n_jobs", n_jobs, _INT32_MIN, _INT32_MAX)
+        self.gpu_device_id = gpu_device_id
+        self.random_state = random_state
+        self.n_jobs = n_jobs
 
         self._state_lock = threading.Lock()
         self._state: Optional[_FittedEBMState] = None
@@ -663,6 +680,29 @@ class _BaseEBM:
             _encode_classes_for_native(classes)
 
         use_cuda = _resolve_device(self.device)
+        max_bins = _validate_int("max_bins", self.max_bins, 2, 256)
+        max_interaction_bins = _validate_int("max_interaction_bins", self.max_interaction_bins, 2, 32)
+        outer_bags = _validate_int("outer_bags", self.outer_bags, 1, 65535)
+        validation_size = _validate_float("validation_size", self.validation_size, 0.0, 1.0, strict_max=True)
+        max_rounds = _validate_int("max_rounds", self.max_rounds, 0, _INT32_MAX)
+        max_interaction_rounds = _validate_int("max_interaction_rounds", self.max_interaction_rounds, 0, _INT32_MAX)
+        early_stopping_rounds = _validate_int(
+            "early_stopping_rounds", self.early_stopping_rounds, _INT32_MIN, _INT32_MAX
+        )
+        learning_rate = _validate_float("learning_rate", self.learning_rate, 0.0, strict_min=True)
+        interaction_lr = (
+            learning_rate
+            if self.interaction_learning_rate is None
+            else _validate_float("interaction_learning_rate", self.interaction_learning_rate, 0.0, strict_min=True)
+        )
+        max_leaves = _validate_int("max_leaves", self.max_leaves, 2, 256)
+        max_interaction_leaves = _validate_int("max_interaction_leaves", self.max_interaction_leaves, 2, 256)
+        min_samples_leaf = _validate_int("min_samples_leaf", self.min_samples_leaf, 1, _INT32_MAX)
+        min_hessian_leaf = _validate_float("min_hessian_leaf", self.min_hessian_leaf, 0.0)
+        l2_reg = _validate_float("l2_reg", self.l2_reg, 0.0)
+        gpu_device_id = _validate_int("gpu_device_id", self.gpu_device_id, 0, _INT32_MAX)
+        random_state = _validate_int("random_state", self.random_state, 0, _UINT64_MAX)
+        n_jobs = _validate_int("n_jobs", self.n_jobs, _INT32_MIN, _INT32_MAX)
         out_handle = ctypes.c_void_p()
         _safe_call(
             _LIB.FLC_EBMFit(
@@ -673,27 +713,27 @@ class _BaseEBM:
                 ctypes.c_int32(ncol),
                 ctypes.c_int32(objective),
                 ctypes.c_int32(num_class),
-                ctypes.c_int32(self.max_bins),
-                ctypes.c_int32(self.max_interaction_bins),
-                ctypes.c_int32(self.outer_bags),
-                ctypes.c_double(self.validation_size),
-                ctypes.c_int32(self.max_rounds),
-                ctypes.c_int32(self.max_interaction_rounds),
-                ctypes.c_int32(self.early_stopping_rounds),
-                ctypes.c_double(self.learning_rate),
-                ctypes.c_double(self.interaction_learning_rate),
-                ctypes.c_int32(self.max_leaves),
-                ctypes.c_int32(self.max_interaction_leaves),
-                ctypes.c_int32(self.min_samples_leaf),
-                ctypes.c_double(self.min_hessian_leaf),
-                ctypes.c_double(self.l2_reg),
+                ctypes.c_int32(max_bins),
+                ctypes.c_int32(max_interaction_bins),
+                ctypes.c_int32(outer_bags),
+                ctypes.c_double(validation_size),
+                ctypes.c_int32(max_rounds),
+                ctypes.c_int32(max_interaction_rounds),
+                ctypes.c_int32(early_stopping_rounds),
+                ctypes.c_double(learning_rate),
+                ctypes.c_double(interaction_lr),
+                ctypes.c_int32(max_leaves),
+                ctypes.c_int32(max_interaction_leaves),
+                ctypes.c_int32(min_samples_leaf),
+                ctypes.c_double(min_hessian_leaf),
+                ctypes.c_double(l2_reg),
                 ctypes.c_int32(max_interactions),
                 ctypes.c_int32(1 if self.shuffle_features else 0),
                 ctypes.c_int32(1 if self.purify else 0),
                 ctypes.c_int32(use_cuda),
-                ctypes.c_int32(self.gpu_device_id),
-                ctypes.c_uint64(self.random_state),
-                ctypes.c_int32(self.n_jobs),
+                ctypes.c_int32(gpu_device_id),
+                ctypes.c_uint64(random_state),
+                ctypes.c_int32(n_jobs),
                 cat_ptr,
                 mono_ptr,
                 pairs_ptr,
@@ -800,8 +840,8 @@ class _BaseEBM:
                     ctypes.c_int32(ncol),
                     ctypes.c_int32(1 if raw_score else 0),
                     ctypes.c_int32(use_cuda),
-                    ctypes.c_int32(self.gpu_device_id),
-                    ctypes.c_int32(self.n_jobs),
+                    ctypes.c_int32(int(self.gpu_device_id)),
+                    ctypes.c_int32(int(self.n_jobs)),
                     out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 )
             )
@@ -1147,6 +1187,8 @@ class _BaseEBM:
 class EBMRegressor(_BaseEBM):
     """Glass-box Explainable Boosting Machine (EBM / GA2M) Regressor on CPU and CUDA."""
 
+    _estimator_type = "regressor"
+
     def fit(
         self,
         X: Any,
@@ -1188,6 +1230,8 @@ class EBMRegressor(_BaseEBM):
 
 class EBMClassifier(_BaseEBM):
     """Glass-box Explainable Boosting Machine (EBM / GA2M) Classifier (binary & multiclass) on CPU and CUDA."""
+
+    _estimator_type = "classifier"
 
     @property
     def classes_(self) -> np.ndarray:

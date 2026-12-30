@@ -174,6 +174,12 @@ class NCCLGBDT: public GBDT_T {
   void ScaleExistingModel(double factor) override;
 
   void ShrinkAndAddDroppedDART(double scale, bool add_to_train);
+  void ApplyInitBiasToDroppedDART(double sign);
+  static void RenewNCCLRefitTreeOutputs(NCCLGBDTComponent* thread_data, const Tree* old_tree, Tree* new_tree,
+                                        int tree_id, double d_decay, const double* score_ptr,
+                                        bool use_rf_scalar_residual, double rf_residual_base,
+                                        bool allow_single_leaf, const uint8_t* host_row_mult = nullptr,
+                                        const uint8_t* cuda_row_mult = nullptr);
 
   void OnPostResetConfig(int old_drop_seed);
 

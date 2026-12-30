@@ -28,7 +28,9 @@ namespace {
 
 // Little-endian magic tag identifying the optional trailing binary metadata extension
 // (bit 0 = label_upper_bound, bit 1 = positions + position_ids, bit 2 = eras + num_eras,
-//  bit 3 = constraint_groups + num_constraint_groups, bits 4-5 = non-finite label/weight, bit 6 = missing-label mask).
+//  bit 3 = constraint_groups + num_constraint_groups, bits 4-5 = non-finite label/weight,
+//  bit 6 = target-0 missing-label mask, bit 8 = extra targets of a 2-D label,
+//  bit 9 = missing-label mask for extra targets).
 constexpr uint64_t kMetadataExtMagic = 0x464C434D45544131ULL;
 constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
 constexpr uint32_t kMetadataExtFlagPositions = 2u;
@@ -36,11 +38,15 @@ constexpr uint32_t kMetadataExtFlagEras = 4u;
 constexpr uint32_t kMetadataExtFlagConstraintGroups = 8u;
 constexpr uint32_t kMetadataExtFlagNonFiniteLabel = 16u;
 constexpr uint32_t kMetadataExtFlagNonFiniteWeight = 32u;
-// bitmask of the NaN labels, LabelMaskWords(num_data) words
+// bitmask of the NaN labels in target 0, LabelMaskWords(num_data) words
 constexpr uint32_t kMetadataExtFlagLabelMissing = 64u;
 // unreleased builds wrote a bitmap of the rows with a NaN in any target: it cannot be told which labels were missing
 constexpr uint32_t kMetadataExtFlagNaNLabelRows = 128u;
-constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagLabelMissing | kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups | kMetadataExtFlagNonFiniteLabel | kMetadataExtFlagNonFiniteWeight;
+// extra targets of a 2-D label: int32 num_targets (>= 2), followed by (num_targets - 1) * num_data label_t values
+constexpr uint32_t kMetadataExtFlagMultiTargetLabels = 256u;
+// bitmask of the NaN labels in targets 1..num_targets-1, LabelMaskWords((num_targets - 1) * num_data) words
+constexpr uint32_t kMetadataExtFlagExtraLabelMissing = 512u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagLabelMissing | kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups | kMetadataExtFlagNonFiniteLabel | kMetadataExtFlagNonFiniteWeight | kMetadataExtFlagMultiTargetLabels | kMetadataExtFlagExtraLabelMissing;
 
 /*! \brief Bits [begin + i, begin + i + kLabelMaskBits) of the mask, 0 past num_data - i */
 inline uint32_t LabelMaskBitsAt(const std::vector<uint32_t>& mask, size_t begin, size_t i, size_t num_data) {
@@ -82,6 +88,7 @@ size_t CheckedMulSize(size_t a, size_t b, const char* what) {
 }
 
 size_t ComputeMetadataExtensionBytes(data_size_t num_data,
+                                     size_t label_size,
                                      const std::vector<label_t>& label_upper_bound,
                                      const std::vector<data_size_t>& positions,
                                      const std::vector<std::string>& position_ids,
@@ -90,16 +97,18 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
                                      bool has_non_finite_label,
                                      bool has_non_finite_weight,
                                      bool has_label_missing,
+                                     bool has_extra_label_missing,
                                      size_t* out_total_str_bytes) {
   const bool has_upper = !label_upper_bound.empty();
   const bool has_pos = !positions.empty();
   const bool has_eras = !eras.empty();
   const bool has_cgroups = !constraint_groups.empty();
+  const bool has_multi_target = num_data > 0 && label_size > static_cast<size_t>(num_data);
   if (out_total_str_bytes != nullptr) {
     *out_total_str_bytes = 0;
   }
   if (!has_upper && !has_pos && !has_eras && !has_cgroups && !has_non_finite_label && !has_non_finite_weight &&
-      !has_label_missing) {
+      !has_label_missing && !has_multi_target && !has_extra_label_missing) {
     return 0;
   }
   size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
@@ -108,6 +117,31 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
     ext = CheckedAddSize(
         ext, VirtualFileWriter::AlignedSize(sizeof(uint32_t) * LabelMaskWords(static_cast<size_t>(num_data))),
         "missing-label mask");
+  }
+  if (has_multi_target) {
+    const size_t n_rows = static_cast<size_t>(num_data);
+    if (label_size % n_rows != 0) {
+      Log::Fatal("Cannot save binary dataset: label length (%zu) is not a multiple of num_data (%d)",
+                 label_size, num_data);
+    }
+    const size_t num_targets = label_size / n_rows;
+    if (num_targets > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("Cannot save binary dataset: num_targets (%zu) exceeds INT32_MAX", num_targets);
+    }
+    const size_t extra_count = label_size - n_rows;
+    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(int32_t)), "num_targets");
+    ext = CheckedAddSize(
+        ext, VirtualFileWriter::AlignedSize(CheckedMulSize(sizeof(label_t), extra_count, "extra labels")),
+        "extra labels");
+    if (has_extra_label_missing) {
+      ext = CheckedAddSize(
+          ext,
+          VirtualFileWriter::AlignedSize(
+              CheckedMulSize(sizeof(uint32_t), LabelMaskWords(extra_count), "extra missing-label mask")),
+          "extra missing-label mask");
+    }
+  } else if (has_extra_label_missing) {
+    Log::Fatal("Cannot save binary dataset: extra missing-label mask without multi-target labels");
   }
   if (has_upper) {
     if (static_cast<data_size_t>(label_upper_bound.size()) != num_data) {
@@ -451,21 +485,36 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
   if (used_indices.empty()) {
     return;
   }
+  const size_t old_num_data = static_cast<size_t>(num_data_);
+  const size_t num_targets =
+      (old_num_data > 0 && label_.size() > old_num_data && label_.size() % old_num_data == 0)
+          ? (label_.size() / old_num_data)
+          : 1;
   auto old_label = label_;
   num_data_ = static_cast<data_size_t>(used_indices.size());
-  label_ = std::vector<label_t>(num_data_);
+  const size_t new_num_data = static_cast<size_t>(num_data_);
+  label_ = std::vector<label_t>(new_num_data * num_targets);
+  for (size_t t = 0; t < num_targets; ++t) {
+    const size_t src_off = t * old_num_data;
+    const size_t dst_off = t * new_num_data;
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
-  for (data_size_t i = 0; i < num_data_; ++i) {
-    label_[i] = old_label[used_indices[i]];
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      label_[dst_off + static_cast<size_t>(i)] = old_label[src_off + static_cast<size_t>(used_indices[i])];
+    }
   }
   old_label.clear();
   ForgetDerivedLabels();
   if (!label_missing_.empty()) {
     const std::vector<uint32_t> old_missing = label_missing_;
     label_missing_.assign(LabelMaskWords(label_.size()), 0u);
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      if (IsLabelMissing(old_missing.data(), static_cast<size_t>(used_indices[i]))) {
-        label_missing_[static_cast<size_t>(i) / kLabelMaskBits] |= 1u << (static_cast<size_t>(i) % kLabelMaskBits);
+    for (size_t t = 0; t < num_targets; ++t) {
+      const size_t src_off = t * old_num_data;
+      const size_t dst_off = t * new_num_data;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (IsLabelMissing(old_missing.data(), src_off + static_cast<size_t>(used_indices[i]))) {
+          const size_t dst_idx = dst_off + static_cast<size_t>(i);
+          label_missing_[dst_idx / kLabelMaskBits] |= 1u << (dst_idx % kLabelMaskBits);
+        }
       }
     }
   }
@@ -814,6 +863,15 @@ data_size_t Metadata::first_nan_label_row() const {
 bool Metadata::SavesLabelMask() const {
   const size_t num_data = static_cast<size_t>(num_data_);
   return !label_missing_.empty() && FirstMissingLabel(label_missing_, 0, num_data) < num_data;
+}
+
+bool Metadata::SavesExtraLabelMask() const {
+  const size_t num_data = static_cast<size_t>(num_data_);
+  if (label_missing_.empty() || num_data == 0 || label_.size() <= num_data) {
+    return false;
+  }
+  const size_t extra_count = label_.size() - num_data;
+  return FirstMissingLabel(label_missing_, num_data, extra_count) < extra_count;
 }
 
 void Metadata::DropEmptyLabelMask() {
@@ -1736,17 +1794,69 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
     if ((flags & kMetadataExtFlagNonFiniteWeight) != 0u) {
       has_non_finite_weight_ = 1;
     }
+    if ((flags & kMetadataExtFlagExtraLabelMissing) != 0u && (flags & kMetadataExtFlagMultiTargetLabels) == 0u) {
+      Log::Fatal("Binary dataset metadata is corrupt: extra missing-label mask without multi-target labels");
+    }
     if ((flags & kMetadataExtFlagLabelMissing) != 0u) {
       const size_t words = LabelMaskWords(static_cast<size_t>(num_data_));
       const char* mask_ptr = reader.TakeArray(words, sizeof(uint32_t), true);
       label_missing_.resize(words);
       if (words > 0) {
         std::memcpy(label_missing_.data(), mask_ptr, sizeof(uint32_t) * words);
+        const size_t rem = static_cast<size_t>(num_data_) % kLabelMaskBits;
+        if (rem != 0 && (label_missing_.back() >> rem) != 0u) {
+          Log::Fatal("Binary dataset metadata is corrupt: trailing bits set in missing-label mask");
+        }
       }
       if (!has_nan_label()) {
         Log::Fatal("Binary dataset metadata is corrupt: missing-label mask without a missing label");
       }
       has_non_finite_label_ = 1;
+    }
+    if ((flags & kMetadataExtFlagMultiTargetLabels) != 0u) {
+      const int32_t num_targets = reader.ReadAligned<int32_t>();
+      if (num_data_ <= 0 || num_targets < 2) {
+        Log::Fatal("Binary dataset metadata is corrupt: invalid multi-target num_targets=%d (num_data=%d)",
+                   num_targets, num_data_);
+      }
+      const size_t n_rows = static_cast<size_t>(num_data_);
+      const size_t extra_count = CheckedMulSize(static_cast<size_t>(num_targets - 1), n_rows, "extra labels");
+      const size_t total_labels = CheckedAddSize(n_rows, extra_count, "total labels");
+      const char* extra_ptr = reader.TakeArray(extra_count, sizeof(label_t), true);
+      label_.resize(total_labels);
+      std::memcpy(label_.data() + n_rows, extra_ptr, sizeof(label_t) * extra_count);
+      if (!label_missing_.empty()) {
+        label_missing_.resize(LabelMaskWords(total_labels), 0u);
+      }
+      if ((flags & kMetadataExtFlagExtraLabelMissing) != 0u) {
+        const size_t extra_words = LabelMaskWords(extra_count);
+        const char* extra_mask_ptr = reader.TakeArray(extra_words, sizeof(uint32_t), true);
+        std::vector<uint32_t> extra_mask(extra_words);
+        std::memcpy(extra_mask.data(), extra_mask_ptr, sizeof(uint32_t) * extra_words);
+        const size_t rem = extra_count % kLabelMaskBits;
+        if (rem != 0 && (extra_mask.back() >> rem) != 0u) {
+          Log::Fatal("Binary dataset metadata is corrupt: trailing bits set in extra missing-label mask");
+        }
+        if (FirstMissingLabel(extra_mask, 0, extra_count) >= extra_count) {
+          Log::Fatal("Binary dataset metadata is corrupt: extra missing-label mask without a missing label");
+        }
+        if (label_missing_.empty()) {
+          label_missing_.assign(LabelMaskWords(total_labels), 0u);
+        }
+        const size_t bit_shift = n_rows % kLabelMaskBits;
+        const size_t base_word = n_rows / kLabelMaskBits;
+        for (size_t w = 0; w < extra_words; ++w) {
+          const uint32_t val = extra_mask[w];
+          if (val == 0u) {
+            continue;
+          }
+          label_missing_[base_word + w] |= (val << bit_shift);
+          if (bit_shift > 0 && base_word + w + 1 < label_missing_.size()) {
+            label_missing_[base_word + w + 1] |= (val >> (kLabelMaskBits - bit_shift));
+          }
+        }
+        has_non_finite_label_ = 1;
+      }
     }
     if ((flags & kMetadataExtFlagUpperBound) != 0u) {
       const char* upper_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(label_t), true);
@@ -1876,26 +1986,46 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   const bool has_nf_label = has_non_finite_label_ != 0;
   const bool has_nf_weight = has_non_finite_weight_ != 0;
   const bool has_missing = SavesLabelMask();
-  if (has_upper || has_pos || has_eras || has_cgroups || has_nf_label || has_nf_weight || has_missing) {
+  const bool has_multi_target = num_data_ > 0 && label_.size() > static_cast<size_t>(num_data_);
+  const bool has_extra_missing = SavesExtraLabelMask();
+  if (has_upper || has_pos || has_eras || has_cgroups || has_nf_label || has_nf_weight || has_missing ||
+      has_multi_target || has_extra_missing) {
     size_t total_str_bytes = 0;
     (void)ComputeMetadataExtensionBytes(
-        num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
-        has_nf_label, has_nf_weight, has_missing, &total_str_bytes);
+        num_data_, label_.size(), label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
+        has_nf_label, has_nf_weight, has_missing, has_extra_missing, &total_str_bytes);
     const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
                            (has_pos ? kMetadataExtFlagPositions : 0u) |
                            (has_eras ? kMetadataExtFlagEras : 0u) |
                            (has_cgroups ? kMetadataExtFlagConstraintGroups : 0u) |
                            (has_nf_label ? kMetadataExtFlagNonFiniteLabel : 0u) |
                            (has_nf_weight ? kMetadataExtFlagNonFiniteWeight : 0u) |
-                           (has_missing ? kMetadataExtFlagLabelMissing : 0u);
+                           (has_missing ? kMetadataExtFlagLabelMissing : 0u) |
+                           (has_multi_target ? kMetadataExtFlagMultiTargetLabels : 0u) |
+                           (has_extra_missing ? kMetadataExtFlagExtraLabelMissing : 0u);
     writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
     writer->AlignedWrite(&flags, sizeof(flags));
     if (has_missing) {
-      // like label_, the first num_data labels: the last word can hold bits of the second target
+      // target-0 missing-label mask: the last word can hold bits of the second target
       const size_t num_data = static_cast<size_t>(num_data_);
       std::vector<uint32_t> mask(label_missing_.begin(), label_missing_.begin() + LabelMaskWords(num_data));
       mask.back() = LabelMaskBitsAt(label_missing_, 0, (mask.size() - 1) * kLabelMaskBits, num_data);
       writer->AlignedWrite(mask.data(), sizeof(uint32_t) * mask.size());
+    }
+    if (has_multi_target) {
+      const size_t n_rows = static_cast<size_t>(num_data_);
+      const int32_t num_targets = static_cast<int32_t>(label_.size() / n_rows);
+      const size_t extra_count = label_.size() - n_rows;
+      writer->AlignedWrite(&num_targets, sizeof(num_targets));
+      writer->AlignedWrite(label_.data() + n_rows, sizeof(label_t) * extra_count);
+      if (has_extra_missing) {
+        const size_t extra_words = LabelMaskWords(extra_count);
+        std::vector<uint32_t> extra_mask(extra_words);
+        for (size_t w = 0; w < extra_words; ++w) {
+          extra_mask[w] = LabelMaskBitsAt(label_missing_, n_rows, w * kLabelMaskBits, extra_count);
+        }
+        writer->AlignedWrite(extra_mask.data(), sizeof(uint32_t) * extra_words);
+      }
     }
     if (has_upper) {
       writer->AlignedWrite(label_upper_bound_.data(), sizeof(label_t) * num_data_);
@@ -1946,8 +2076,8 @@ size_t Metadata::SizesInByte() const {
   size = CheckedAddSize(
       size,
       ComputeMetadataExtensionBytes(
-          num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
-          has_non_finite_label_ != 0, has_non_finite_weight_ != 0, SavesLabelMask(), nullptr),
+          num_data_, label_.size(), label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
+          has_non_finite_label_ != 0, has_non_finite_weight_ != 0, SavesLabelMask(), SavesExtraLabelMask(), nullptr),
       "metadata extension");
   return size;
 }

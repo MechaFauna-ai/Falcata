@@ -544,6 +544,7 @@ class MultiGPUValidMeanBarrier {
     std::vector<double> dart_tree_weight;
     std::vector<double> dart_cum_scale;
     std::vector<double> best_dart_cum_scale;
+    double dart_tree0_bias = 0.0;
     double dart_sum_weight = 0.0;
     std::vector<int> dart_drop_index;
     double dart_shrinkage_rate = 0.1;

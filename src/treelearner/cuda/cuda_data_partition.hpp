@@ -500,6 +500,14 @@ class CUDADataPartition: public NCCLInfo {
   /*! \brief Sort `count` device row indices in ascending order in place (used for deterministic ancestor renewal). */
   void SortRowIndicesInPlace(data_size_t* device_indices, data_size_t count, cudaStream_t stream);
 
+  /*! \brief Build temporary per-leaf row windows filtered to active rows (cuda_row_mult[row] != 0),
+   *         preserving leaf and row order without mutating this partition. */
+  void FilterPartitionByRowMask(int num_leaves, const uint8_t* cuda_row_mult,
+                                CUDAVector<data_size_t>* out_indices,
+                                CUDAVector<data_size_t>* out_counts,
+                                CUDAVector<data_size_t>* out_starts,
+                                cudaStream_t stream) const;
+
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
     CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,

@@ -312,6 +312,12 @@ class SerialTreeLearner: public TreeLearner {
                                data_size_t total_num_data, const data_size_t* bag_indices,
                                data_size_t bag_cnt, const double* train_score) const override;
 
+  void SetAllowEmptyLeafRenewal(bool allow) override { allow_empty_leaf_renewal_ = allow; }
+
+  void SetRenewalRowMask(const uint8_t* host_row_mult, const uint8_t* /*cuda_row_mult*/) const override {
+    renewal_host_row_mult_ = host_row_mult;
+  }
+
   void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                              const double* train_score) const override;
 
@@ -563,8 +569,16 @@ class SerialTreeLearner: public TreeLearner {
   SmallNodeSearch small_node_search_;
   /*! \brief SmallNodeSearch may be used in this tree */
   bool small_nodes_enabled_ = false;
-  /*! \brief True if row Hessians vary across this tree (disables unsplittable-parent feature pruning) */
+  /*! \brief True if row Hessians vary across this tree (uses sound child-splittable bound for parent-feature pruning) */
   bool has_varying_hessian_ = false;
+  /*! \brief Lower bound on row Hessians per leaf (or -1 if negative/non-finite/multi-machine), for sound pruning */
+  std::vector<double> leaf_min_hessian_;
+  /*! \brief Compute exact minimum non-negative effective row Hessian over a leaf's rows (or -1 if unsafe) */
+  double ComputeLeafMinHessian(const data_size_t* indices, data_size_t cnt) const;
+  /*! \brief Allow empty/unlabelled leaves during refit leaf renewal */
+  mutable bool allow_empty_leaf_renewal_ = false;
+  /*! \brief Optional host row mask (0 = excluded) during refit leaf renewal */
+  mutable const uint8_t* renewal_host_row_mult_ = nullptr;
   /*! \brief SmallNodeSearchHandlesBins, once known for the training data; -1 before */
   int small_node_bins_ok_ = -1;
   /*! \brief Largest number of bins of a feature */

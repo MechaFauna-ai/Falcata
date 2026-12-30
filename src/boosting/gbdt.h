@@ -353,6 +353,15 @@ class GBDT : public GBDTBase {
     const auto original_scales = std::move(forest_tree_scales_);
     forest_tree_scales_.clear();
     merged_member_trees_.clear();
+    if (!boost_from_average_bias_.empty() &&
+        boost_from_average_iter_ >= 0 && boost_from_average_iter_ < total_iter) {
+      for (int i = 0; i < total_iter; ++i) {
+        if (indices[i] == boost_from_average_iter_) {
+          boost_from_average_iter_ = i;
+          break;
+        }
+      }
+    }
     for (int i = 0; i < total_iter; ++i) {
       for (int j = 0; j < num_tree_per_iteration_; ++j) {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
@@ -1835,8 +1844,10 @@ class GBDT : public GBDTBase {
   int num_iteration_for_pred_;
   /*! \brief Start iteration of used model */
   int start_iteration_for_pred_;
-  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate shrinks tree deviations, not the intercept. */
+  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate and DART dropout scale tree deviations, not the intercept. */
   std::vector<double> boost_from_average_bias_;
+  /*! \brief Iteration index currently carrying boost_from_average_bias_ (updated by ShuffleModels). */
+  int boost_from_average_iter_ = 0;
   /*! \brief Initial baseline variance V_0 for PGBM leaf variance propagation (0.0 when disabled or link-transformed). */
   double pgbm_init_var_ = 0.0;
   /*! \brief Default PGBM tree_correlation persisted across save/load and reset_parameter. */
@@ -1964,9 +1975,19 @@ class GBDT : public GBDTBase {
    * \param has_init_score Whether the refit starts from given scores instead, or from an offset
    * \param init_score Set to the score that the refit starts from
    */
-  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score, bool is_dart,
-                           double* init_score) const;
+  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score,
+                           bool is_dart, double* init_score, double first_tree_lr = -1.0) const;
   static constexpr uint8_t kConstantFirstTree = 3;
+  static constexpr uint8_t kRebuildKeepShrinkage = 4;
+
+  /*! \brief Renew refitted leaf values for objectives with IsRenewTreeOutput() (e.g. quantile, mape, regression_l1)
+   *         and blend with old_tree according to decay and old_tree->shrinkage(). */
+  void RenewRefitTreeOutputs(const Tree* old_tree, Tree* new_tree, int tree_id, double decay,
+                             const double* score_ptr,
+                             std::function<double(const label_t*, int)> residual_getter,
+                             bool allow_single_leaf = false,
+                             const uint8_t* host_row_mult = nullptr,
+                             const uint8_t* cuda_row_mult = nullptr) const;
 
   /*! \brief Learning rate of the first iteration. shrinkage_rate_ of DART is that of its last one, which dropped trees */
   double FirstTreeLearningRate() const {

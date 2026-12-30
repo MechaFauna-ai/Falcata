@@ -17,6 +17,7 @@
 #include <Falcata/tree.h>
 
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
 
 #include <algorithm>
 #include <vector>
@@ -4077,6 +4078,111 @@ void CUDADataPartition::PartitionFromLeafMap(
     std::fill(host_leaf_data_start->begin(), host_leaf_data_start->end(), 0);
     std::copy(starts.begin(), starts.end(), host_leaf_data_start->begin());
   }
+}
+
+namespace {
+
+__global__ void BuildRowMaskFlagsKernel(const data_size_t* __restrict__ data_indices,
+                                        const uint8_t* __restrict__ row_mask,
+                                        data_size_t num_used,
+                                        uint8_t* __restrict__ out_flags) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_used) {
+    out_flags[i] = (row_mask[data_indices[i]] != 0u) ? 1u : 0u;
+  }
+}
+
+__global__ void CountActiveRowsPerLeafKernel(const data_size_t* __restrict__ data_indices,
+                                             const data_size_t* __restrict__ leaf_starts,
+                                             const data_size_t* __restrict__ leaf_counts,
+                                             const uint8_t* __restrict__ row_mask,
+                                             int num_leaves,
+                                             data_size_t* __restrict__ out_counts) {
+  const int leaf = static_cast<int>(blockIdx.x);
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const data_size_t start = leaf_starts[leaf];
+  const data_size_t cnt = leaf_counts[leaf];
+  data_size_t local_cnt = 0;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < cnt; i += static_cast<data_size_t>(blockDim.x)) {
+    if (row_mask[data_indices[start + i]] != 0u) {
+      ++local_cnt;
+    }
+  }
+  __shared__ data_size_t smem[256];
+  smem[threadIdx.x] = local_cnt;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (static_cast<int>(threadIdx.x) < stride) {
+      smem[threadIdx.x] += smem[threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    out_counts[leaf] = smem[0];
+  }
+}
+
+}  // namespace
+
+void CUDADataPartition::FilterPartitionByRowMask(
+    const int num_leaves,
+    const uint8_t* cuda_row_mult,
+    CUDAVector<data_size_t>* out_indices,
+    CUDAVector<data_size_t>* out_counts,
+    CUDAVector<data_size_t>* out_starts,
+    cudaStream_t stream) const {
+  CHECK_GT(num_leaves, 0);
+  CHECK_NOTNULL(cuda_row_mult);
+  CHECK_NOTNULL(out_indices);
+  CHECK_NOTNULL(out_counts);
+  CHECK_NOTNULL(out_starts);
+  const data_size_t num_used = use_bagging_ ? num_used_indices_ : num_data_;
+  const size_t n_leaves = static_cast<size_t>(num_leaves);
+  out_counts->Resize(n_leaves);
+  out_starts->Resize(n_leaves);
+  if (num_used <= 0) {
+    out_indices->Resize(0);
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_counts->RawData(), 0, n_leaves * sizeof(data_size_t), stream));
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_starts->RawData(), 0, n_leaves * sizeof(data_size_t), stream));
+    return;
+  }
+  constexpr int kBlock = 256;
+  CountActiveRowsPerLeafKernel<<<num_leaves, kBlock, 0, stream>>>(
+      cuda_data_indices_.RawDataReadOnly(), cuda_leaf_data_start_.RawDataReadOnly(),
+      cuda_leaf_num_data_.RawDataReadOnly(), cuda_row_mult, num_leaves, out_counts->RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  CUDAVector<uint8_t> flags(static_cast<size_t>(num_used));
+  const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
+  BuildRowMaskFlagsKernel<<<blocks, kBlock, 0, stream>>>(
+      cuda_data_indices_.RawDataReadOnly(), cuda_row_mult, num_used, flags.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  out_indices->Resize(static_cast<size_t>(num_used));
+  CUDAVector<data_size_t> d_num_selected(1);
+  size_t temp_bytes = 0;
+  CUDASUCCESS_OR_FATAL(cub::DeviceSelect::Flagged(
+      nullptr, temp_bytes, cuda_data_indices_.RawDataReadOnly(), flags.RawDataReadOnly(),
+      out_indices->RawData(), d_num_selected.RawData(), num_used, stream));
+  CUDAVector<uint8_t> temp_storage(std::max<size_t>(temp_bytes, 1));
+  CUDASUCCESS_OR_FATAL(cub::DeviceSelect::Flagged(
+      temp_storage.RawData(), temp_bytes, cuda_data_indices_.RawDataReadOnly(), flags.RawDataReadOnly(),
+      out_indices->RawData(), d_num_selected.RawData(), num_used, stream));
+
+  std::vector<data_size_t> host_counts(n_leaves, 0);
+  CopyFromCUDADeviceToHostAsync<data_size_t>(
+      host_counts.data(), out_counts->RawDataReadOnly(), n_leaves, stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  std::vector<data_size_t> host_starts(n_leaves, 0);
+  data_size_t off = 0;
+  for (size_t l = 0; l < n_leaves; ++l) {
+    host_starts[l] = off;
+    off += host_counts[l];
+  }
+  CopyFromHostToCUDADevice<data_size_t>(
+      out_starts->RawData(), host_starts.data(), n_leaves, __FILE__, __LINE__);
 }
 
 void CUDADataPartition::SortRowIndicesInPlace(data_size_t* device_indices, const data_size_t count,

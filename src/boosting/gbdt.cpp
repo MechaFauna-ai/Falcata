@@ -2767,21 +2767,23 @@ void GBDT::ComputeBreimanStatsForRefit(double* out_prior, double* out_w_neg, dou
   *out_const_class = (cnt_pos <= 0.0 || cnt_neg <= 0.0);
 }
 
-uint8_t GBDT::FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score, bool is_dart,
-                               double* init_score) const {
+uint8_t GBDT::FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score,
+                               bool is_dart, double* init_score, double first_tree_lr) const {
   *init_score = 0.0;
   const bool has_unit_shrinkage = std::fabs(first_tree.shrinkage() - 1.0) <= kEpsilon;
   const bool has_step = first_tree.num_leaves() > 1;
-  if (is_dart && !has_unit_shrinkage) {
-    return 0;
-  }
+  const double expected_lr = (first_tree_lr > 0.0) ? first_tree_lr : FirstTreeLearningRate();
+  // Legacy 1.4.0 DART models with AddBias reset shrinkage_ to 1 before multiplying by k/(k+1), leaving
+  // shrinkage_ > expected_lr without the learning rate. New DART models keep lr * prod(k/(k+1)) <= lr.
+  const bool is_legacy_dart_rescaled =
+      is_dart && !has_unit_shrinkage && first_tree.shrinkage() > expected_lr + kEpsilon;
   // as BoostFromAverage: with an offset (exposure), training starts from the average on top of it
   const Metadata& metadata = train_data_->metadata();
   const bool starts_from_average = averages && (!has_init_score || metadata.init_score_is_offset());
   if (!starts_from_average && (has_init_score || has_step)) {
     // no average to start from. If training added one (Tree::AddBias), the step still needs the learning rate that this
     // took from the tree; otherwise the shrinkage of the tree is its learning rate
-    return averages && has_unit_shrinkage && has_step ? 1 : 0;
+    return averages && (has_unit_shrinkage || is_legacy_dart_rescaled) && has_step ? 1 : 0;
   }
   if (has_init_score) {
     *init_score = objective_function_->BoostFromScoreWithOffset(tree_id, metadata.init_score(), nullptr);
@@ -2797,10 +2799,74 @@ uint8_t GBDT::FirstTreeRebuild(const Tree& first_tree, int tree_id, bool average
   if (!starts_from_average) {
     return kConstantFirstTree;
   }
-  if (has_unit_shrinkage) {
+  if (has_unit_shrinkage || is_legacy_dart_rescaled) {
     return 1;
   }
-  return *init_score == 0.0 ? 0 : 2;
+  if (*init_score == 0.0) {
+    return 0;
+  }
+  return is_dart ? kRebuildKeepShrinkage : 2;
+}
+
+void GBDT::RenewRefitTreeOutputs(const Tree* old_tree, Tree* new_tree, int tree_id, double decay,
+                                 const double* score_ptr,
+                                 std::function<double(const label_t*, int)> residual_getter,
+                                 bool allow_single_leaf,
+                                 const uint8_t* host_row_mult,
+                                 const uint8_t* cuda_row_mult) const {
+  const int min_leaves = allow_single_leaf ? 1 : 2;
+  if (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput() ||
+      new_tree == nullptr || new_tree->is_linear() || new_tree->num_leaves() < min_leaves || !(decay < 1.0)) {
+    return;
+  }
+  const int num_leaves = new_tree->num_leaves();
+  const double shrink = old_tree->shrinkage();
+  #ifdef USE_CUDA
+  if (boosting_on_gpu_ && new_tree->is_cuda_tree()) {
+    CUDATree* cuda_new_tree = static_cast<CUDATree*>(new_tree);
+    cuda_new_tree->ZeroLeafOutputsOnDevice();
+    tree_learner_->SetAllowEmptyLeafRenewal(true);
+    tree_learner_->SetRenewalRowMask(host_row_mult, cuda_row_mult);
+    tree_learner_->SetSkipRenewalHostSync(true);
+    struct CUDARenewalGuard {
+      TreeLearner* learner;
+      ~CUDARenewalGuard() noexcept {
+        learner->SetSkipRenewalHostSync(false);
+        learner->SetRenewalRowMask(nullptr, nullptr);
+        learner->SetAllowEmptyLeafRenewal(false);
+      }
+    } renewal_guard{tree_learner_.get()};
+    tree_learner_->RenewTreeOutputForClass(
+        tree_id, new_tree, objective_function_, residual_getter,
+        num_data_, nullptr, num_data_, score_ptr);
+    cuda_new_tree->BlendRenewedLeafOutputsOnDevice(old_tree, decay, shrink);
+    return;
+  }
+  #endif  // USE_CUDA
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    new_tree->SetLeafOutput(leaf, 0.0);
+  }
+  tree_learner_->SetAllowEmptyLeafRenewal(true);
+  tree_learner_->SetRenewalRowMask(host_row_mult, cuda_row_mult);
+  struct RenewalGuard {
+    TreeLearner* learner;
+    ~RenewalGuard() noexcept {
+      learner->SetRenewalRowMask(nullptr, nullptr);
+      learner->SetAllowEmptyLeafRenewal(false);
+    }
+  } renewal_guard{tree_learner_.get()};
+  tree_learner_->RenewTreeOutputForClass(
+      tree_id, new_tree, objective_function_, residual_getter,
+      num_data_, nullptr, num_data_, score_ptr);
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    const double renewed = new_tree->LeafOutput(leaf);
+    new_tree->SetLeafOutput(leaf, decay * old_tree->LeafOutput(leaf) + (1.0 - decay) * (renewed * shrink));
+  }
+  #ifdef USE_CUDA
+  if (new_tree->is_cuda_tree()) {
+    static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+  }
+  #endif  // USE_CUDA
 }
 
 void GBDT::RebuildFirstRefitTree(const Tree& old_tree, Tree* new_tree, double init_score, double decay,
@@ -2938,6 +3004,12 @@ void GBDT::RefitMergedMembers(
               #endif  // USE_CUDA
             }
           } else {
+            const double* score_ptr = train_score_updater_->score() + offset;
+            auto residual_getter = [score_ptr](const label_t* lbl, int i) {
+              return static_cast<double>(lbl[i]) - score_ptr[i];
+            };
+            RenewRefitTreeOutputs(old_tree.get(), new_tree, tree_id, d, score_ptr, residual_getter,
+                                  /*allow_single_leaf=*/true);
             const double rf_bias = rf_init[static_cast<size_t>(tree_id)];
             if (std::fabs(rf_bias) > kEpsilon) {
               new_tree->AddBiasToLeaves((1.0 - d) * rf_bias);
@@ -2960,12 +3032,13 @@ void GBDT::RefitMergedMembers(
       std::vector<uint8_t> m_rebuild_first(static_cast<size_t>(num_tree_per_iteration_), 0);
       if (objective_function_ != nullptr) {
         for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
-          const std::unique_ptr<Tree> first_unscaled =
-              UnscaleMergedMemberTree(span_start * num_tree_per_iteration_ + tree_id);
+          const int first_idx = span_start * num_tree_per_iteration_ + tree_id;
+          const std::unique_ptr<Tree> first_unscaled = UnscaleMergedMemberTree(first_idx);
+          const double member_lr = merged_member_trees_[static_cast<size_t>(first_idx)].learning_rate;
           double* isc = &m_init_scores[static_cast<size_t>(tree_id)];
           m_rebuild_first[static_cast<size_t>(tree_id)] = FirstTreeRebuild(
               *first_unscaled, tree_id, kind != MergedMemberKind::kGBDTNoAvg, has_init_score,
-              kind == MergedMemberKind::kDART, isc);
+              kind == MergedMemberKind::kDART, isc, member_lr);
           if (*isc != 0.0 && m_rebuild_first[static_cast<size_t>(tree_id)] != kConstantFirstTree) {
             train_score_updater_->AddScore(*isc, tree_id);
           }
@@ -2982,6 +3055,11 @@ void GBDT::RefitMergedMembers(
           const MergedMemberTree& entry = merged_member_trees_[static_cast<size_t>(model_index)];
           const std::unique_ptr<Tree> old_tree = UnscaleMergedMemberTree(model_index);
           Tree* new_tree = fit_by_existing_tree(old_tree.get(), model_index, grad, hess);
+          const double* score_ptr = train_score_updater_->score() + offset;
+          auto residual_getter = [score_ptr](const label_t* lbl, int i) {
+            return static_cast<double>(lbl[i]) - score_ptr[i];
+          };
+          RenewRefitTreeOutputs(old_tree.get(), new_tree, tree_id, d, score_ptr, residual_getter);
           if (iter == span_start && m_rebuild_first[static_cast<size_t>(tree_id)] != 0) {
             const double init_score = m_init_scores[static_cast<size_t>(tree_id)];
             const bool rescale_step = (m_rebuild_first[static_cast<size_t>(tree_id)] == 1);
@@ -3151,6 +3229,8 @@ void GBDT::RefitTrees(
   InvalidateGradientBatch();  // refit computes its own gradients, iteration by iteration
   if (CanRefitMergedMembers() && config_->refit_decay_rate < 1.0) {
     RefitMergedMembers(fit_by_existing_tree, ignore_dataset_init_score);
+    boost_from_average_bias_.clear();
+    boost_from_average_iter_ = 0;
   } else {
   // Training starts from the average (BoostFromAverage) and adds that score to the first iteration's trees
   // (Tree::AddBias, which also sets their shrinkage to 1). Refit started from score 0 instead, so those trees got a
@@ -3163,11 +3243,12 @@ void GBDT::RefitTrees(
   const bool effective_has_init_score = !ignore_dataset_init_score && train_score_updater_->has_init_score();
   const bool is_gbdt_or_dart_refit =
       (config_->boosting == std::string("gbdt") || config_->boosting == std::string("dart"));
+  const bool is_dart_refit = (config_->boosting == std::string("dart"));
   if (num_iterations > 0 && is_gbdt_or_dart_refit && objective_function_ != nullptr) {
     for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
       rebuild_first_tree[tree_id] = FirstTreeRebuild(
-          *models_[tree_id], tree_id, config_->boost_from_average, effective_has_init_score,
-          config_->boosting == std::string("dart"), &init_scores[tree_id]);
+          *models_[tree_id], tree_id, config_->boost_from_average, effective_has_init_score, is_dart_refit,
+          &init_scores[tree_id]);
       if (init_scores[tree_id] != 0.0 && rebuild_first_tree[tree_id] != kConstantFirstTree) {
         train_score_updater_->AddScore(init_scores[tree_id], tree_id);
       }
@@ -3185,6 +3266,13 @@ void GBDT::RefitTrees(
       const std::unique_ptr<Tree> tree_to_refit = TreeToRefit(model_index);
       const Tree* old_tree = tree_to_refit != nullptr ? tree_to_refit.get() : models_[model_index].get();
       auto new_tree = fit_by_existing_tree(old_tree, model_index, grad, hess);
+      if (is_gbdt_or_dart_refit) {
+        const double* score_ptr = train_score_updater_->score() + offset;
+        auto residual_getter = [score_ptr](const label_t* lbl, int i) {
+          return static_cast<double>(lbl[i]) - score_ptr[i];
+        };
+        RenewRefitTreeOutputs(old_tree, new_tree, tree_id, config_->refit_decay_rate, score_ptr, residual_getter);
+      }
       if (iter == 0 && rebuild_first_tree[tree_id] != 0) {
         const double init_score = init_scores[tree_id];
         // The learner blended new = d * old + (1 - d) * step with the tree's shrinkage. For an unmerged GBDT
@@ -3226,6 +3314,28 @@ void GBDT::RefitTrees(
     if (objective_function_ != nullptr) {
       objective_function_->OnCommitIter();
     }
+  }
+  if (num_iterations > 0 && is_gbdt_or_dart_refit && objective_function_ != nullptr) {
+    const double d = config_->refit_decay_rate;
+    std::vector<double> new_bias(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+    bool any_new_bias = false;
+    for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
+      const double old_b =
+          (boost_from_average_iter_ == 0 && static_cast<size_t>(tree_id) < boost_from_average_bias_.size())
+              ? boost_from_average_bias_[static_cast<size_t>(tree_id)]
+              : 0.0;
+      const double b = d * old_b + (1.0 - d) * init_scores[tree_id];
+      new_bias[static_cast<size_t>(tree_id)] = b;
+      if (std::fabs(b) > kEpsilon) {
+        any_new_bias = true;
+      }
+    }
+    if (any_new_bias) {
+      boost_from_average_bias_ = std::move(new_bias);
+    } else {
+      boost_from_average_bias_.clear();
+    }
+    boost_from_average_iter_ = 0;
   }
   }
   if (num_init_iteration_ > 0) {
@@ -3537,6 +3647,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       if (models_.empty()) {
         first_iter_guard.Arm();
         boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+        boost_from_average_iter_ = 0;
       }
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         init_scores[cur_tree_id] = BoostFromAverage(cur_tree_id, true);
@@ -3847,7 +3958,11 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       // update score
       UpdateScore(new_tree.get(), cur_tree_id);
       if (std::fabs(init_scores[cur_tree_id]) > kEpsilon) {
+        const double prev_shrink = new_tree->shrinkage();
         new_tree->AddBias(init_scores[cur_tree_id]);
+        if (config_->boosting == std::string("dart")) {
+          new_tree->SetShrinkage(prev_shrink);
+        }
       }
     } else {
       // only add default score one-time
@@ -4323,6 +4438,10 @@ bool GBDT::TrainOneIterMulticlassConcurrent(const score_t* gradients, const scor
     if (new_tree->num_leaves() > 1) {
       should_continue = true;
       CHECK(new_tree->is_cuda_tree());
+      if (is_first_iter && config_->boosting == std::string("dart") &&
+          std::fabs((*init_scores)[cur_tree_id]) > kEpsilon) {
+        new_tree->SetShrinkage(TreeShrinkage());
+      }
     } else {
       if (is_first_iter) {
         const bool already_boosted_from_avg =
@@ -4687,6 +4806,10 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
           new_tree->AddBias((*init_scores)[cur_tree_id]);
         }
       }
+      if (is_first_iter && config_->boosting == std::string("dart") &&
+          std::fabs((*init_scores)[cur_tree_id]) > kEpsilon) {
+        new_tree->SetShrinkage(shrinkage_rate_);
+      }
     } else {
       if (is_first_iter) {
         if (objective_function_ != nullptr && !config_->boost_from_average && !train_score_updater_->has_init_score()) {
@@ -4754,6 +4877,7 @@ bool GBDT::VectorTrainOneIter() {
   if (models_.empty()) {
     first_iter_guard.Arm();
     boost_from_average_bias_.assign(static_cast<size_t>(leaf_value_dim_), 0.0);
+    boost_from_average_iter_ = 0;
     for (int k = 0; k < leaf_value_dim_; ++k) {
       init_scores[static_cast<size_t>(k)] = BoostFromAverage(k, true);
       boost_from_average_bias_[static_cast<size_t>(k)] = init_scores[static_cast<size_t>(k)];
@@ -4838,7 +4962,11 @@ bool GBDT::VectorTrainOneIter() {
       }
     }
     if (has_init_bias) {
+      const double prev_shrink = new_tree->shrinkage();
       new_tree->AddBiasVec(init_scores);
+      if (config_->boosting == std::string("dart")) {
+        new_tree->SetShrinkage(prev_shrink);
+      }
     }
   } else {
     if (models_.empty() &&

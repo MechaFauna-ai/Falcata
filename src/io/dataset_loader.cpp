@@ -922,9 +922,13 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
   }
   // load meta data
   dataset->metadata_.LoadFromMemory(buf_ptr, size_of_metadata);
-  if (dataset->metadata_.label_size() != static_cast<size_t>(dataset->num_data_)) {
-    Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %zu",
-               bin_filename, dataset->num_data_, dataset->metadata_.label_size());
+  if (dataset->metadata_.num_data() != dataset->num_data_ ||
+      (dataset->num_data_ == 0
+           ? dataset->metadata_.label_size() != 0
+           : (dataset->metadata_.label_size() == 0 ||
+              dataset->metadata_.label_size() % static_cast<size_t>(dataset->num_data_) != 0))) {
+    Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %d rows (%zu labels)",
+               bin_filename, dataset->num_data_, dataset->metadata_.num_data(), dataset->metadata_.label_size());
   }
 
   *num_global_data = dataset->num_data_;
