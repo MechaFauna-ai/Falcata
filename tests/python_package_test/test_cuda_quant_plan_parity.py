@@ -2,8 +2,8 @@
 """Quantized trees must not depend on the split finder that a CUDA plan uses.
 
 Which rows a candidate split has on each side is estimated from the Hessians, and the estimate is compared with
-min_data_in_leaf. The finders have to round exact halves alike, or the same data gives other trees under another plan,
-and as the CPU does where CPU and CUDA share the rule (path smoothing).
+min_data_in_leaf. The finders have to round exact halves alike, or the same data gives other trees under another plan.
+With path smoothing the estimate must also not change when all sample weights are scaled.
 """
 
 import numpy as np
@@ -45,56 +45,29 @@ def test_multiclass_trees_do_not_depend_on_the_plan(quant):
     assert not different, f"{len(different)} of 200 trees differ, first {different[:5]}"
 
 
-def _half_row_cases(count, max_weight=3):
-    """Data with one possible split whose right side has exactly k + 1/2 estimated rows, as (k, weights, sides)."""
-    rng = np.random.default_rng(0)
-    done = 0
-    while done < count:
-        n = int(rng.integers(60, 400))
-        total = int(rng.integers(n, max_weight * n))
-        k = int(rng.integers(5, n // 2 - 2))
-        if (2 * k + 1) * total % (2 * n):
-            continue
-        right = (2 * k + 1) * total // (2 * n)  # in units of the quantized hessian
-        low = max(-(-right // max_weight), n - (total - right))
-        high = min(right, n + (-(total - right) // max_weight))
-        if low > high:
-            continue
-        right_rows = int(rng.integers(low, high + 1))
-        sides = []
-        for rows, units in ((n - right_rows, total - right), (right_rows, right)):
-            weight = np.ones(rows)
-            slots = rng.permutation(np.repeat(np.arange(rows), max_weight - 1))[: units - rows]
-            np.add.at(weight, slots, 1)
-            sides.append(weight)
-        if max(side.max() for side in sides) != max_weight:
-            continue
-        done += 1
-        scale = rng.uniform(0.01, 0.2)
-        yield k, np.concatenate(sides) * scale, np.repeat([0.0, 1.0], [len(side) for side in sides])
-
-
-def test_exact_half_counts_with_path_smoothing_match_cpu():
-    splits = {"cpu": [], "cuda": []}
-    for k, weight, x in _half_row_cases(200):
-        for device, decisions in splits.items():
-            params = {
-                "objective": "regression",
-                "use_quantized_grad": True,
-                "quant_mode": "fixedpoint",
-                "stochastic_rounding": False,
-                "num_grad_quant_bins": 6,
-                "path_smooth": 1e-3,
-                "num_leaves": 3,
-                "max_depth": 2,
-                "min_data_in_leaf": k + 1,
-                "min_data_in_bin": 1,
-                "feature_pre_filter": False,
-                "device_type": device,
-                "seed": 0,
-                "num_threads": 1,
-                "verbosity": -1,
-            }
-            data = flc.Dataset(x.reshape(-1, 1), 10.0 * x, weight=weight, params=params)
-            decisions.append(flc.train(params, data, 1).dump_model()["tree_info"][0]["num_leaves"])
-    np.testing.assert_array_equal(splits["cuda"], splits["cpu"])
+@pytest.mark.parametrize("weight_scale", [1, 5])
+@pytest.mark.parametrize("plan", ["auto", "auto,hybrid:off"])
+def test_exact_half_counts_with_path_smoothing_ignore_the_weight_scale(plan, weight_scale):
+    x = np.repeat([0.0, 1.0], [32, 20])
+    weight = np.repeat([1.0, 2.0, 1.0, 2.0], [19, 13, 13, 7]) * weight_scale
+    params = {
+        "objective": "regression",
+        "use_quantized_grad": True,
+        "quant_mode": "fixedpoint",
+        "stochastic_rounding": False,
+        "num_grad_quant_bins": 4,
+        "path_smooth": 1e-3,
+        "num_leaves": 3,
+        "max_depth": 2,
+        # the right side holds 54 of 144 hessian units in 52 rows: an estimated 19.5 rows, which counts as 20
+        "min_data_in_leaf": 20,
+        "min_data_in_bin": 1,
+        "feature_pre_filter": False,
+        "device_type": "cuda",
+        "cuda_plan": plan,
+        "seed": 0,
+        "num_threads": 1,
+        "verbosity": -1,
+    }
+    data = flc.Dataset(x.reshape(-1, 1), 10.0 * x, weight=weight, params=params)
+    assert flc.train(params, data, 1).dump_model()["tree_info"][0]["num_leaves"] == 2

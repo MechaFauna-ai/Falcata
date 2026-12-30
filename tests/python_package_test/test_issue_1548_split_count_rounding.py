@@ -346,7 +346,7 @@ def test_empty_nan_bin_half_row_tie_cpu_cuda_parity():
 
 @pytest.mark.skipif(not BuildInfo.has_cuda, reason="CUDA parity test requires CUDA build")
 def test_quantized_path_smooth_weighted_cpu_cuda_parity():
-    """Quantized weighted regression with path_smooth > 0 keeps close CPU and CUDA predictions."""
+    """Quantized weighted regression with path_smooth > 0 keeps consistent integer-unit rounding across CPU and CUDA."""
     rng = np.random.default_rng(15482)
     n, p = 2000, 6
     X = rng.normal(size=(n, p))
