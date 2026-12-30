@@ -234,3 +234,58 @@ def test_mvs_and_sglb_cpu_validation_guards():
         2,
     )
     assert np.all(np.isfinite(m.predict(X)))
+
+
+@pytest.mark.parametrize("bagging_fraction", [0.5, 0.8])
+def test_mvs_on_sparse_columns(bagging_fraction):
+    """The rows MVS leaves out must come in ascending order, or sparse columns give them the wrong leaf."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(5000, 8)) * (rng.random((5000, 8)) < 0.1)
+    y = X @ rng.normal(size=8) + 0.1 * rng.normal(size=5000)
+    predictions = []
+    for extra in ({"is_enable_sparse": True}, {"is_enable_sparse": False}, {"num_threads": 4}):
+        params = {
+            "objective": "regression",
+            "metric": "l2",
+            "data_sample_strategy": "mvs",
+            "bagging_fraction": bagging_fraction,
+            "bagging_freq": 1,
+            "deterministic": True,
+            "num_threads": 1,
+            "device_type": "cpu",
+            "verbosity": -1,
+            **extra,
+        }
+        data = flc.Dataset(X, y, free_raw_data=False)
+        history = {}
+        model = flc.train(params, data, 50, valid_sets=[data], callbacks=[flc.record_evaluation(history)])
+        prediction = model.predict(X)
+        # the scores kept while training are those of the model
+        np.testing.assert_allclose(history["training"]["l2"][-1], np.mean((prediction - y) ** 2), rtol=1e-6)
+        predictions.append(prediction)
+    np.testing.assert_allclose(predictions[1], predictions[0], rtol=1e-9)
+    np.testing.assert_allclose(predictions[2], predictions[0], rtol=1e-9)
+
+
+def test_mvs_does_not_depend_on_num_threads():
+    """The sampling threshold was summed per thread, so its last bit followed the number of threads."""
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(4000, 5))
+        y = X[:, 0] + X[:, 1] * X[:, 2] + 0.3 * rng.normal(size=4000)
+        predictions = []
+        for num_threads in (1, 2, 3, 4):
+            params = {
+                "data_sample_strategy": "mvs",
+                "bagging_fraction": 0.5,
+                "bagging_freq": 1,
+                "learning_rate": 0.3,
+                "deterministic": True,
+                "num_threads": num_threads,
+                "device_type": "cpu",
+                "verbosity": -1,
+            }
+            data = flc.Dataset(X, y, weight=np.random.default_rng(seed).integers(0, 3, size=4000).astype(float))
+            predictions.append(flc.train(params, data, 50).predict(X))
+        for prediction in predictions[1:]:
+            np.testing.assert_array_equal(prediction, predictions[0])
