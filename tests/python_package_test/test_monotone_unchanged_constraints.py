@@ -20,6 +20,37 @@ CONSTRAINTS = [1, -1, 0, 0]
 CONFLICT = "violates monotone_constraints"
 
 
+@pytest.mark.parametrize("method", ["basic", "intermediate", "advanced"])
+def test_equal_weights_train_the_model_of_no_weights(method):
+    """A feature that the parent leaf could not split on has no histogram; revising a leaf's split read an old one."""
+    for seed in range(5):
+        rng = np.random.default_rng(seed)
+        X = np.round(rng.normal(size=(3000, 8)) * 3)
+        X[:, 3:] = rng.random((3000, 5)) < 0.03
+        y = (
+            X[:, 0]
+            - X[:, 1]
+            + np.sin(3 * X[:, 2] * X[:, 0])
+            + X[:, 3:] @ rng.normal(size=5) * 3
+            + rng.normal(size=3000)
+        )
+        params = {
+            "num_leaves": 31,
+            "min_data_in_leaf": 20,
+            "min_sum_hessian_in_leaf": 0,
+            "monotone_constraints": [1, -1] + [0] * 6,
+            "monotone_constraints_method": method,
+            "feature_pre_filter": False,
+            "device_type": "cpu",
+            "num_threads": 1,
+            "verbosity": -1,
+        }
+        plain, weighted = (flc.train(params, flc.Dataset(X, y, weight=w), 10) for w in (None, np.full(3000, 2.0)))
+        np.testing.assert_allclose(weighted.predict(X), plain.predict(X), atol=1e-9)
+        leaves = weighted.predict(X, pred_leaf=True)
+        assert min(np.unique(tree, return_counts=True)[1].min() for tree in leaves.T) >= 20
+
+
 @pytest.fixture(scope="module")
 def data():
     rng = np.random.RandomState(0)
@@ -122,34 +153,3 @@ def test_continuing_from_trees_that_break_an_unchanged_constraint_warns(device, 
     _train(params, data, 5, callbacks=[flc.reset_parameter(learning_rate=[0.1] * 5)])
     captured = capfd.readouterr()
     assert message not in captured.out + captured.err
-
-
-@pytest.mark.parametrize("method", ["basic", "intermediate", "advanced"])
-def test_equal_weights_train_the_model_of_no_weights(method):
-    """A feature that the parent leaf could not split on has no histogram; revising a leaf's split read an old one."""
-    for seed in range(5):
-        rng = np.random.default_rng(seed)
-        X = np.round(rng.normal(size=(3000, 8)) * 3)
-        X[:, 3:] = rng.random((3000, 5)) < 0.03
-        y = (
-            X[:, 0]
-            - X[:, 1]
-            + np.sin(3 * X[:, 2] * X[:, 0])
-            + X[:, 3:] @ rng.normal(size=5) * 3
-            + rng.normal(size=3000)
-        )
-        params = {
-            "num_leaves": 31,
-            "min_data_in_leaf": 20,
-            "min_sum_hessian_in_leaf": 0,
-            "monotone_constraints": [1, -1] + [0] * 6,
-            "monotone_constraints_method": method,
-            "feature_pre_filter": False,
-            "device_type": "cpu",
-            "num_threads": 1,
-            "verbosity": -1,
-        }
-        plain, weighted = (flc.train(params, flc.Dataset(X, y, weight=w), 10) for w in (None, np.full(3000, 2.0)))
-        np.testing.assert_allclose(weighted.predict(X), plain.predict(X), atol=1e-9)
-        leaves = weighted.predict(X, pred_leaf=True)
-        assert min(np.unique(tree, return_counts=True)[1].min() for tree in leaves.T) >= 20
