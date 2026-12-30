@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from .test_vector_leaf_regularization import DEVICES, make_data, to_classes, train
+from .test_vector_leaf_regularization import DEVICES, make_data, split_gains, to_classes, train
 
 CATEGORICAL = {"num_leaves": 9, "min_data_per_group": 10, "cat_l2": 3.0, "cat_smooth": 5.0}
 
@@ -44,12 +44,6 @@ def test_quantized_categorical_matches_scalar_trees(growth, num_cats, device):
     )
 
 
-def _gains(node):
-    if "split_gain" not in node:
-        return []
-    return [node["split_gain"], *_gains(node["left_child"]), *_gains(node["right_child"])]
-
-
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
 @pytest.mark.parametrize("growth", [{"num_leaves": 15}, {"num_leaves": 16, "max_depth": 4}], ids=["leaves", "depth"])
@@ -60,7 +54,9 @@ def test_gains_below_a_sorted_split_do_not_contain_cat_l2(growth, quant_mode, de
     vector = train(device, X, np.repeat(Y[:, :1], 2, axis=1), params, rounds=1, cat=(1, 3))
     scalar_params = {**params, "objective": "regression", "tree_mode": "scalar"}
     scalar = train(device, X, Y[:, 0], scalar_params, rounds=1, cat=(1, 3))
-    vector_gains, scalar_gains = (_gains(m.dump_model()["tree_info"][0]["tree_structure"]) for m in (vector, scalar))
+    vector_gains, scalar_gains = (
+        split_gains(m.dump_model()["tree_info"][0]["tree_structure"]) for m in (vector, scalar)
+    )
     assert vector.dump_model()["tree_info"][0]["num_cat"] > 1
     np.testing.assert_allclose(vector_gains, 2 * np.array(scalar_gains), rtol=1e-4)
 
