@@ -1171,6 +1171,12 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   auto end = p + len;
   std::unordered_map<std::string, std::string> key_vals;
   bool saw_end_of_trees = false;
+  // LightGBM 2.1 wrote version v2 files without "end of trees" and "end of parameters". Its importance section, which later
+  // versions write with an underscore or after the marker, shows that no tree is missing.
+  bool is_lightgbm_2_1 = false;
+  const auto is_2_1_footer = [&](const std::string& line) {
+    return line == "feature importances:" && !saw_end_of_trees && key_vals.count("version") && key_vals["version"] == "v2";
+  };
   while (p < end) {
     auto line_len = Common::GetLine(p);
     if (line_len > 0) {
@@ -1181,6 +1187,10 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       // as one. This is every FALB metadata block, which is a zero-tree model.
       if (cur_line == "end of trees") {
         saw_end_of_trees = true;
+        break;
+      }
+      if (is_2_1_footer(cur_line)) {
+        is_lightgbm_2_1 = true;
         break;
       }
       if (!Common::StartsWith(cur_line, "Tree=")) {
@@ -1424,7 +1434,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     OMP_THROW_EX();
     p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
-  if (models_.empty() && !saw_end_of_trees) {
+  if (models_.empty() && !saw_end_of_trees && !is_lightgbm_2_1) {
     Log::Fatal("Model format error: unexpected end of model before trees or 'end of trees'");
   }
   ValidateLeafValueDimensions();
@@ -1461,6 +1471,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       if (section == kFooterNone) {
         if (cur_line == std::string("end of trees")) {
           saw_end_of_trees = true;
+        } else if (is_2_1_footer(cur_line)) {
+          is_lightgbm_2_1 = true;
         } else if (cur_line == std::string("parameters:")) {
           section = kFooterParameters;
         } else if (cur_line == std::string("parser:")) {
@@ -1485,7 +1497,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
           saw_feature_pool = true;
         }
       } else if (section == kFooterParameters) {
-        if (cur_line == std::string("end of parameters")) {
+        if (cur_line == std::string("end of parameters") ||
+            (is_lightgbm_2_1 && Common::StartsWith(cur_line, "pandas_categorical:"))) {
           section = kFooterNone;
         } else {
           param_ss << cur_line << "\n";
@@ -1527,12 +1540,10 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     p += line_len;
     p = Common::SkipNewLine(p);
   }
-  // LightGBM 2.1 wrote version v2 files with tree_sizes but without the marker
-  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees &&
-      !(key_vals.count("version") && key_vals["version"] == std::string("v2"))) {
+  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees && !is_lightgbm_2_1) {
     Log::Fatal("Model format error: missing 'end of trees' marker");
   }
-  if (section == kFooterParameters) {
+  if (section == kFooterParameters && !is_lightgbm_2_1) {
     Log::Fatal("Model format error: unterminated parameters section");
   }
   if (section == kFooterParser) {
