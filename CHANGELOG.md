@@ -105,6 +105,16 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `multiclassova` / forest blends merge natively via
   `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
   `merge_boosters(..., softmax_output=True)` (#1462).
+- Changed: `DiverseEnsemble.predict`, `transform_features` and `shap_explanation` put the columns of a DataFrame in
+  training order. Before, trees read them by
+  position and RFF and neural members by name, so reordered columns gave wrong predictions without an error.
+- Added: `DiverseEnsemble.expand_datetimes(X)`. The `Booster` of `to_booster()` expects date columns that
+  `parse_datetimes` found replaced by their numeric features; `to_booster()` now warns about it.
+- Fixed: `CatCTRPool.save` and `to_string` lost the pandas categories, so a loaded pool could encode data with another
+  category list wrongly. `FeaturePool.save` now takes date categories.
+- Fixed: `fit_many(tasks="binary")`, `MultiOutputFalcataClassifier`, `FalcataClassifierChain` and
+  `IterativeRandomForest` accepted binary labels other than 0 and 1 and predicted one class for every row. They are now
+  an error.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
   exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435). Known issue: this training takes
   1.6 to 6.6 times the CPU time of 1.4.0 (#1520).

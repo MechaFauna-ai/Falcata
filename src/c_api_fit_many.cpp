@@ -71,6 +71,22 @@ void DispatchFitManyBackend(const char* api_name,
         Log::Fatal("%s: invalid task_type %d at model %d (expected 0=regression, 1=binary).",
                    api_name, task, t);
       }
+      if (task != Falcata::kFitManyTaskBinary || input.y == nullptr) {
+        continue;
+      }
+      const size_t n = static_cast<size_t>(binned.n_rows);
+      const float* y = input.y + static_cast<size_t>(t) * n;
+      const bool has_weights = input.row_weights_mode == 1 || input.row_weights_mode == 2;
+      const float* weights = has_weights ? input.row_weights : nullptr;
+      if (weights != nullptr && input.row_weights_mode == 2) {
+        weights += static_cast<size_t>(t) * n;
+      }
+      for (size_t r = 0; r < n; ++r) {
+        // training skips rows without a finite label or a positive weight
+        if ((y[r] < 0.0f || y[r] > 1.0f) && std::isfinite(y[r]) && (weights == nullptr || weights[r] > 0.0f)) {
+          Log::Fatal("Binary labels must be 0 or 1, but target %d has the label %g.", t, y[r]);
+        }
+      }
     }
   }
   const int32_t device_type = params.device_type;
