@@ -455,6 +455,7 @@ struct Config {
   // desc = max cache size in MB for historical histogram
   // desc = ``< 0`` means no limit
   // desc = **Note**: a limit that holds fewer histograms than ``num_leaves`` can change the model: a histogram that left the cache is built again from the data instead of being subtracted from its parent's, which rounds differently
+  // desc = ignored with monotone constraints and ``monotone_constraints_method=intermediate`` or ``advanced``, which need the histograms of all leaves
   // desc = the limit is per model. The members of an ensemble on the CPU share one set of histogram buffers, one per cache slot, each as large as the widest member using that slot needs. A wide member with few leaves beside a narrow member with many can so need more than either alone
   double histogram_pool_size = -1.0;
 

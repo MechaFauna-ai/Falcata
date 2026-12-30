@@ -122,3 +122,32 @@ def test_continuing_from_trees_that_break_an_unchanged_constraint_warns(device, 
     _train(params, data, 5, callbacks=[flc.reset_parameter(learning_rate=[0.1] * 5)])
     captured = capfd.readouterr()
     assert message not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("method", ["intermediate", "advanced"])
+def test_a_small_histogram_pool_keeps_the_constraints(method):
+    """The methods revise the splits of older leaves; without their histograms the old, invalid splits stayed."""
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        X = rng.normal(size=(2000, 10))
+        y = X[:, 0] + 0.5 * X[:, 1] * X[:, 2] + np.sin(2 * X[:, 3]) + 0.3 * rng.normal(size=2000)
+        constraints = [1, 1, -1, 1] + [0] * 6
+        models = []
+        for pool in (-1, 0.1):
+            params = {
+                "num_leaves": 31,
+                "num_threads": 2,
+                "device_type": "cpu",
+                "verbosity": -1,
+                "monotone_constraints": constraints,
+                "monotone_constraints_method": method,
+                "histogram_pool_size": pool,
+            }
+            models.append(flc.train(params, flc.Dataset(X, y), 30))
+        grid = np.linspace(-3, 3, 40)
+        for feature in range(4):
+            rows = np.repeat(X[:100], len(grid), axis=0)
+            rows[:, feature] = np.tile(grid, 100)
+            steps = np.diff(models[1].predict(rows).reshape(100, -1), axis=1) * constraints[feature]
+            assert steps.min() >= -1e-9
+        np.testing.assert_array_equal(models[1].predict(X), models[0].predict(X))

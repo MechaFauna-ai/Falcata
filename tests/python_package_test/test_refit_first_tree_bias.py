@@ -91,3 +91,17 @@ def test_refit_onto_zero_average_labels_shrinks_the_first_tree():
     for i in np.unique(leaf):
         # L2 at score 0: the Newton step is the leaf's mean label
         np.testing.assert_allclose(refit.get_leaf_output(0, int(i)), 0.1 * np.mean(y0[leaf == i]), rtol=1e-6, atol=1e-9)
+
+
+def test_refit_of_a_linear_split_gain_model_without_splits():
+    X = np.random.default_rng(0).normal(size=(200, 2))
+    y = X[:, 0]
+    params = {
+        "linear_tree": True,
+        "linear_split_gain": True,
+        "min_data_in_leaf": 150,
+        "device_type": "cpu",
+        "verbosity": -1,
+    }
+    model = flc.train(params, flc.Dataset(X, y), 5)
+    np.testing.assert_allclose(model.refit(X, y).predict(X), model.predict(X), atol=1e-12)

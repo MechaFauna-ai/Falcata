@@ -92,22 +92,41 @@ class MVSStrategy : public SampleStrategy {
     const double f = config_->bagging_fraction;
     const double p_floor = kMvsProbFloorRatio * f;
 
-    double sum_g2 = 0.0;
-    double sum_h2 = 0.0;
+    // sums are taken per block of rows, not per thread: they, and with them the sample, round the same with any number of
+    // threads
+    const int num_blocks = static_cast<int>(std::min<data_size_t>(64, num_data_ / 4096 + 1));
+    const auto block_begin = [this, num_blocks](int block) {
+      return static_cast<data_size_t>(static_cast<int64_t>(num_data_) * block / num_blocks);
+    };
+
+    std::vector<double> block_g2(static_cast<size_t>(num_blocks), 0.0);
+    std::vector<double> block_h2(static_cast<size_t>(num_blocks), 0.0);
     int any_nonfinite = 0;
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g2, sum_h2) reduction(|:any_nonfinite)
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      for (int k = 0; k < num_planes; ++k) {
-        const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
-        const double g = static_cast<double>(gradients[idx]);
-        const double h = static_cast<double>(hessians[idx]);
-        if (!std::isfinite(g) || !std::isfinite(h)) {
-          any_nonfinite = 1;
-        } else {
-          sum_g2 += g * g;
-          sum_h2 += h * h;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(|:any_nonfinite)
+    for (int block = 0; block < num_blocks; ++block) {
+      double local_g2 = 0.0;
+      double local_h2 = 0.0;
+      for (data_size_t i = block_begin(block); i < block_begin(block + 1); ++i) {
+        for (int k = 0; k < num_planes; ++k) {
+          const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
+          const double g = static_cast<double>(gradients[idx]);
+          const double h = static_cast<double>(hessians[idx]);
+          if (!std::isfinite(g) || !std::isfinite(h)) {
+            any_nonfinite = 1;
+          } else {
+            local_g2 += g * g;
+            local_h2 += h * h;
+          }
         }
       }
+      block_g2[static_cast<size_t>(block)] = local_g2;
+      block_h2[static_cast<size_t>(block)] = local_h2;
+    }
+    double sum_g2 = 0.0;
+    double sum_h2 = 0.0;
+    for (int block = 0; block < num_blocks; ++block) {
+      sum_g2 += block_g2[static_cast<size_t>(block)];
+      sum_h2 += block_h2[static_cast<size_t>(block)];
     }
     if (any_nonfinite != 0 || !std::isfinite(sum_g2) || !std::isfinite(sum_h2)) {
       Log::Fatal("Non-finite gradients or hessians encountered during MVS sampling.");
@@ -164,16 +183,14 @@ class MVSStrategy : public SampleStrategy {
       const double inv_log_w = static_cast<double>(kMvsHistBins - 1) / (log_max - log_min);
       const double exp_log_min = std::exp(log_min);
 
-      std::vector<uint64_t> tls_cnt(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0);
-      std::vector<double> tls_sum(static_cast<size_t>(nthreads) * static_cast<size_t>(kMvsHistBins + 1), 0.0);
+      std::vector<uint64_t> block_cnt(static_cast<size_t>(num_blocks) * static_cast<size_t>(kMvsHistBins + 1), 0);
+      std::vector<double> block_sum(static_cast<size_t>(num_blocks) * static_cast<size_t>(kMvsHistBins + 1), 0.0);
 
-      #pragma omp parallel num_threads(nthreads)
-      {
-        const int tid = omp_get_thread_num();
-        uint64_t* my_cnt = tls_cnt.data() + static_cast<size_t>(tid) * static_cast<size_t>(kMvsHistBins + 1);
-        double* my_sum = tls_sum.data() + static_cast<size_t>(tid) * static_cast<size_t>(kMvsHistBins + 1);
-        #pragma omp for schedule(static)
-        for (data_size_t i = 0; i < num_data_; ++i) {
+      #pragma omp parallel for num_threads(nthreads) schedule(static)
+      for (int block = 0; block < num_blocks; ++block) {
+        uint64_t* my_cnt = block_cnt.data() + static_cast<size_t>(block) * static_cast<size_t>(kMvsHistBins + 1);
+        double* my_sum = block_sum.data() + static_cast<size_t>(block) * static_cast<size_t>(kMvsHistBins + 1);
+        for (data_size_t i = block_begin(block); i < block_begin(block + 1); ++i) {
           double w2 = 0.0;
           for (int k = 0; k < num_planes; ++k) {
             const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(num_data_) + static_cast<size_t>(i);
@@ -198,11 +215,11 @@ class MVSStrategy : public SampleStrategy {
 
       std::vector<uint64_t> hist_cnt(kMvsHistBins + 1, 0);
       std::vector<double> hist_sum(kMvsHistBins + 1, 0.0);
-      for (int t = 0; t < nthreads; ++t) {
-        const size_t off = static_cast<size_t>(t) * static_cast<size_t>(kMvsHistBins + 1);
+      for (int block = 0; block < num_blocks; ++block) {
+        const size_t off = static_cast<size_t>(block) * static_cast<size_t>(kMvsHistBins + 1);
         for (int b = 0; b <= kMvsHistBins; ++b) {
-          hist_cnt[b] += tls_cnt[off + static_cast<size_t>(b)];
-          hist_sum[b] += tls_sum[off + static_cast<size_t>(b)];
+          hist_cnt[b] += block_cnt[off + static_cast<size_t>(b)];
+          hist_sum[b] += block_sum[off + static_cast<size_t>(b)];
         }
       }
 
@@ -288,6 +305,9 @@ class MVSStrategy : public SampleStrategy {
         bag_data_indices_[--right_pos] = i;
       }
     }
+    // ascending, as from the other samplers: the scores of the left-out rows are updated with iterators that only move
+    // forward in sparse columns
+    std::reverse(bag_data_indices_.data() + left_cnt, bag_data_indices_.data() + num_data_);
     if (left_cnt == 0) {
       // Empty draw: zero rows were kept (so zero gradients/hessians were modified in place).
       // Fall back cleanly to keeping all rows with identity index permutation [0..num_data-1].
