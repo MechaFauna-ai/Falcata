@@ -387,17 +387,18 @@ upward on CUDA 13+, plus PTX for the newest so future cards still run), which
 takes several times as long. That path was not timed for 1.1; for scale, a 1.1-era
 build of seven architectures (`sm_75` through `sm_120`, no PTX) took about
 2.5 minutes on the same machine (current release wheels also include `compute_120` PTX). To build for a card other than the one
-present, or to pick one explicitly:
+present, or to pick one explicitly (`--no-binary falcata` makes `pip` build from source; without it, `pip` takes the
+prebuilt wheel on Linux x86_64 and ignores the setting):
 
 ```bash
 # RTX 5090 = 120, RTX 4090 = 89, A100 = 80, T4 = 75
-pip install falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
+pip install falcata --no-binary falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
 ```
 
 No GPU? There is a CPU build, though it is not what this library is for:
 
 ```bash
-pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
+pip install falcata --no-binary falcata --config-settings=cmake.define.USE_CUDA=OFF
 ```
 
 **Multi-GPU training** on Linux works out of the box with source builds too:

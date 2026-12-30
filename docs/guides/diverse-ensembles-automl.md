@@ -478,7 +478,7 @@ model = flc.merge_boosters(boosters, weights=blend.weights, intercept=blend.inte
 - A constant column or group mean contributes 0 where it would be standardized. Its mass is not given to the others, and a warning is logged.
 - An empty group, or a candidate that is missing, listed twice or unknown, is an error. Leave a candidate out with `exclude=[...]`. `group_weights` and `member_weights` replace the equal masses.
 - For a single train/validation split, such as a time split, give the validation rows a `sample_weight` of 0: they do not affect the moments.
-- The C function is `FLC_EnsembleFitGroupBalancedBlend`. Like the other selectors, it fits on the CPU from a matrix in host memory. The merged `Booster` predicts on the CPU or CUDA.
+- The C function is `FLC_EnsembleFitGroupBalancedBlend`. `FLC_EnsembleFitGroupBalancedBlendCUDA` does the same on CUDA. The merged `Booster` predicts on the CPU or CUDA.
 
 ### Selecting by Pearson Correlation
 
@@ -498,7 +498,7 @@ res.oof_metric   # that correlation; higher is better
 - The rows are read twice, for the covariance matrix of the families in each fold. Shrinkage and cross-validation then work on those matrices.
 - A constant family gets weight 0. A constant target is an error. If no family correlates positively with the target, the blend is the best single family, with a warning.
 - An L2 residual stacker, if enabled, is still accepted by squared error.
-- Selection runs on the CPU for every `device_type`, like the other selectors ([#1277](https://github.com/MechaFauna-ai/Falcata/issues/1277) tracks the CUDA version).
+- `select_ensemble_weights` works on the CPU for arrays in host memory, unless you pass `device="cuda"`. With CUDA arrays it works on the GPU.
 
 ### Binary Decision Threshold Optimization
 

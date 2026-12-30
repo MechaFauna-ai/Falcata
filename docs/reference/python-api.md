@@ -324,7 +324,7 @@ falcata.DiverseEnsemble(
     meta_learner=None,                     # None ("auto" on max/tabarena when compression=None, "linear" otherwise) | "linear" | "gbdt_residual" | "auto"
     l2_eval_mode="fast",                   # "fast" (shared-L1 OOF gate) | "nested" (strictly outer-label-isolated nested CV gate, ~(nfold+1)x cost)
     batch_mode="all_at_once",              # "all_at_once" | "by_family"
-    device_type="cuda",
+    device_type=None,                      # None (picks a usable GPU, else the CPU) | "cuda" | "metal" | "cpu"
     seed=42,
     compression=None,
     compression_kwargs=None,

@@ -182,10 +182,9 @@ For instance:
        param = {'num_leaves': 31, 'objective': 'binary', 'device_type': 'cuda'}
        param['metric'] = 'auc'
 
-   ``device_type`` defaults to ``cpu``, inherited from LightGBM's parameter
-   set. Falcata's whole point is the CUDA learner, so set
-   ``'device_type': 'cuda'`` — on the ``Dataset`` as well as the booster — to
-   get it. See `Parameters <./Parameters.rst#device_type>`__.
+   A CUDA build uses ``cuda`` when ``device_type`` is not set and a usable GPU is
+   present, and logs one line about it. Set ``'device_type': 'cuda'`` or
+   ``'cpu'``, on the ``Dataset`` as well as the booster, to choose yourself. See `Parameters <./Parameters.rst#device_type>`__.
 
 -  You can also specify multiple eval metrics:
 

@@ -1714,7 +1714,11 @@ def fit_multiclass_temperature_cv(
     device: Optional[str] = None,
     gpu_device_id: int = -1,
 ) -> Dict[str, Any]:
-    """Native OpenMP C++ / CUDA CV-gated multiclass temperature scaling over ``(N, C)`` logits."""
+    """Native OpenMP C++ / CUDA CV-gated multiclass temperature scaling over ``(N, C)`` logits.
+
+    The temperature is applied only if it improves the log loss across the folds in ``fold_ids``. Without
+    ``fold_ids`` the result is always ``1.0``.
+    """
     use_cuda = _resolve_selector_cuda(device, logits, y, sample_weight, fold_ids)
     z_ptr, z_shape, _z_keep = _bind_float64_array(logits, ndim=2, name="logits")
     if z_shape[0] <= 0 or z_shape[1] < 2:

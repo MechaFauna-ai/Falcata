@@ -136,18 +136,20 @@ builds from source, which needs the CUDA toolkit (>= 11.0), CMake >= 3.28, a
 C++17 compiler, and Python >= 3.10. The source distribution vendors every
 dependency. The build compiles only for the GPU(s) in the machine (or all
 supported toolkit architectures when no GPU is visible). To pick an
-architecture explicitly:
+architecture explicitly (``--no-binary falcata`` makes ``pip`` build from source;
+without it, ``pip`` takes the prebuilt wheel on Linux x86_64 and ignores the
+setting):
 
 .. code:: sh
 
     # RTX 5090 = 120, RTX 4090 = 89, A100 = 80, T4 = 75
-    pip install falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
+    pip install falcata --no-binary falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
 
 There is a CPU build, though it is not what this library is for:
 
 .. code:: sh
 
-    pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
+    pip install falcata --no-binary falcata --config-settings=cmake.define.USE_CUDA=OFF
 
 Multi-GPU training (``num_gpu > 1``) is **Linux only** and enabled by default
 on Linux — both the prebuilt wheel and source builds load ``libnccl.so.2`` at
