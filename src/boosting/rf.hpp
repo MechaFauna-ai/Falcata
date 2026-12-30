@@ -266,7 +266,7 @@ class RF : public GBDT {
         objective_function_->InvalidateConstHessCache();
       }
       objective_function_->GetGradients(cuda_scores.RawData(), gradients_pointer_, hessians_pointer_);
-      ApplyRowMultToGradients(gradients_pointer_, hessians_pointer_);
+      ApplyRowMultToGradients(gradients_pointer_, hessians_pointer_, /*current_bag=*/false);
       SynchronizeCUDADevice(__FILE__, __LINE__);
       return;
     }
@@ -287,7 +287,7 @@ class RF : public GBDT {
     score_t* hess_ptr = (hessians_pointer_ != nullptr) ? hessians_pointer_ : hessians_.data();
     objective_function_->
       GetGradients(tmp_scores.data(), grad_ptr, hess_ptr);
-    ApplyRowMultToGradients(grad_ptr, hess_ptr);
+    ApplyRowMultToGradients(grad_ptr, hess_ptr, /*current_bag=*/false);
   }
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {

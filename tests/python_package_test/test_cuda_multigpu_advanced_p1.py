@@ -416,3 +416,118 @@ def test_negative_binomial_dispersion_follows_the_booster_on_two_gpus():
     for step, ((disp_one, pred_one), (disp_two, pred_two)) in enumerate(zip(run(1), run(2), strict=True)):
         assert disp_two == pytest.approx(disp_one, rel=1e-8), step
         np.testing.assert_allclose(pred_two, pred_one, rtol=1e-6, err_msg=str(step))
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+def test_random_forest_follows_new_labels_on_two_gpus(tree_learner):
+    """The forest kept the gradients of the old labels on the GPUs."""
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(6000, 5))
+    y = X[:, 0] + rng.normal(size=6000) * 0.1
+
+    def fit(num_gpu):
+        params = {
+            "objective": "regression",
+            "boosting": "rf",
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "deterministic": True,
+            "verbosity": -1,
+            "num_gpu": num_gpu,
+        }
+        if num_gpu > 1:
+            params["tree_learner"] = tree_learner
+        train = flc.Dataset(X, label=y, params=params, free_raw_data=False)
+        booster = flc.Booster(params, train)
+        for _ in range(3):
+            booster.update()
+        train.set_label(3.0 - y)
+        for _ in range(3):
+            booster.update()
+        return booster.predict(X)
+
+    np.testing.assert_allclose(fit(2), fit(1), rtol=0, atol=1e-5)
+
+
+def _relabelled_forest(X, y, new_y, num_rounds, group=None, row_mult=None, **params):
+    params = {
+        "boosting": "rf",
+        "device_type": "cuda",
+        "deterministic": True,
+        "min_data_in_leaf": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "verbosity": -1,
+        **params,
+    }
+    train = flc.Dataset(X, label=y, group=group, params=params, free_raw_data=False)
+    booster = flc.Booster(params, train)
+    if row_mult is not None:
+        booster.set_row_mult(row_mult)
+    booster.update()
+    train.set_label(new_y)
+    for _ in range(num_rounds):
+        booster.update()
+    return booster
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "feature"])
+def test_relabelled_forest_with_row_mult_on_two_gpus(tree_learner):
+    """The new gradients of rows outside the previous bag were those of another row."""
+    x = np.arange(4096) % 2.0
+    booster = _relabelled_forest(
+        x[:, None],
+        1.0 - x,
+        x,
+        3,
+        row_mult=np.ones(len(x), dtype=np.uint8),
+        objective="regression",
+        bagging_fraction=0.5,
+        bagging_freq=1,
+        num_leaves=2,
+        num_gpu=2,
+        tree_learner=tree_learner,
+    )
+    for i in range(1, 4):
+        pred = booster.predict(x[:, None], start_iteration=i, num_iteration=1)
+        np.testing.assert_allclose(pred, x, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "feature"])
+def test_relabelled_forest_drops_cached_gradient_codes_on_two_gpus(tree_learner):
+    """Feature-parallel learners kept histogram codes of the old gradients, which are at the same address."""
+    X = np.stack(np.meshgrid(np.arange(64.0), np.arange(64.0)), axis=-1).reshape(-1, 2)
+    booster = _relabelled_forest(
+        X,
+        (X[:, 0] >= 32).astype(np.float64),
+        (X[:, 1] >= 32).astype(np.float64),
+        1,
+        objective="binary",
+        quant_mode="none",
+        bagging_fraction=0.9999,
+        bagging_freq=1,
+        num_leaves=2,
+        num_gpu=2,
+        tree_learner=tree_learner,
+    )
+    assert [t["tree_structure"]["split_feature"] for t in booster.dump_model()["tree_info"]] == [0, 1]
+
+
+def test_relabelled_goss_forest_keeps_objective_draws_on_two_gpus():
+    """The gradients were computed once more than on one GPU, which advanced the random numbers of the objective."""
+    X = np.random.default_rng(1).normal(size=(256, 3))
+    y = np.tile([0.0, 1.0], 128)
+    params = {
+        "group": [2] * 128,
+        "objective": "rank_xendcg",
+        "data_sample_strategy": "goss",
+        "objective_seed": 5,
+        "learning_rate": 0.1,
+        "num_leaves": 7,
+    }
+    one = _relabelled_forest(X, y, 1.0 - y, 1, **params)
+    two = _relabelled_forest(X, y, 1.0 - y, 1, num_gpu=2, tree_learner="feature", **params)
+    # only the tree after the new labels: several GPUs draw again for every tree, one GPU does not
+    pred_one, pred_two = (b.predict(X, start_iteration=1, num_iteration=1) for b in (one, two))
+    np.testing.assert_allclose(pred_two, pred_one, rtol=0, atol=0.02)

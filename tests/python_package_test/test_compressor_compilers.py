@@ -145,7 +145,8 @@ def test_compilers_train_diverse_ensemble_and_sklearn() -> None:
     try:
         fil = ens.compress("compiler-fil")
     except flc.basic.FalcataError as exc:
-        if "USE_CUDA=ON" in str(exc):
+        # a CPU build, or a CUDA build on a machine without a GPU
+        if "USE_CUDA=ON" in str(exc) or "no CUDA-capable device" in str(exc):
             fil = None
         else:
             raise

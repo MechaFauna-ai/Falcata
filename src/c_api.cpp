@@ -1536,6 +1536,34 @@ void Booster::CheckOrdinalTrainFieldsUnchanged() const {
   }
 }
 
+#ifdef USE_CUDA
+// Selects the GPU that holds the labels of a Dataset; restores the caller's on destruction.
+class LabelDeviceGuard {
+ public:
+  explicit LabelDeviceGuard(const Dataset* data) {
+    const CUDAMetadata* metadata = data->metadata().cuda_metadata();
+    cudaPointerAttributes attributes;
+    if (metadata == nullptr || metadata->cuda_label() == nullptr ||
+        cudaPointerGetAttributes(&attributes, metadata->cuda_label()) != cudaSuccess || attributes.device < 0 ||
+        cudaGetDevice(&caller_device_) != cudaSuccess || caller_device_ == attributes.device) {
+      return;
+    }
+    switched_ = cudaSetDevice(attributes.device) == cudaSuccess;
+  }
+  ~LabelDeviceGuard() {
+    if (switched_) {
+      (void)cudaSetDevice(caller_device_);
+    }
+  }
+  LabelDeviceGuard(const LabelDeviceGuard&) = delete;
+  LabelDeviceGuard& operator=(const LabelDeviceGuard&) = delete;
+
+ private:
+  int caller_device_ = -1;
+  bool switched_ = false;
+};
+#endif  // USE_CUDA
+
 // The objective and the training metrics hold pointers into the training Dataset's metadata (labels, weights,
 // query boundaries). FLC_DatasetSetField on that Dataset after the Booster was created reallocates them: a new
 // group layout left lambdarank reading the freed query boundaries (heap-use-after-free), and new or cleared
@@ -1554,6 +1582,10 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
   if (train_data_ == nullptr || train_data_->field_version() == train_data_field_version_) {
     return;
   }
+  #ifdef USE_CUDA
+  // the caller can have selected another GPU since (e.g. torch.cuda.set_device); the new objective belongs to the data's
+  const LabelDeviceGuard device_guard(train_data_);
+  #endif  // USE_CUDA
   CheckOrdinalTrainFieldsUnchanged();
   vector_leaf_cpu::CheckObliviousHessians(&config_, train_data_->metadata());
   std::unique_ptr<ObjectiveFunction> objective(
