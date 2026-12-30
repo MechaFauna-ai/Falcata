@@ -8,9 +8,10 @@ combinations and verifies each one in an isolated child process:
   1. clean completion: no crash, abort, hang, or unexpected error;
   2. emission contract: 0 < num_trees <= rounds * per_iter and whole
      iterations only;
-  3. finite predictions across normal, raw_score, and pred_leaf modes;
-  4. bit-exact serialization round-trip via model_to_string() and, for
-     non-linear trees, via FALB binary save_model(..., format="falb");
+  3. finite predictions (normal and raw_score) plus valid in-range leaf
+     indices (pred_leaf);
+  4. bit-exact serialization round-trip via model_to_string() and FALB binary
+     save_model(..., format="falb");
   5. bit-exact determinism when retrained with deterministic=True;
   6. leaf integrity: no empty leaves in grown trees, unit-hessian leaf counts
      respect min_data_in_leaf, and linear trees never fit linear coefficients
@@ -326,11 +327,13 @@ def check_leaf_invariants(model_str, spec):
     min_data = spec["min_data_in_leaf"]
     strict_unit_hess = (
         spec["weight_mode"] in ("none", "uniform")
-        and spec["objective"] in ("regression", "regression_l1")
+        and spec["objective"] in ("regression", "regression_l1", "huber")
         and not spec["use_quantized_grad"]
     )
+    tree_num_leaves = []
     for idx, t in enumerate(parse_tree_blocks(model_str)):
         num_leaves = int(t.get("num_leaves", "1"))
+        tree_num_leaves.append(num_leaves)
         if num_leaves <= 1:
             continue
         leaf_counts = [int(x) for x in t["leaf_count"].split()]
@@ -343,13 +346,18 @@ def check_leaf_invariants(model_str, spec):
                 )
         if t.get("is_linear") == "1":
             # Guard the #1548 invariant: linear fits must not be created on leaves below min_data_in_leaf.
-            leaf_num_feats = [int(x) for x in t.get("leaf_num_features", "").split()]
+            assert "num_features" in t, f"tree {idx}: linear tree missing num_features field"
+            leaf_num_feats = [int(x) for x in t["num_features"].split()]
+            assert len(leaf_num_feats) == num_leaves, (
+                f"tree {idx}: num_features len {len(leaf_num_feats)} != {num_leaves}"
+            )
             for li, (cnt, nf) in enumerate(zip(leaf_counts, leaf_num_feats)):
                 if nf > 0:
                     assert cnt >= min_data, (
                         f"tree {idx} linear leaf {li}: leaf_count={cnt} < min_data_in_leaf={min_data} "
                         f"with {nf} linear features"
                     )
+    return tree_num_leaves
 
 
 spec = json.loads(sys.argv[1])
@@ -457,25 +465,32 @@ assert got > 0 and got % per_iter == 0, f"tree count {got} is not a whole number
 X_val = X[k:]
 pred = bst1.predict(X_val)
 pred_raw = bst1.predict(X_val, raw_score=True)
-pred_leaf = bst1.predict(X_val, pred_leaf=True)
+pred_leaf = np.asarray(bst1.predict(X_val, pred_leaf=True))
 assert np.all(np.isfinite(pred)), "non-finite predictions"
 assert np.all(np.isfinite(pred_raw)), "non-finite raw_score predictions"
-assert np.all(np.isfinite(pred_leaf)), "non-finite pred_leaf predictions"
+
+# Leaf invariants and pred_leaf shape/range validation
+tree_num_leaves = check_leaf_invariants(model_str1, spec)
+assert len(tree_num_leaves) == got, f"parsed {len(tree_num_leaves)} trees != num_trees() {got}"
+if got == 1 and pred_leaf.ndim == 1:
+    pred_leaf = pred_leaf.reshape(-1, 1)
+assert pred_leaf.shape == (len(X_val), got), f"pred_leaf shape {pred_leaf.shape} != ({len(X_val)}, {got})"
+for ti, nl in enumerate(tree_num_leaves):
+    col = pred_leaf[:, ti]
+    assert int(col.min()) >= 0 and int(col.max()) < nl, (
+        f"tree {ti}: pred_leaf out of range [0, {nl - 1}]: min={int(col.min())}, max={int(col.max())}"
+    )
 
 # Text serialization round-trip
 pred_txt = flc.Booster(model_str=model_str1).predict(X_val)
 assert np.array_equal(pred, pred_txt), "text round-trip prediction mismatch"
 
-# FALB binary serialization round-trip (FALB v1 does not store linear trees)
-if not spec["linear_tree"]:
-    with tempfile.TemporaryDirectory() as td:
-        falb_path = str(pathlib.Path(td) / "model.falb")
-        bst1.save_model(falb_path, format="falb")
-        pred_falb = flc.Booster(model_file=falb_path).predict(X_val)
-        assert np.array_equal(pred, pred_falb), "FALB round-trip prediction mismatch"
-
-# Leaf invariants
-check_leaf_invariants(model_str1, spec)
+# FALB binary serialization round-trip
+with tempfile.TemporaryDirectory() as td:
+    falb_path = str(pathlib.Path(td) / "model.falb")
+    bst1.save_model(falb_path, format="falb")
+    pred_falb = flc.Booster(model_file=falb_path).predict(X_val)
+    assert np.array_equal(pred, pred_falb), "FALB round-trip prediction mismatch"
 
 # Bit-exact determinism check
 bst2 = train_once()
