@@ -25,6 +25,7 @@ from .basic import (
     _has_metal_predictor,
     _link_scale_offset,
     _log_info,
+    _log_warning,
     _numpy_to_device_of,
     _offset_argument,
     _param_dict_to_str,
@@ -3130,6 +3131,14 @@ class DiverseEnsemble:
             assert feats is not None
             parsed_map[col] = feats
         return self._expand_datetime_frame(X, fitted_cols, parsed_map)
+
+    def expand_datetimes(self, X: Any) -> Any:
+        """Replace the date columns that ``parse_datetimes`` found during ``fit`` by their numeric features.
+
+        The Booster of :meth:`to_booster` expects these columns instead of the date columns:
+        ``ens.to_booster().predict(ens.expand_datetimes(X))``. Returns ``X`` unchanged if ``fit`` found none.
+        """
+        return self._apply_parse_datetimes(X)
 
     def transform_features(self, X: Any, *, device: Optional[str] = None) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
@@ -7793,19 +7802,24 @@ class DiverseEnsemble:
                     return False
         return True
 
+    def _in_training_column_order(self, X: Any) -> Any:
+        """Put the columns of a DataFrame that has exactly the training columns in the order of ``fit``."""
+        expected_names = getattr(self, "feature_names_", None)
+        if expected_names is None or not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        got_names = [str(c) for c in X.columns]
+        if got_names == list(expected_names) or sorted(got_names) != sorted(expected_names):
+            return X
+        str_to_col = {str(c): c for c in X.columns}
+        return X[[str_to_col[n] for n in expected_names]] if len(str_to_col) == len(got_names) else X
+
     def _prepare_df_for_compressed_hybrid(self, X: Any, *, validate_features: bool = False) -> Any:
         """Align DataFrame column order and coerce string/non-category vocab columns for compressed native hybrids."""
         if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
             return X
         import pandas as _pd  # noqa: PLC0415
 
-        df = X
-        expected_names = getattr(self, "feature_names_", None)
-        if expected_names is not None and not validate_features:
-            got_names = [str(c) for c in df.columns]
-            if got_names != list(expected_names) and set(got_names) == set(expected_names):
-                str_to_col = {str(c): c for c in df.columns}
-                df = df[[str_to_col[n] for n in expected_names]]
+        df = X if validate_features else self._in_training_column_order(X)
         nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
         prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
         all_vocabs = {**prom_vocabs, **nt_cat_vocabs}
@@ -7826,7 +7840,19 @@ class DiverseEnsemble:
         stacked ensembles, and raw-space ``log1p`` / RFF / TabM neural hybrids export as a native
         C++ ``CompositeBoosting`` ``Booster`` supporting CPU inference, ``FLCC``/``.falb`` and text
         persistence, and ``compress("auto")``.
+
+        If ``fit`` found date columns (see ``parse_datetimes`` and ``datetime_cols_parsed_``), the Booster expects
+        them replaced by their numeric features: pass it ``ens.expand_datetimes(X)``.
         """
+        booster = self._to_booster()
+        if getattr(self, "_datetime_specs", None):
+            _log_warning(
+                f"The Booster expects the date columns {self.datetime_cols_parsed_} replaced by numeric features. Pass it "
+                "ens.expand_datetimes(X), or fit with parse_datetimes=False."
+            )
+        return booster
+
+    def _to_booster(self) -> Booster:
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         if self.selection_.prediction_space != "raw":
@@ -7930,7 +7956,7 @@ class DiverseEnsemble:
                 "This ensemble predicts with a compressed model, for which there are no feature contributions. Use "
                 "to_booster().shap_explanation(X) to explain the full model."
             )
-        booster = self.to_booster()
+        booster = self._to_booster()
         from .explain import _shap_explanation  # noqa: PLC0415
 
         X_model = self._apply_parse_datetimes(X)
@@ -7983,7 +8009,7 @@ class DiverseEnsemble:
             assert self._l2_surviving_weights is not None
             l2_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
             if method == "auto":
-                self.compressed_model_ = _compress(self.to_booster(), method="auto", **l2_kw)
+                self.compressed_model_ = _compress(self._to_booster(), method="auto", **l2_kw)
             else:
                 comp_l2 = _compress(self.l2_booster_, method=method, **l2_kw)
                 sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
@@ -8009,7 +8035,7 @@ class DiverseEnsemble:
             )
         ):
             auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
-            self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
+            self.compressed_model_ = _compress(self._to_booster(), method="auto", **auto_kw)
         elif has_signed:
             raise FalcataError(
                 f"Models with signed_magnitude members can only be compressed with method='auto', got {method!r}."
@@ -8363,6 +8389,9 @@ class DiverseEnsemble:
         if offset is not None or exposure is not None:
             return self._predict_with_offset(X, *_offset_argument(offset, exposure), raw_score, kwargs)
         X = self._apply_parse_datetimes(X)
+        if not kwargs.get("validate_features"):
+            # trees read columns by position, RFF and neural members by name
+            X = self._in_training_column_order(X)
         if self.compressed_model_ is not None:
             has_comp_hybrid = bool(
                 getattr(self, "linear_booster_", None) is not None
@@ -8392,10 +8421,10 @@ class DiverseEnsemble:
                 if self.signed_magnitude_boosters_ and wants_gpu:
                     # A compressed composite runs on the CPU only.
                     X = self._prepare_df_for_compressed_hybrid(X)
-                    return _host_or_device_f64(self.to_booster().predict(X, raw_score=raw_score, **kwargs))
+                    return _host_or_device_f64(self._to_booster().predict(X, raw_score=raw_score, **kwargs))
                 if _is_scipy_spmatrix(X):
                     return np.asarray(
-                        self.to_booster().predict(X, raw_score=raw_score, **kwargs),
+                        self._to_booster().predict(X, raw_score=raw_score, **kwargs),
                         dtype=np.float64,
                     )
                 if has_comp_hybrid:

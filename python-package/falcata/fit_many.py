@@ -351,6 +351,13 @@ def fit_many(
                         raise ValueError(f"Unknown task code {code!r}; expected 0 (regression) or 1 (binary).")
                 task_arr = np.ascontiguousarray(codes, dtype=np.int32)
 
+            for j in np.flatnonzero(task_arr == _TASK_MAP["binary"]):
+                if np.any((y_tm[j] < 0.0) | (y_tm[j] > 1.0)):
+                    raise ValueError(
+                        f"Binary labels must be 0 or 1, but target {j} has values from {np.nanmin(y_tm[j]):g} to "
+                        f"{np.nanmax(y_tm[j]):g}."
+                    )
+
         # Seeds
         seed_arr: Optional[np.ndarray] = None
         if seeds is not None:

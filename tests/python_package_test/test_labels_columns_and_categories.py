@@ -1,0 +1,110 @@
+"""Inputs that were accepted and gave wrong predictions without an error."""
+
+import pickle
+
+import numpy as np
+import pytest
+
+import falcata as flc
+from falcata.irf import IterativeRandomForest
+from falcata.multilabel import FalcataClassifierChain, MultiOutputFalcataClassifier
+
+pd = pytest.importorskip("pandas")
+
+PARAMS = {"num_threads": 2, "verbosity": -1}
+
+
+@pytest.mark.parametrize("labels", [(1, 2), (-1, 1), (0, 2)])
+@pytest.mark.parametrize(
+    "fit",
+    [
+        lambda X, Y: flc.fit_many(X, Y, tasks=["regression", "binary"], n_estimators=3, device="cpu"),
+        MultiOutputFalcataClassifier(n_estimators=3, device="cpu").fit,
+        FalcataClassifierChain(n_estimators=3, device="cpu").fit,
+        lambda X, Y: IterativeRandomForest(n_estimators=3, n_bootstrap=2, device="cpu").fit(X, Y[:, 1]),
+    ],
+    ids=["fit_many", "multi_output", "chain", "irf"],
+)
+def test_binary_labels_other_than_0_and_1_are_refused(fit, labels):
+    X = np.random.default_rng(0).normal(size=(200, 3))
+    Y = np.column_stack([X[:, 1] > 0, np.where(X[:, 0] > 0, labels[1], labels[0])])
+    with pytest.raises(ValueError, match="Binary labels must be 0 or 1"):
+        fit(X, Y)
+
+
+def test_fit_many_takes_any_label_for_regression():
+    X = np.random.default_rng(0).normal(size=(200, 3))
+    flc.fit_many(X, np.column_stack([X[:, 0] * 5, X[:, 0] > 0]), tasks=["regression", "binary"], n_estimators=3)
+
+
+@pytest.mark.parametrize("members", [{}, {"rff_kernel": True}])
+def test_diverse_ensemble_predict_does_not_depend_on_the_column_order(members):
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.normal(size=(800, 6)), columns=list("abcdef"))
+    y = 2 * X["a"] + X["b"] - X["c"] * X["d"] + 0.3 * rng.normal(size=800)
+    ensemble = flc.DiverseEnsemble(
+        task="regression", preset="fast", nfold=3, num_boost_round=20, device_type="cpu", base_params=PARAMS, **members
+    ).fit(X, y)
+    want = ensemble.predict(X)
+    np.testing.assert_array_equal(ensemble.predict(X[list("fedcba")]), want)
+    # without names, columns are read by position
+    np.testing.assert_allclose(ensemble.predict(X.to_numpy()), want, rtol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", ["category", "object"])
+def test_booster_of_an_ensemble_with_a_date_column(dtype):
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.normal(size=(600, 2)), columns=["a", "b"])
+    X["day"] = pd.Series(pd.date_range("2020-01-01", periods=600, freq="7h").strftime("%Y-%m-%d")).astype(dtype)
+    y = X["a"] + 0.01 * np.arange(600)
+    ensemble = flc.DiverseEnsemble(
+        task="regression", preset="fast", nfold=3, num_boost_round=10, device_type="cpu", base_params=PARAMS
+    ).fit(X, y)
+    assert ensemble.datetime_cols_parsed_ == ["day"]
+    with pytest.warns(UserWarning, match=r"expand_datetimes\(X\)"):
+        booster = ensemble.to_booster()
+    np.testing.assert_allclose(booster.predict(ensemble.expand_datetimes(X)), ensemble.predict(X), rtol=1e-6)
+
+
+CATEGORIES = {
+    "strings": ["ant", "bee", "cat", "dog"],
+    "integers": [3, 5, 8, 9],
+    "timestamps": list(pd.date_range("2024-01-01", periods=4)),
+}
+
+
+@pytest.mark.parametrize("kind", CATEGORIES)
+@pytest.mark.parametrize("pool_type", ["CatCTRPool", "FeaturePool"])
+def test_saved_pools_keep_the_pandas_categories(pool_type, kind, tmp_path):
+    values = CATEGORIES[kind]
+    rng = np.random.default_rng(0)
+    codes = rng.integers(0, 4, size=1000)
+    y = codes * 10.0
+    X = pd.DataFrame(
+        {"k": pd.Categorical([values[c] for c in codes], categories=values), "x": rng.normal(size=1000) + y}
+    )
+    pool = (
+        flc.CatCTRPool(max_order=1, priors=(1.0,))
+        if pool_type == "CatCTRPool"
+        else flc.FeaturePool(min_interaction_gain=0.0)
+    )
+    pool.fit_transform(X, y)
+    pool.save(tmp_path / "pool.txt")
+    # a test set without the first category numbers the others differently
+    test = pd.DataFrame({"k": pd.Categorical([values[1], values[3], values[2]], categories=values[1:]), "x": [0.0] * 3})
+    want = pool.transform(test, copy_orig=False).to_numpy()
+    for restored in (type(pool).load(tmp_path / "pool.txt"), pickle.loads(pickle.dumps(pool))):
+        np.testing.assert_array_equal(restored.transform(test, copy_orig=False).to_numpy(), want)
+
+
+def test_a_pool_with_unusual_categories_can_be_pickled_but_not_saved_as_text():
+    codes = np.random.default_rng(0).integers(0, 4, size=400)
+    X = pd.DataFrame({"k": pd.cut(codes, 4), "x": np.arange(400.0)})
+    pool = flc.CatCTRPool(max_order=1, priors=(1.0,))
+    pool.fit_transform(X, codes.astype(float))
+    np.testing.assert_array_equal(
+        pickle.loads(pickle.dumps(pool)).transform(X, copy_orig=False).to_numpy(),
+        pool.transform(X, copy_orig=False).to_numpy(),
+    )
+    with pytest.raises(TypeError, match="Interval"):
+        pool.to_string()

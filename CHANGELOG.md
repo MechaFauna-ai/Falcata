@@ -24,6 +24,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
   With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
   from run to run; `deterministic=true` prevents it.
+- Changed: `DiverseEnsemble.predict` puts the columns of a DataFrame in training order. Before, trees read them by
+  position and RFF and neural members by name, so reordered columns gave wrong predictions without an error.
+- Added: `DiverseEnsemble.expand_datetimes(X)`. The `Booster` of `to_booster()` expects date columns that
+  `parse_datetimes` found replaced by their numeric features; `to_booster()` now warns about it.
+- Fixed: `CatCTRPool.save` and `to_string` lost the pandas categories, so a loaded pool could encode data with another
+  category list wrongly. `FeaturePool.save` now takes date categories.
+- Fixed: `fit_many(tasks="binary")`, `MultiOutputFalcataClassifier`, `FalcataClassifierChain` and
+  `IterativeRandomForest` accepted binary labels other than 0 and 1 and predicted one class for every row. They are now
+  an error.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.
