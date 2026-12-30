@@ -698,7 +698,9 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
   if (!solved) {
     // Non-finite normal equations or overflow: fall back to the constant leaf
     // output (for refit, decay existing feature coefficients toward zero).
-    if (is_refit) {
+    if (is_refit && options.old_tree != nullptr) {
+      StoreRefitConstant(tree, *options.old_tree, leaf, features_inner, old_coeff_idx, train_data, decay_rate);
+    } else if (is_refit) {
       const double old_const = tree->LeafConst(leaf);
       const std::vector<double> old_coeffs = tree->LeafCoeffs(leaf);
       tree->SetLeafConst(
@@ -753,20 +755,57 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
   }
 }
 
-void StoreRefitConstant(Tree* tree, int leaf,
+bool KeepsConstant(int num_feat, int complete_rows, int min_rows, const Tree* old_tree, int leaf,
+                   bool plain_leaves_constant) {
+  if (old_tree != nullptr && old_tree->data_count(~leaf) > 0) {
+    min_rows = std::min(min_rows, old_tree->data_count(~leaf));
+  }
+  if (complete_rows < num_feat + 1 || (num_feat > 0 && complete_rows < min_rows)) {
+    return true;
+  }
+  return plain_leaves_constant && num_feat == 0 && old_tree->LeafFeatures(leaf).empty();
+}
+
+bool PlainLeavesKeepConstant(const Tree* old_tree, double lambda_l1) {
+  if (old_tree == nullptr) {
+    return false;
+  }
+  bool seen = false;
+  bool has_slopes = false;
+  for (int leaf = 0; leaf < old_tree->num_leaves(); ++leaf) {
+    if (!old_tree->LeafFeatures(leaf).empty()) {
+      has_slopes = true;
+      continue;
+    }
+    const double leaf_const = old_tree->LeafConst(leaf);
+    const double leaf_output = old_tree->LeafOutput(leaf);
+    // a binary model can hold the outputs, but not the intercepts, as float
+    if (std::fabs(leaf_const - leaf_output) > 2e-7 * std::max(std::fabs(leaf_const), std::fabs(leaf_output))) {
+      return false;
+    }
+    seen = seen || std::fabs(leaf_output) > kZeroThreshold;  // both rules give 0 for gradients that cancel
+  }
+  // Only 0 in all leaves: the gradients cannot cancel in every leaf, the splits would have had no gain. The L1 penalty,
+  // which intercepts do not have, set them to 0.
+  return seen || (lambda_l1 > 0.0 && !has_slopes);
+}
+
+void StoreRefitConstant(Tree* tree, const Tree& old_tree, int leaf,
                         const std::vector<int>& features_inner,
-                        const Dataset* train_data,
-                        double decay_rate, double shrinkage) {
-  const double old_const = tree->LeafConst(leaf);
-  tree->SetLeafConst(
-      leaf, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf) * shrinkage);
+                        const std::vector<int>& old_coeff_idx,
+                        const Dataset* train_data, double decay_rate) {
+  const std::vector<double> old_coeffs = old_tree.LeafCoeffs(leaf);
   std::vector<int> features_raw(features_inner.size());
+  std::vector<double> coeffs(features_inner.size());
   for (size_t i = 0; i < features_inner.size(); ++i) {
     features_raw[i] = train_data->RealFeatureIndex(features_inner[i]);
+    coeffs[i] = decay_rate * old_coeffs[old_coeff_idx[i]];
   }
+  const double step = tree->LeafOutput(leaf) - decay_rate * old_tree.LeafOutput(leaf);
+  tree->SetLeafConst(leaf, decay_rate * old_tree.LeafConst(leaf) + step);
   tree->SetLeafFeaturesInner(leaf, features_inner);
   tree->SetLeafFeatures(leaf, features_raw);
-  tree->SetLeafCoeffs(leaf, std::vector<double>(features_inner.size(), 0.0));
+  tree->SetLeafCoeffs(leaf, coeffs);
 }
 
 }  // namespace LinearLeafSolver

@@ -13953,7 +13953,7 @@ Tree* CUDASingleGPUTreeLearner::FitByPartition(const Tree* old_tree, const std::
   last_tree_is_linear_ = false;
   if (config_->linear_tree && old_tree->is_linear()) {
     CHECK(leaf_pred != nullptr);
-    RefitLinearCUDA(static_cast<CUDATree*>(tree), *leaf_pred, gradients, hessians);
+    RefitLinearCUDA(static_cast<CUDATree*>(tree), *old_tree, *leaf_pred, gradients, hessians);
     last_tree_is_linear_ = true;
   }
   // ResetByLeafPred / ResetByDeviceLeafPred only populated the row -> leaf map; defer per-leaf index window
@@ -15476,12 +15476,11 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   }
   const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
       num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
-  const int min_data_in_leaf = config_->min_data_in_leaf;
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];
-    if (complete_rows < std::max(num_feat + 1, min_data_in_leaf)) {
-      // degenerate or under-populated leaf: constant model (matches CPU non-refit branch)
+    if (LinearLeafSolver::KeepsConstant(num_feat, complete_rows, config_->min_data_in_leaf, nullptr, leaf, false)) {
+      // too few complete rows for a linear model: a constant leaf (CPU non-refit branch, #1548)
       tree->SetLeafConst(leaf, tree->LeafOutput(leaf));
       continue;
     }
@@ -15506,8 +15505,9 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   }
 }
 
-void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector<int>& leaf_pred,
-                                               const score_t* gradients, const score_t* hessians) const {
+void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const Tree& old_tree,
+                                               const std::vector<int>& leaf_pred, const score_t* gradients,
+                                               const score_t* hessians) const {
   const int num_leaves = tree->num_leaves();
   const data_size_t num_rows = static_cast<data_size_t>(leaf_pred.size());
 
@@ -15596,12 +15596,15 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector
   }
   const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
       num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(&old_tree, config_->lambda_l1);
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];
-    if (complete_rows < num_feat + 1) {
-      // too few complete rows: a constant leaf, decayed from the old constant (CPU refit branch)
-      LinearLeafSolver::StoreRefitConstant(tree, leaf, leaf_feat_inner[leaf], train_data_, decay_rate, shrinkage);
+    if (LinearLeafSolver::KeepsConstant(num_feat, complete_rows, config_->min_data_in_leaf, &old_tree, leaf,
+                                        plain_leaves_constant)) {
+      // a constant leaf (CPU refit branch)
+      LinearLeafSolver::StoreRefitConstant(tree, old_tree, leaf, leaf_feat_inner[leaf], leaf_old_coeff_idx[leaf],
+                                           train_data_, decay_rate);
       continue;
     }
     const double* xtg = h_gram.data() + gram_offset[leaf];
@@ -15616,6 +15619,7 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector
     solve_opts.learning_rate = learning_rate;
     solve_opts.feature_scales = feature_scales_ptr;
     solve_opts.num_feature_scales = num_feature_scales;
+    solve_opts.old_tree = &old_tree;
     LinearLeafSolver::SolveAndStore(
         tree, leaf, num_feat, xthx, xtg, leaf_feat_inner[leaf], train_data_, lambda,
         /*is_refit=*/true, decay_rate, shrinkage, leaf_old_coeff_idx[leaf],

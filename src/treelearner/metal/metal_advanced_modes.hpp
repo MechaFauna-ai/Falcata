@@ -250,11 +250,12 @@ class MetalAdvancedModes {
   /*! \brief Scan raw numerical columns for non-finite values (linear_tree=true). */
   void InitLinearTree(const Dataset* train_data);
 
-  /*! \brief Fit per-leaf ridge regression models via LinearLeafSolver::SolveAndStore. */
+  /*! \brief Fit per-leaf ridge regression models via LinearLeafSolver::SolveAndStore. old_tree: the tree that a refit
+   *  replaces, else nullptr. */
   void FitLinearLeaves(Tree* tree,
                        const Dataset* train_data,
                        const Config* config,
-                       bool is_refit,
+                       const Tree* old_tree,
                        const score_t* gradients,
                        const score_t* hessians,
                        bool is_first_tree,

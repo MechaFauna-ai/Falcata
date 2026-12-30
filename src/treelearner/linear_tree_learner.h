@@ -44,7 +44,8 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   void GetLeafMap(Tree* tree) const;
 
   template<bool HAS_NAN>
-  void CalculateLinear(Tree* tree, bool is_refit, const score_t* gradients, const score_t* hessians, bool is_first_tree) const;
+  void CalculateLinear(Tree* tree, const Tree* old_tree, const score_t* gradients, const score_t* hessians,
+                       bool is_first_tree) const;
 
   Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const override;
 

@@ -6623,7 +6623,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       EnsureRootIndicesMaterialized();
       EnsureObliviousIndicesMaterialized(tree_ptr->num_leaves());
       const bool skip_first_linear = is_first_tree && !config_->linear_split_gain;
-      adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*is_refit=*/false,
+      adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*old_tree=*/nullptr,
                             gradients, hessians, skip_first_linear,
                             metal_->indices_ptr, leaf_begin_, leaf_count_,
                             is_constant_hessian_);
@@ -7727,7 +7727,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
   }
   SetRefitLeafOutputs(tree.get(), leaf_sum_grad, leaf_sum_hess, leaf_cnt);
   if (old_tree->is_linear() && adv_ != nullptr) {
-    adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
+    adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                           gradients, hessians, /*is_first_tree=*/false,
                           metal_->indices_ptr, leaf_begin_, leaf_count_,
                           is_constant_hessian_);
@@ -7781,7 +7781,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
     for (int l = 0; l < num_leaves; ++l) leaf_cnt[l] = leaf_count_[l];
     SetRefitLeafOutputs(tree.get(), leaf_sum_grad, leaf_sum_hess, leaf_cnt);
     if (old_tree->is_linear() && adv_ != nullptr) {
-      adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
+      adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                             gradients, hessians, /*is_first_tree=*/false,
                             metal_->indices_ptr, leaf_begin_, leaf_count_,
                             is_constant_hessian_);

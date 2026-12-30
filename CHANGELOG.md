@@ -43,6 +43,17 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).
 - Fixed: `boosting=rf` on several GPUs kept growing trees for the old labels after `Dataset.set_label` during training.
 - Fixed: `boosting=rf` with `row_mult` gave rows outside the previous bag the gradient of another row after `Dataset.set_label` during training, on all devices.
+- Fixed: `linear_tree=true` could diverge with row weights or other varying Hessians, mostly with quantized gradients: a
+  leaf can hold fewer rows than `min_data_in_leaf`, because the split search only estimates the counts. A leaf with fewer
+  complete rows than that now keeps its constant output, on the CPU, CUDA and Metal (#1548).
+- Fixed: `refit` of `linear_tree=true` models started from zero instead of the average of the labels, so that a refit on
+  the training data moved the predictions far away, and applied the learning rate twice to leaves without a linear model
+  when the data has missing values. Merged models with linear trees are fixed too.
+- Fixed: `refit` with an `init_score` ignored the learning rate in the first tree; `refit` on data without a usable
+  feature started from the average for models trained with `boost_from_average=false`; and `refit` of merged models used
+  the average and the last learning rate of `boosting=dart` members instead of their own start.
+- Fixed: `refit` gave NaN when all weights are 0; it ignored that training starts from the average on top of an
+  `exposure`; and it did not set a first tree without splits to the average with `boost_from_average=false`.
 - Fixed: CUDA learner, trainer, objective, and container destructors
   (`CUDAHistogramConstructor`, `CUDABestSplitFinder`, `CUDADataPartition`,
   `PrefillMetaBatch`, `CUDAMulticlassTrainer`, `CUDAEnsembleTrainer`,
