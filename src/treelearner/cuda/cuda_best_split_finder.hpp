@@ -94,7 +94,8 @@ class CUDABestSplitFinder {
 
   void InitFeatureMetaInfo(const Dataset* train_data);
 
-  void SetTaskCountUnits();
+  /*! \brief Whether the rows of the next tree are weighted; call between trees */
+  void SetWeightedRows(const bool weighted_rows);
 
   void Init();
 
@@ -146,6 +147,7 @@ class CUDABestSplitFinder {
    *  kernels (0 = none): bounds gains/outputs by the quantized hessian's
    *  resolution (see FindBestSplitsDiscretizedForLeafKernel); the tree learner
    *  decides the size */
+  void SetTaskCountUnits();
   void SetHessianRidgeQuanta(const double quanta) { hessian_ridge_quanta_ = quanta; }
 
   /*! \brief Per-tree counter for stateless Philox extra_trees draws on the level-batched / device_tree paths. */
@@ -1443,6 +1445,7 @@ class CUDABestSplitFinder {
   // (FindBestSplitsDiscretizedForLeafKernel) and vector
   // (FindBestSplitsDiscretizedVectorInner) alike; 0 = none
   double hessian_ridge_quanta_ = 0.0;
+  bool weighted_rows_ = false;
   // at least one task fits the warp-per-task quantized level finder (see UpdateWarpFindEligibility); under
   // warp_find_mixed_cat, ineligible tasks (categoricals, >256 bins) run in a separate compact block launch
   bool warp_find_eligible_ = false;

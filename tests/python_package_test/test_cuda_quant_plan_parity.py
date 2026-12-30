@@ -58,6 +58,64 @@ def test_multiclass_trees_do_not_depend_on_the_plan(quant):
     ids=["smoothing-auto", "smoothing-classic", "l1-auto", "l1-classic", "plain-classic"],
 )
 def test_exact_half_counts_ignore_the_weight_scale(plan, regularization, weight_scale):
+    x, y, weight, params = _one_split_data(weight_scale)
+    params.update(cuda_plan=plan, **regularization)
+    data = flc.Dataset(x, y, weight=weight, params=params)
+    assert flc.train(params, data, 1).dump_model()["tree_info"][0]["num_leaves"] == 2
+
+
+@pytest.mark.parametrize("weight_scale", [1, 5])
+def test_weights_set_after_the_booster_was_created_count_as_weights(weight_scale):
+    x, y, weight, params = _one_split_data(weight_scale)
+    params["cuda_plan"] = "auto,hybrid:off"
+    data = flc.Dataset(x, y, params=params)
+    booster = flc.Booster(params, data)
+    data.set_weight(weight)
+    booster.update()
+    assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
+
+
+@pytest.mark.parametrize("weight_scale", [1, 5])
+def test_an_unweighted_feature_view_counts_by_the_training_weights(weight_scale):
+    x, y, weight, params = _one_split_data(weight_scale)
+    params["cuda_plan"] = "auto,hybrid:off"
+    data = flc.Dataset(x, y, weight=weight, params=params)
+    booster = flc.Booster(params, data)
+    view = flc.Dataset(x, None, reference=data, params=params)
+    booster.set_feature_views([view, data])
+    booster.update()
+    assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
+
+
+def test_cleared_weights_train_like_unweighted_data():
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((20000, 12)).astype(np.float32)
+    y = np.argmax(x[:, :5] + rng.gumbel(size=(len(x), 5)), axis=1)
+    params = {
+        "objective": "multiclass",
+        "num_class": 5,
+        "num_leaves": 255,
+        "max_depth": 10,
+        "device_type": "cuda",
+        "cuda_plan": "auto,hybrid:off",
+        "use_quantized_grad": True,
+        "seed": 0,
+        "num_threads": 2,
+        "verbosity": -1,
+    }
+    data = flc.Dataset(x, y, weight=np.full(len(x), 2.0), params=params)
+    cleared = flc.Booster(params, data)
+    data.set_weight(None)
+    fresh = flc.Booster(params, flc.Dataset(x, y, params=params))
+    for booster in (cleared, fresh):
+        for _ in range(40):
+            booster.update()
+    trees = [b.model_to_string().split("\nparameters:")[0] for b in (cleared, fresh)]
+    assert trees[0] == trees[1]
+
+
+def _one_split_data(weight_scale):
+    """52 rows whose only split has exactly 19.5 estimated rows on the right, with min_data_in_leaf = 20."""
     x = np.repeat([0.0, 1.0], [32, 20])
     weight = np.repeat([1.0, 2.0, 1.0, 2.0], [19, 13, 13, 7]) * weight_scale
     params = {
@@ -73,11 +131,8 @@ def test_exact_half_counts_ignore_the_weight_scale(plan, regularization, weight_
         "min_data_in_bin": 1,
         "feature_pre_filter": False,
         "device_type": "cuda",
-        "cuda_plan": plan,
         "seed": 0,
         "num_threads": 1,
         "verbosity": -1,
-        **regularization,
     }
-    data = flc.Dataset(x.reshape(-1, 1), 10.0 * x, weight=weight, params=params)
-    assert flc.train(params, data, 1).dump_model()["tree_info"][0]["num_leaves"] == 2
+    return x.reshape(-1, 1), 10.0 * x, weight, params

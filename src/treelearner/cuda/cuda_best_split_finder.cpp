@@ -233,11 +233,21 @@ void CUDABestSplitFinder::SetTaskCountUnits() {
   // Integer quanta make every count independent of the weights' scale (min_data_in_leaf). The warp finder counts from
   // scaled hessians, so where it can run on unweighted data the regular finder does too, and the plans agree. L1 and
   // path smoothing exclude the warp finder.
-  const bool in_quanta = lambda_l1_ > 0.0 || use_smoothing_ || missing_value_policy_ != 0 ||
-                         train_data_->metadata().weights() != nullptr;
+  const bool in_quanta = lambda_l1_ > 0.0 || use_smoothing_ || missing_value_policy_ != 0 || weighted_rows_;
   for (SplitFindTask& task : split_find_tasks_) {
     task.count_in_quanta = in_quanta;
   }
+}
+
+void CUDABestSplitFinder::SetWeightedRows(const bool weighted_rows) {
+  if (weighted_rows == weighted_rows_) {
+    return;
+  }
+  weighted_rows_ = weighted_rows;
+  SetTaskCountUnits();
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  CopyFromHostToCUDADevice<SplitFindTask>(cuda_split_find_tasks_.RawData(), split_find_tasks_.data(),
+                                          split_find_tasks_.size(), __FILE__, __LINE__);
 }
 
 void CUDABestSplitFinder::SetTaskOneHot() {
