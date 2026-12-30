@@ -456,3 +456,41 @@ def test_stop_signals_all_groups_within_shared_deadline(tmp_path):
     assert rc == 128 + signal.SIGTERM
     assert elapsed < 10.0
     assert int((tmp_path / "killed.txt").read_text()) == 2
+
+
+def test_stop_skips_cleanly_ended_groups(monkeypatch):
+    shown = []
+
+    class StubGroup:
+        def __init__(self, name, seconds, ended):
+            self.name = name
+            self.seconds = seconds
+            self.ended = ended
+
+        def show(self):
+            shown.append(self.name)
+
+    groups = runner.Groups()
+    groups.extend(
+        [
+            StubGroup("running", None, True),
+            StubGroup("stuck", 14, False),
+            StubGroup("done", 10, True),
+            StubGroup("zero", 0, True),
+        ]
+    )
+    recorded = {}
+
+    def fake_end_sessions(target, timeout=runner.END_SECONDS):
+        recorded["names"] = [g.name for g in target]
+        recorded["timeout"] = timeout
+
+    monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(runner, "end_sessions", fake_end_sessions)
+
+    with pytest.raises(SystemExit) as exc:
+        groups.stop(signal.SIGTERM, None)
+
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert recorded == {"names": ["running", "stuck"], "timeout": runner.STOP_SECONDS}
+    assert shown == ["running", "stuck", "done", "zero"]
