@@ -34,6 +34,30 @@ const char* kModelVersion = "v4";
 
 namespace {
 
+// Multiclass forests whose leaves hold class shares: stock LightGBM ignores the class_share token of the objective line
+// and would apply a softmax, so the model text names an objective that LightGBM refuses. Only text
+// models use this name; the metadata of .falb files, which LightGBM cannot read, keeps the objective's own string.
+const char* kClassShareObjective = "multiclass_class_share";
+
+std::string ObjectiveToModelText(const ObjectiveFunction& objective) {
+  const std::string str = objective.ToString();
+  const std::string name = objective.GetName();
+  if (name == "multiclass" &&
+      objective.DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) {
+    return kClassShareObjective + str.substr(name.size());
+  }
+  return str;
+}
+
+std::string ObjectiveFromModelText(const std::string& str) {
+  const std::string name = kClassShareObjective;
+  if (str.compare(0, name.size() + 1, name + " ") == 0) {
+    const std::string own = "multiclass" + str.substr(name.size());
+    return own.find(" class_share") == std::string::npos ? own + " class_share" : own;
+  }
+  return str;
+}
+
 // Quote a feature name as a JSON string. The dataset only rejects the JSON
 // structural characters in names, so a backslash or a control character
 // (a tab, say) can still reach the dump and would break the JSON or decode
@@ -685,7 +709,7 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
   // output objective
   if (objective_function_ != nullptr) {
     header.append("objective=");
-    header.append(objective_function_->ToString());
+    header.append(ObjectiveToModelText(*objective_function_));
     header.push_back('\n');
   }
 
@@ -1323,7 +1347,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   }
 
   if (key_vals.count("objective")) {
-    auto str = key_vals["objective"];
+    const std::string str = ObjectiveFromModelText(key_vals["objective"]);
     loaded_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(str)));
     objective_function_ = loaded_objective_.get();
     // the objective converts num_class outputs in place; one that converts

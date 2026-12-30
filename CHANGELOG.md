@@ -144,6 +144,16 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   same defect.
 - Changed: `random_local_imputation` can choose other splits on data with NaN, on CPU and CUDA (#1460).
 - Changed: text models with `split_axis=sparse_oblique` do not load in Falcata 1.4.0 (#1213).
+- Changed: stock LightGBM now refuses text models of multiclass random forests. It loaded them and predicted wrong
+  probabilities. Falcata 1.4.0 refuses the new text too, but still reads `.falb` files; 1.5.0 still
+  reads the old text (#1575).
+- **Models change:** `boosting=dart` no longer drops the starting score together with the first tree, which gave poor models
+  for labels far from 0 (#1574).
+- Fixed: `refit` with `quantile`, `mape` and `regression_l1` renews the leaf values as training does (#1574).
+- Fixed: binary Dataset files keep every target of a 2-D label, and `DiverseEnsemble.fit` takes sparse data with missing
+  values (#1574).
+- Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
+  (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
 - Fixed: labels of rows masked out with `set_row_mult` (`row_mult == 0`) could
   still affect `is_unbalance` class weights (binary and one-vs-all), Nesterov

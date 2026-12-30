@@ -8,6 +8,8 @@ class shares to a valid probability distribution.
 """
 
 import os
+import pickle
+import zlib
 
 import numpy as np
 import pytest
@@ -80,7 +82,7 @@ def test_rf_multiclass_imbalanced_leaves_and_calibration():
     )
 
     model_str = bst.model_to_string()
-    assert f"objective=multiclass num_class:{K} class_share\n" in model_str
+    assert f"objective=multiclass_class_share num_class:{K} class_share\n" in model_str
 
     # Every leaf of every class tree must hold a class share in [0, 1] (not 100x prior-scaled steps).
     tree_info = bst.dump_model()["tree_info"]
@@ -226,6 +228,47 @@ def test_legacy_multiclass_average_output_model_keeps_softmax():
     shifted = raw_avg - raw_avg.max(axis=1, keepdims=True)
     expected_softmax = np.exp(shifted) / np.exp(shifted).sum(axis=1, keepdims=True)
     np.testing.assert_allclose(legacy_rf.predict(X[:30]), expected_softmax, rtol=1e-12, atol=1e-12)
+
+
+def test_stock_lightgbm_refuses_class_share_models(tmp_path):
+    """LightGBM ignores the class_share token and would apply a softmax to the shares (#1575)."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(500, 4))
+    y = np.digitize(X[:, 0], [-0.5, 0.5])
+    params = {"objective": "multiclass", "num_class": 3, "device_type": "cpu", "verbose": -1}
+    params |= {"boosting": "rf", "bagging_fraction": 0.7, "bagging_freq": 1}
+    booster = flc.train(params, flc.Dataset(X, y), 5)
+    text = booster.model_to_string()
+    new_line = "objective=multiclass_class_share num_class:3 class_share\n"
+    assert text.count(new_line) == 1
+
+    # the new text and the text of 1.3 and 1.4 load as the same model
+    old_text = text.replace(new_line, "objective=multiclass num_class:3 class_share\n")
+    short_text = text.replace(new_line, "objective=multiclass_class_share num_class:3\n")
+    for model_str in (text, old_text, short_text):
+        loaded = flc.Booster(model_str=model_str)
+        np.testing.assert_array_equal(loaded.predict(X), booster.predict(X))
+        assert loaded.model_to_string() == text
+
+    # Falcata 1.4 reads .falb files and default pickles, so their metadata keeps the old line
+    booster.save_model(tmp_path / "m.falb")
+    data = (tmp_path / "m.falb").read_bytes()
+    streams = []
+    start = data.find(b"\x78")
+    while start >= 0:
+        try:
+            streams.append(zlib.decompressobj().decompress(data[start:]))
+        except zlib.error:
+            pass
+        start = data.find(b"\x78", start + 1)
+    contents = b"\n".join([data, *streams])
+    assert b"\nobjective=multiclass num_class:3 class_share\n" in contents
+    assert b"multiclass_class_share" not in contents
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(booster)).predict(X), booster.predict(X))
+
+    lightgbm = pytest.importorskip("lightgbm")
+    with pytest.raises(lightgbm.basic.LightGBMError, match="multiclass_class_share"):
+        lightgbm.Booster(model_str=text)
 
 
 def _make_constant_class_share_model(leaf_vals):
