@@ -243,11 +243,16 @@ void CUDABestSplitFinder::SetWeightedRows(const bool weighted_rows) {
   if (weighted_rows == weighted_rows_) {
     return;
   }
+  // an earlier upload from split_find_tasks_ may still be in flight
+  SynchronizeCUDADevice(__FILE__, __LINE__);
   weighted_rows_ = weighted_rows;
   SetTaskCountUnits();
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  CopyFromHostToCUDADevice<SplitFindTask>(cuda_split_find_tasks_.RawData(), split_find_tasks_.data(),
-                                          split_find_tasks_.size(), __FILE__, __LINE__);
+  // The kernels read the tasks on non-blocking streams under multiclass_concurrent, which do not wait for a copy on
+  // another stream: copy on the finder's stream and wait until the copy has arrived.
+  cudaStream_t stream = exec_stream_ != nullptr ? exec_stream_ : cuda_streams_[0];
+  CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(), split_find_tasks_.data(),
+                                               split_find_tasks_.size(), stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 }
 
 void CUDABestSplitFinder::SetTaskOneHot() {

@@ -147,7 +147,6 @@ class CUDABestSplitFinder {
    *  kernels (0 = none): bounds gains/outputs by the quantized hessian's
    *  resolution (see FindBestSplitsDiscretizedForLeafKernel); the tree learner
    *  decides the size */
-  void SetTaskCountUnits();
   void SetHessianRidgeQuanta(const double quanta) { hessian_ridge_quanta_ = quanta; }
 
   /*! \brief Per-tree counter for stateless Philox extra_trees draws on the level-batched / device_tree paths. */
@@ -297,6 +296,9 @@ class CUDABestSplitFinder {
 
   /*! \brief Set which tasks search one-hot categorical splits, from max_cat_to_onehot */
   void SetTaskOneHot();
+
+  /*! \brief Set every task's count_in_quanta from the config and weighted_rows_ */
+  void SetTaskCountUnits();
 
 
   void BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree);

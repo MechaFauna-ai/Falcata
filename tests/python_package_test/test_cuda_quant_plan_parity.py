@@ -87,31 +87,66 @@ def test_an_unweighted_feature_view_counts_by_the_training_weights(weight_scale)
     assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
 
 
-def test_cleared_weights_train_like_unweighted_data():
+def test_weights_cleared_after_a_weighted_tree_no_longer_count_as_weights():
     rng = np.random.default_rng(0)
     x = rng.standard_normal((20000, 12)).astype(np.float32)
     y = np.argmax(x[:, :5] + rng.gumbel(size=(len(x), 5)), axis=1)
+    models = []
+    # Once the weights are gone the plans must agree again, which needs the regular finder to leave integer quanta.
+    for plan in ("auto", "auto,hybrid:off"):
+        params = {
+            "objective": "multiclass",
+            "num_class": 5,
+            "num_leaves": 255,
+            "max_depth": 10,
+            "device_type": "cuda",
+            "cuda_plan": plan,
+            "use_quantized_grad": True,
+            "seed": 0,
+            "num_threads": 2,
+            "verbosity": -1,
+        }
+        data = flc.Dataset(x, y, weight=np.full(len(x), 2.0), params=params)
+        booster = flc.Booster(params, data)
+        booster.update()
+        data.set_weight(None)
+        for _ in range(39):
+            booster.update()
+        models.append(booster.model_to_string().split("\nparameters:")[0])
+    assert models[0] == models[1]
+
+
+def test_weights_set_between_updates_reach_concurrently_trained_classes():
+    x = np.repeat([0.0, 1.0], [32, 20]).reshape(-1, 1)
+    y = np.concatenate([np.repeat([1, 2], 16), np.zeros(20)])
+    weight = np.repeat([1.0, 2.0, 1.0, 2.0], [19, 13, 13, 7]) * 15
     params = {
         "objective": "multiclass",
-        "num_class": 5,
-        "num_leaves": 255,
-        "max_depth": 10,
-        "device_type": "cuda",
-        "cuda_plan": "auto,hybrid:off",
+        "num_class": 3,
+        "boost_from_average": False,
         "use_quantized_grad": True,
+        "quant_mode": "fixedpoint",
+        "stochastic_rounding": False,
+        "num_grad_quant_bins": 4,
+        "num_leaves": 3,
+        "max_depth": -1,
+        "min_data_in_leaf": 20,
+        "min_data_in_bin": 1,
+        "feature_pre_filter": False,
+        "device_type": "cuda",
+        "cuda_plan": "auto,multiclass_concurrent:on,device_tree:off,warp_find:off",
         "seed": 0,
-        "num_threads": 2,
+        "num_threads": 1,
         "verbosity": -1,
     }
-    data = flc.Dataset(x, y, weight=np.full(len(x), 2.0), params=params)
-    cleared = flc.Booster(params, data)
-    data.set_weight(None)
-    fresh = flc.Booster(params, flc.Dataset(x, y, params=params))
-    for booster in (cleared, fresh):
-        for _ in range(40):
-            booster.update()
-    trees = [b.model_to_string().split("\nparameters:")[0] for b in (cleared, fresh)]
-    assert trees[0] == trees[1]
+    data = flc.Dataset(x, y, params=params)
+    booster = flc.Booster(params, data)
+    booster.update()
+    booster.rollback_one_iter()
+    data.set_weight(weight)
+    booster.update()
+    # class 0 has 54 of its 144 hessian units in the 20 rows on the right: 19.5 rows, which counts as 20
+    assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
 
 
 def _one_split_data(weight_scale):
