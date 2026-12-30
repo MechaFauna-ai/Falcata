@@ -491,8 +491,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
   auto CPU calibration, and CPU parity for previously CUDA-only Ensemble flags,
-  `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` remains
-  CUDA-only).
+  `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` needs
+  CUDA or Metal).
 - `tree_mode=vector_leaf` multi-target training supports `lambda_l1`,
   `max_delta_step`, `path_smooth`, `extra_trees`, `feature_fraction_bynode` and
   `post_prune_gamma` on CPU and CUDA (part of #1075). On CPU it now
