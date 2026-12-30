@@ -1858,24 +1858,27 @@ void GBDT::HandBagToTreeLearner() {
   }
 }
 
-void GBDT::ApplyRowMultToGradients(score_t* gradients, score_t* hessians) {
+void GBDT::ApplyRowMultToGradients(score_t* gradients, score_t* hessians, bool current_bag) {
   if (data_sample_strategy_ == nullptr || !data_sample_strategy_->HasRowMult()) {
     return;
   }
-  if (data_sample_strategy_->bag_data_cnt() <= 0) {
+  if (current_bag && data_sample_strategy_->bag_data_cnt() <= 0) {
     return;
   }
   const int num_planes = NumOutputPerIteration();
-  const data_size_t first_active = data_sample_strategy_->effective_first_active();
+  const data_size_t first_active =
+      current_bag ? data_sample_strategy_->effective_first_active() : data_sample_strategy_->first_active();
   #ifdef USE_CUDA
   if (boosting_on_gpu_) {
-    CUDAApplyRowMultToGradHess(data_sample_strategy_->effective_cuda_row_mult(), num_data_,
+    CUDAApplyRowMultToGradHess(current_bag ? data_sample_strategy_->effective_cuda_row_mult()
+                                           : data_sample_strategy_->cuda_row_mult(), num_data_,
                                first_active, num_planes, gradients, hessians,
                                &cuda_row_mult_fill_scratch_);
     return;
   }
   #endif  // USE_CUDA
-  ApplyRowMultToGradHessCPU(data_sample_strategy_->effective_host_row_mult(), num_data_,
+  ApplyRowMultToGradHessCPU(current_bag ? data_sample_strategy_->effective_host_row_mult()
+                                        : data_sample_strategy_->host_row_mult(), num_data_,
                             first_active, num_planes, gradients, hessians);
 }
 

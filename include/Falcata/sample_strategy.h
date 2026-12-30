@@ -166,6 +166,9 @@ class SampleStrategy {
 
   data_size_t effective_first_active() const { return effective_first_active_; }
 
+  /*! \brief First row with a non-zero entry in host_row_mult(), whatever the current bag holds */
+  data_size_t first_active() const { return first_active_; }
+
   const uint8_t* host_row_mult() const {
     return row_mult_active_ ? host_row_mult_.data() : nullptr;
   }
@@ -251,6 +254,7 @@ class SampleStrategy {
   bool row_mult_has_gt1_ = false;
   bool row_mult_using_effective_buf_ = false;
   data_size_t effective_first_active_ = 0;
+  data_size_t first_active_ = 0;
   std::vector<uint8_t> host_row_mult_;
   mutable std::vector<uint8_t> host_effective_row_mult_;
 

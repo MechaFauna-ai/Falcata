@@ -1337,8 +1337,9 @@ class GBDT : public GBDTBase {
 
   /*!
   * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
+  * \param current_bag Also fill the rows outside the current bag. False for gradients that outlive it, as in a forest.
   */
-  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians);
+  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians, bool current_bag = true);
 
   /*! \brief Inject calibrated SGLB Gaussian noise into gradient buffers (CPU or CUDA). */
   void ApplyLangevinNoise(score_t* gradients);

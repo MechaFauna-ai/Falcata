@@ -2462,8 +2462,9 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
         }
         thread_data->ResetIsConstantHessian(is_const_hess);
       });
-  if (std::is_same<GBDT_T, RF>::value && reset_obj) {
-    // a forest keeps its gradients for all trees: compute them again now that the GPUs hold the new labels
+  if (std::is_same<GBDT_T, RF>::value && reset_obj && this->config_->data_sample_strategy != std::string("goss")) {
+    // a forest keeps its gradients for all trees: compute them again now that the GPUs hold the new labels. With GOSS
+    // every round computes its own, and more calls here would advance the random numbers of the objective
     this->Boosting();
   }
   InitNCCLFeatureNeutralizers();
@@ -3338,10 +3339,11 @@ void NCCLGBDT<RF>::Boosting() {
         if (has_rm || thread_data->hessian_modified_in_place()) {
           thread_data->InvalidateConstHessCache();
         }
+        thread_data->InvalidateGradientCaches();
         thread_data->objective_function()->GetGradients(
             score_ptr, thread_data->gradients(), thread_data->hessians());
         if (has_rm) {
-          thread_data->ApplyRowMultToGradients();
+          thread_data->ApplyRowMultToGradients(/*current_bag=*/false);
         }
         SynchronizeCUDADevice(__FILE__, __LINE__);
       });
