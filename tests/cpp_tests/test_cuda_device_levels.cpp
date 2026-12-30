@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -329,14 +330,15 @@ TEST_F(DeviceLevelsOnCard, Reset) {
     const std::string p = JoinParams(
         BaseParams("regression", 63, depth, "fixedpoint", {{"min_data_in_leaf", "3"}, {"cuda_plan", plan}}));
     const Dataset ds(data, p);
+    std::optional<Dataset> ds2;
     Booster b(ds, p);
     b.Update(4);
     if (reset != "data") {
       b.ResetParameter("num_leaves=511 max_depth=9");
       b.Update(8);
     } else {
-      const Dataset ds2(data2, p, &ds);
-      b.ResetTrainingData(ds2);
+      ds2.emplace(data2, p, &ds);
+      b.ResetTrainingData(*ds2);
       b.Update(8);
     }
     return b.Model();
