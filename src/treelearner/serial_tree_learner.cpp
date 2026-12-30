@@ -291,7 +291,8 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   const bool pool_too_small = config->HasMonotoneConstraint() &&
                               config->monotone_constraints_method != std::string("basic") && !HostGrowthStateUnused() &&
                               histogram_pool_.cache_size() < config->num_leaves;
-  if (config_->num_leaves != config->num_leaves || pool_too_small) {
+  if (config_->num_leaves != config->num_leaves || config_->histogram_pool_size != config->histogram_pool_size ||
+      pool_too_small) {
     config_ = config;
     int max_cache_size = 0;
     // Get the max size of pool
