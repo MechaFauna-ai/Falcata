@@ -535,3 +535,14 @@ def test_to_lightgbm_needs_the_real_package(rng_fixed_seed, monkeypatch):
     monkeypatch.setitem(sys.modules, "lightgbm", flc)
     with pytest.raises(ImportError, match="real lightgbm"):
         booster.to_lightgbm()
+
+
+def test_a_lightgbm_2_1_model_without_the_end_marker_loads():
+    X = np.random.default_rng(0).normal(size=(300, 3))
+    model = flc.train({"num_leaves": 7, "verbosity": -1}, flc.Dataset(X, X[:, 0]), 5)
+    text = model.model_to_string().replace("end of trees\n", "")
+    np.testing.assert_array_equal(
+        flc.Booster(model_str=text.replace("version=v4", "version=v2")).predict(X), model.predict(X)
+    )
+    with pytest.raises(flc.basic.FalcataError, match="end of trees"):
+        flc.Booster(model_str=text)

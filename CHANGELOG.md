@@ -24,6 +24,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
   With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
   from run to run; `deterministic=true` prevents it.
+- Fixed: text models of LightGBM 2.1, which have no `end of trees` line, load again.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.

@@ -1527,7 +1527,9 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     p += line_len;
     p = Common::SkipNewLine(p);
   }
-  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees) {
+  // LightGBM 2.1 wrote version v2 files with tree_sizes but without the marker
+  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees &&
+      !(key_vals.count("version") && key_vals["version"] == std::string("v2"))) {
     Log::Fatal("Model format error: missing 'end of trees' marker");
   }
   if (section == kFooterParameters) {
