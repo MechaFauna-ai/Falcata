@@ -195,6 +195,12 @@ class TreeLearner {
   /*! \brief Allow leaves with zero active rows during refit leaf renewal (sets them to 0.0 instead of asserting). */
   virtual void SetAllowEmptyLeafRenewal(bool /*allow*/) {}
 
+  /*! \brief Optional active-row mask (0 = excluded, non-zero = included) applied during refit leaf renewal. */
+  virtual void SetRenewalRowMask(const uint8_t* /*host_row_mult*/, const uint8_t* /*cuda_row_mult*/) const {}
+
+  /*! \brief Skip host readback inside RenewTreeOutputForClass when caller blends CUDA leaf outputs on device. */
+  virtual void SetSkipRenewalHostSync(bool /*skip*/) const {}
+
   virtual void RenewTreeOutputVector(Tree* /*tree*/, const ObjectiveFunction* /*obj*/,
                                      const double* /*train_score*/) const {
     Log::Fatal("RenewTreeOutputVector is not implemented for this tree learner.");

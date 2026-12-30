@@ -878,13 +878,17 @@ def _check_mode(params, train, X, y, weight, rounds, valid=None):
         else:
             dropped = [i for i in range(it) if not np.allclose(actual[i], expected[i], rtol=1e-3, atol=1e-6)]
             k, lr = len(dropped), LEARNING_RATE
-            score = init if it == 0 else np.zeros_like(init)
+            score = init if (it == 0 or 0 in dropped) else np.zeros_like(init)
             for i in range(it):
                 if i not in dropped:
                     score = score + expected[i]
             shrinkage = lr if k == 0 else lr / (k + (lr if params.get("xgboost_dart_mode") else 1.0))
+            scale = k / (k + (lr if params.get("xgboost_dart_mode") else 1.0))
             for i in dropped:
-                expected[i] = expected[i] * (k / (k + (lr if params.get("xgboost_dart_mode") else 1.0)))
+                if i == 0:
+                    expected[i] = init + (expected[i] - init) * scale
+                else:
+                    expected[i] = expected[i] * scale
             step = _step(objective, score, y, weight, leaves, params["lambda_l2"])
             if it == 0 and leaves.max() == 0:
                 step = np.zeros_like(step)

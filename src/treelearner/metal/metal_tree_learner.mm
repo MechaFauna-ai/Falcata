@@ -7442,7 +7442,7 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     // Skip for RF (which subtracts init_scores_[class] in residual_getter rather than running train_score)
     // and for reg_sqrt=true (which operates on signed-sqrt transformed labels inside the objective).
     if (leaf_ops_ != nullptr && train_score != nullptr && train_data_ != nullptr &&
-        config_->boosting != std::string("rf") && !config_->reg_sqrt) {
+        config_->boosting != std::string("rf") && !config_->reg_sqrt && renewal_host_row_mult_ == nullptr) {
       const char* oname = obj->GetName();
       const bool is_l1 = (oname != nullptr && std::strcmp(oname, "regression_l1") == 0);
       const bool is_q = (oname != nullptr && std::strcmp(oname, "quantile") == 0);
@@ -7489,13 +7489,27 @@ void MetalTreeLearner::RenewTreeOutputForClass(
       }
     }
 
+    const uint8_t* row_mask = renewal_host_row_mult_;
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int i = 0; i < n_leaves; ++i) {
       const double output = static_cast<double>(tree->LeafOutput(i));
-      const data_size_t cnt = leaf_count_[i];
-      if (cnt > 0 && (!allow_empty_leaf_renewal_ || obj->HasLabelledRow(indices + leaf_begin_[i], bag_mapper, cnt))) {
+      const data_size_t* leaf_idx = indices + leaf_begin_[i];
+      data_size_t cnt = leaf_count_[i];
+      std::vector<data_size_t> masked_indices;
+      if (row_mask != nullptr && cnt > 0) {
+        masked_indices.reserve(static_cast<size_t>(cnt));
+        for (data_size_t j = 0; j < cnt; ++j) {
+          const data_size_t row = (bag_mapper != nullptr) ? bag_mapper[leaf_idx[j]] : leaf_idx[j];
+          if (row_mask[row] != 0u) {
+            masked_indices.push_back(leaf_idx[j]);
+          }
+        }
+        leaf_idx = masked_indices.data();
+        cnt = static_cast<data_size_t>(masked_indices.size());
+      }
+      if (cnt > 0 && (!allow_empty_leaf_renewal_ || obj->HasLabelledRow(leaf_idx, bag_mapper, cnt))) {
         const double new_output = obj->RenewTreeOutputForClass(
-            class_id, output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
+            class_id, output, residual_getter, leaf_idx, bag_mapper, cnt);
         tree->SetLeafOutput(i, new_output);
       } else if (allow_empty_leaf_renewal_ || config_->tree_growth != std::string("oblivious")) {
         tree->SetLeafOutput(i, 0.0);

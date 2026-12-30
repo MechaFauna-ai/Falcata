@@ -516,13 +516,15 @@ class IterativeRandomForest(_SklearnParamsMixin):
         )
         self.feature_importances_ = self.result_.feature_importances_
         self.interactions_ = self.result_.interactions
+        if self._sklearn_estimator_type() == "classifier":
+            self.classes_ = np.unique(np.asarray(y))
         return self
 
     def predict(self, X: Any) -> np.ndarray:
         """Predict using the final weighted random forest."""
         if self.result_ is None:
             raise ValueError("IterativeRandomForest is not fitted yet.")
-        preds = self.result_.predict(X, num_threads=self.n_jobs)
+        preds = self.result_.predict(X, num_threads=int(self.n_jobs))
         if self.task.lower() in ("binary", "classification", "logloss"):
             return (preds >= 0.5).astype(np.int32)
         return preds
@@ -531,8 +533,20 @@ class IterativeRandomForest(_SklearnParamsMixin):
         """Predict class probabilities for binary tasks."""
         if self.result_ is None:
             raise ValueError("IterativeRandomForest is not fitted yet.")
-        p1 = np.clip(self.result_.predict(X, num_threads=self.n_jobs), 0.0, 1.0)
+        p1 = np.clip(self.result_.predict(X, num_threads=int(self.n_jobs)), 0.0, 1.0)
         return np.column_stack([1.0 - p1, p1])
+
+    def score(self, X: Any, y: Any) -> float:
+        """Return accuracy for classification tasks or :math:`R^2` for regression tasks."""
+        y_arr = np.asarray(y)
+        preds = self.predict(X)
+        if self._sklearn_estimator_type() == "classifier":
+            return float(np.mean(preds == y_arr))
+        y_f = y_arr.astype(np.float64)
+        p_f = preds.astype(np.float64)
+        ss_res = float(np.sum((y_f - p_f) ** 2))
+        ss_tot = float(np.sum((y_f - np.mean(y_f)) ** 2))
+        return 1.0 - ss_res / ss_tot if ss_tot > 0.0 else (1.0 if ss_res == 0.0 else 0.0)
 
 
 __all__ = [

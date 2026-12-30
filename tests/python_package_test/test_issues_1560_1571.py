@@ -1,6 +1,7 @@
 # coding: utf-8
 """Regression tests for issues #1560 and #1567-#1571."""
 
+import ctypes
 import os
 import re
 import time
@@ -51,14 +52,117 @@ def test_1560_dart_poisson_training_and_refit(device, xgboost_dart_mode):
     assert np.isfinite(preds).all()
     # Starting score (~log(1050)) must not be dropped: predictions stay close to labels 1000..1100
     assert np.all((preds > 900.0) & (preds < 1200.0)), f"unexpected DART poisson preds: {preds}"
-    # First tree retains unit shrinkage because starting bias is kept outside dropout
-    assert bst.dump_model()["tree_info"][0]["shrinkage"] == pytest.approx(1.0)
+    # First tree preserves lr * prod(k/(k+1)) so refit keeps the exact dropout-scaled step weight
+    expected_t0_shrink = 0.1 * (1.0 / (1.0 + (0.1 if xgboost_dart_mode else 1.0)))
+    assert bst.dump_model()["tree_info"][0]["shrinkage"] == pytest.approx(expected_t0_shrink)
 
     for decay in (0.0, 0.5, 0.9):
         refit = bst.refit(x[:, None], y, decay_rate=decay)
         rpreds = refit.predict([[0.0], [1.0]])
         assert np.isfinite(rpreds).all(), f"non-finite refit preds for decay={decay}: {rpreds}"
         assert np.all((rpreds > 900.0) & (rpreds < 1200.0)), f"unexpected refit preds for decay={decay}: {rpreds}"
+    # Zero-decay refit on the same data reproduces tree 0 exactly (even after save/reload)
+    reloaded = flc.Booster(model_str=bst.model_to_string())
+    for model in (bst, reloaded):
+        refit0 = model.refit(x[:, None], y, decay_rate=0.0)
+        np.testing.assert_allclose(
+            refit0.predict([[0.0], [1.0]], start_iteration=0, num_iteration=1, raw_score=True),
+            bst.predict([[0.0], [1.0]], start_iteration=0, num_iteration=1, raw_score=True),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+
+def test_1560_dart_first_tree_dropout_weight_shift_invariance():
+    """Shifting labels by a constant must leave centered DART zero-decay refit predictions identical."""
+    x = np.repeat([0.0, 1.0], 32)
+    y_centered = np.where(x == 0.0, -1.0, 1.0)
+    y_shifted = y_centered + 10.0
+    params = {
+        "objective": "regression",
+        "boosting": "dart",
+        "drop_rate": 1.0,
+        "skip_drop": 0.0,
+        "num_leaves": 2,
+        "learning_rate": 0.1,
+        "device_type": "cpu",
+        "verbosity": -1,
+    }
+    b0 = flc.train(params, flc.Dataset(x[:, None], y_centered, params=params), num_boost_round=2)
+    b10 = flc.train(params, flc.Dataset(x[:, None], y_shifted, params=params), num_boost_round=2)
+    p0 = b0.refit(x[:, None], y_centered, decay_rate=0.0).predict([[0.0], [1.0]])
+    p10 = b10.refit(x[:, None], y_shifted, decay_rate=0.0).predict([[0.0], [1.0]]) - 10.0
+    np.testing.assert_allclose(p10, p0, rtol=1e-6, atol=1e-6)
+
+
+def test_1560_dart_shuffle_models_tracks_init_bias():
+    """Calling shuffle_models() and continuing DART training must keep init bias on the moved tree."""
+    x = np.repeat([0.0, 1.0], 32)
+    y = 100.0 + np.where(x == 0.0, -1.0, 1.0)
+    params = {
+        "objective": "regression",
+        "boosting": "dart",
+        "uniform_drop": True,
+        "max_drop": 1,
+        "drop_rate": 1.0,
+        "skip_drop": 0.0,
+        "num_leaves": 2,
+        "learning_rate": 0.1,
+        "device_type": "cpu",
+        "verbosity": -1,
+    }
+    dtrain = flc.Dataset(x[:, None], y, params=params)
+    bst = flc.Booster(params, dtrain)
+    bst.update()
+    bst.update()
+    bst.shuffle_models()
+    bst.update()
+    mean_pred = float(np.mean(bst.predict(x[:, None])))
+    assert abs(mean_pred - 100.0) < 0.5, f"shuffle_models corrupted DART init bias: mean={mean_pred}"
+
+
+def _refit_inplace(bst: flc.Booster, X: np.ndarray, decay_rate: float = 0.0) -> None:
+    bst.reset_parameter({"refit_decay_rate": decay_rate})
+    leaves = np.ascontiguousarray(bst.predict(X, pred_leaf=True), dtype=np.int32)
+    if leaves.ndim == 1:
+        leaves = leaves[:, None]
+    rc = flc.basic._LIB.FLC_BoosterRefit(
+        bst._handle,
+        leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_int32(leaves.shape[0]),
+        ctypes.c_int32(leaves.shape[1]),
+    )
+    assert rc == 0, flc.basic._decode_native_text(flc.basic._LIB.FLC_GetLastError())
+
+
+def test_1560_dart_inplace_refit_refreshes_init_bias():
+    """In-place C API refit must update DART's stored initial bias before subsequent dropout updates."""
+    x = np.repeat([0.0, 1.0], 32)
+    y = np.concatenate([np.full(32, 10.0), np.full(32, 190.0)])
+    params = {
+        "objective": "regression",
+        "boosting": "dart",
+        "drop_rate": 1.0,
+        "skip_drop": 0.0,
+        "num_leaves": 2,
+        "learning_rate": 0.1,
+        "device_type": "cpu",
+        "verbosity": -1,
+    }
+    dtrain = flc.Dataset(x[:, None], y, params=params)
+    bst = flc.Booster(params, dtrain)
+    # Train tree 0 with only the first 32 rows active (mean 10)
+    mask = np.array([1] * 32 + [0] * 32, dtype=np.uint8)
+    bst.set_row_mult(mask)
+    bst.update()
+    # Clear mask and refit in-place over all rows (mean 100)
+    bst.set_row_mult(None)
+    _refit_inplace(bst, x[:, None], decay_rate=0.0)
+    assert abs(float(np.mean(bst.predict(x[:, None]))) - 100.0) < 2.0
+    # Next DART update drops tree 0: must subtract/restore 100, not stale 10
+    bst.update()
+    mean_after = float(np.mean(bst.predict(x[:, None])))
+    assert abs(mean_after - 100.0) < 5.0, f"stale init bias after in-place refit: mean={mean_after}"
 
 
 @pytest.mark.parametrize("objective", ["fair", "huber", "quantile", "regression_l1", "mape"])
@@ -103,11 +207,11 @@ def test_1560_dart_legacy_rescaled_first_tree_refit():
     }
     bst = flc.train(params, flc.Dataset(x[:, None], y, params=params), num_boost_round=2)
     model_str = bst.model_to_string()
-    # Simulate a legacy 1.4.0 DART model where tree 0 had shrinkage scaled to 0.5 (update tree_sizes byte count)
+    # Simulate a legacy 1.4.0 DART model where tree 0 had shrinkage scaled to 0.5 without learning_rate
     tree0_old = re.search(r"(Tree=0[\s\S]*?)(?=\nTree=1)", model_str)
     assert tree0_old is not None
     t0_old_s = tree0_old.group(1)
-    t0_new_s = re.sub(r"shrinkage=1(?:\.0+)?\b", "shrinkage=0.5", t0_old_s, count=1)
+    t0_new_s = re.sub(r"shrinkage=[^\n]+", "shrinkage=0.5", t0_old_s, count=1)
     assert t0_new_s != t0_old_s
     delta = len(t0_new_s.encode("utf-8")) - len(t0_old_s.encode("utf-8"))
     legacy_str = model_str.replace(t0_old_s, t0_new_s, 1)
@@ -123,6 +227,12 @@ def test_1560_dart_legacy_rescaled_first_tree_refit():
     rpreds = refit.predict([[0.0], [1.0]])
     assert np.isfinite(rpreds).all()
     assert np.all((rpreds > 900.0) & (rpreds < 1200.0))
+    # Verify learning_rate (0.1) is applied alongside the legacy 0.5 dropout scale (effective step 0.05, not 0.5)
+    t0_refit_raw = refit.predict([[0.0], [1.0]], start_iteration=0, num_iteration=1, raw_score=True)
+    t0_orig_raw = bst.predict([[0.0], [1.0]], start_iteration=0, num_iteration=1, raw_score=True)
+    refit_spread = abs(float(t0_refit_raw[1] - t0_refit_raw[0]))
+    orig_spread = abs(float(t0_orig_raw[1] - t0_orig_raw[0]))
+    assert refit_spread == pytest.approx(0.5 * orig_spread, rel=1e-4)
 
 
 def test_1560_dart_rollback_and_clone_preserve_init_bias():
@@ -207,7 +317,8 @@ def test_1567_refit_empty_leaves_safe(device, objective):
     assert np.isfinite(preds).all()
 
 
-def test_1567_refit_rf_quantile_renews_leaves():
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_1567_refit_rf_quantile_renews_leaves(device):
     rng = np.random.default_rng(2)
     X = rng.normal(size=(800, 4))
     y = 10.0 + 3.0 * X[:, 0] + rng.normal(size=800)
@@ -217,7 +328,7 @@ def test_1567_refit_rf_quantile_renews_leaves():
         "boosting": "rf",
         "feature_fraction": 0.75,
         "num_leaves": 15,
-        "device_type": "cpu",
+        "device_type": device,
         "verbosity": -1,
     }
     bst = flc.train(params, flc.Dataset(X, y, params=params), num_boost_round=10)
@@ -228,6 +339,57 @@ def test_1567_refit_rf_quantile_renews_leaves():
     before = loss(bst.predict(X))
     after = loss(bst.refit(X, y, decay_rate=0.0).predict(X))
     assert after <= before * 1.05
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_1567_refit_rf_one_leaf_stump_renews_root(device):
+    """A 1-leaf RF stump (no splits) must renew its root output on refit just like training."""
+    rng = np.random.default_rng(11)
+    X = rng.normal(size=(100, 3))
+    y = np.arange(10.0, 110.0)
+    params = {
+        "objective": "regression_l1",
+        "boosting": "rf",
+        "boost_from_average": False,
+        "min_gain_to_split": 1e9,
+        "bagging_fraction": 1.0,
+        "feature_fraction": 0.8,
+        "device_type": device,
+        "verbosity": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, y, params=params), num_boost_round=3)
+    train_pred = bst.predict(X)
+    np.testing.assert_allclose(train_pred, 59.5, rtol=1e-5, atol=1e-5)
+    refit_pred = bst.refit(X, y, decay_rate=0.0).predict(X)
+    np.testing.assert_allclose(refit_pred, train_pred, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_1567_refit_rf_respects_row_mult(device):
+    """RF refit leaf renewal must exclude inactive rows (row_mult == 0) on both CPU and CUDA."""
+    X = np.array([[0.0, 0.0], [1.0, 1.0]] * 10 + [[0.0, 0.0], [1.0, 1.0]] * 40, dtype=np.float32)
+    y = np.array([10.0, 12.0] * 10 + [1000.0, 1000.0] * 40, dtype=np.float32)
+    mask = np.array([1] * 20 + [0] * 80, dtype=np.uint8)
+    params = {
+        "objective": "regression_l1",
+        "boosting": "rf",
+        "bagging_fraction": 1.0,
+        "feature_fraction": 0.5,
+        "min_data_in_leaf": 2,
+        "num_leaves": 2,
+        "device_type": device,
+        "verbosity": -1,
+    }
+    dtrain = flc.Dataset(X, y, params=params)
+    bst = flc.Booster(params, dtrain)
+    bst.set_row_mult(mask)
+    for _ in range(3):
+        bst.update()
+    before = bst.predict([[0.0, 0.0], [1.0, 1.0]])
+    np.testing.assert_allclose(before, [10.0, 12.0], atol=1e-3)
+    _refit_inplace(bst, X, decay_rate=0.0)
+    after = bst.predict([[0.0, 0.0], [1.0, 1.0]])
+    np.testing.assert_allclose(after, [10.0, 12.0], atol=1e-3)
 
 
 # =============================================================================
@@ -343,24 +505,64 @@ def test_1570_sklearn_clone_and_set_params(estimator):
         cloned.set_params(not_a_real_param=123)
 
 
-def test_1570_ebm_cross_val_and_grid_search():
-    rng = np.random.default_rng(0)
-    X = rng.normal(size=(120, 4))
-    y_cls = (X[:, 0] + X[:, 1] > 0).astype(int)
-    y_reg = X[:, 0] * 2.0 + X[:, 1] + rng.normal(scale=0.1, size=120)
+def test_1570_clone_after_set_params_with_numpy_scalars():
+    """clone(est.set_params(...)) must succeed even when NumPy scalar values are passed."""
+    cases = [
+        (flc.EBMRegressor(device="cpu"), {"learning_rate": np.float64(0.2), "max_rounds": np.int64(25)}),
+        (flc.CausalForest(device_type="cpu"), {"n_estimators": np.int64(12), "honest_fraction": np.float64(0.4)}),
+        (MultiOutputFalcataClassifier(device="cpu"), {"n_estimators": np.int64(8), "learning_rate": np.float64(0.05)}),
+        (MissForestImputer(device="cpu"), {"n_estimators": np.int64(8), "max_iter": np.int64(3)}),
+        (flc.CatSetForest(device="cpu"), {"n_estimators": np.int64(8), "learning_rate": np.float64(0.05)}),
+    ]
+    for est, upd in cases:
+        est.set_params(**upd)
+        cloned = clone(est)
+        assert cloned.get_params() == est.get_params()
 
-    cls = flc.EBMClassifier(max_rounds=30, max_interaction_rounds=0, outer_bags=2, interactions=0, device="cpu")
-    scores = cross_val_score(cls, X, y_cls, cv=2)
+
+def test_1570_ebm_and_multilabel_cross_val_and_grid_search():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(80, 4)).astype(np.float32)
+    y_cls = (X[:, 0] + X[:, 1] > 0).astype(np.int32)
+    y_reg = (X[:, 0] * 2.0 + X[:, 1] + rng.normal(scale=0.1, size=80)).astype(np.float32)
+    Y_ml = np.column_stack([y_cls, (X[:, 2] > 0).astype(np.int32)])
+    Y_mr = np.column_stack([y_reg, X[:, 2] - X[:, 3]]).astype(np.float32)
+
+    cls = flc.EBMClassifier(max_rounds=20, max_interaction_rounds=0, outer_bags=2, interactions=0, device="cpu")
+    scores = cross_val_score(cls, X, y_cls, cv=2, error_score="raise")
     assert scores.shape == (2,)
     assert np.isfinite(scores).all()
 
     gs = GridSearchCV(
-        flc.EBMRegressor(max_rounds=20, max_interaction_rounds=0, outer_bags=2, interactions=0, device="cpu"),
+        flc.EBMRegressor(max_rounds=15, max_interaction_rounds=0, outer_bags=2, interactions=0, device="cpu"),
         param_grid={"learning_rate": [0.05, 0.1]},
         cv=2,
+        error_score="raise",
     )
     gs.fit(X, y_reg)
     assert np.isfinite(gs.best_score_)
+
+    irf_cls = IterativeRandomForest(
+        task="binary", n_iter=1, n_estimators=6, max_depth=3, n_bootstrap=2, n_rit_trees=10, device="cpu"
+    )
+    for sc in (None, "accuracy"):
+        s = cross_val_score(irf_cls, X, y_cls, cv=2, scoring=sc, error_score="raise")
+        assert np.isfinite(s).all()
+
+    for ml_est in (
+        MultiOutputFalcataClassifier(n_estimators=5, max_depth=2, device="cpu"),
+        FalcataClassifierChain(n_estimators=5, max_depth=2, device="cpu"),
+        FalcataClassifierChainEnsemble(n_chains=2, n_estimators=5, max_depth=2, device="cpu"),
+        VectorLeafMultiLabelClassifier(n_estimators=5, num_leaves=4, device="cpu"),
+    ):
+        for sc in (None, "accuracy"):
+            s = cross_val_score(ml_est, X, Y_ml, cv=2, scoring=sc, error_score="raise")
+            assert np.isfinite(s).all()
+
+    mr_est = MultiOutputFalcataRegressor(n_estimators=5, max_depth=2, device="cpu")
+    for sc in (None, "r2"):
+        s = cross_val_score(mr_est, X, Y_mr, cv=2, scoring=sc, error_score="raise")
+        assert np.isfinite(s).all()
 
 
 # =============================================================================
@@ -421,3 +623,33 @@ def test_1571_wide_sparse_binary_correctness_and_speed():
     preds = bst.predict(X)
     assert np.isfinite(preds).all()
     assert elapsed < 30.0
+
+
+def test_1571_extra_trees_histogram_pool_size_invariance():
+    """Varying-Hessian pruning must not perturb extra_trees RNG draws across histogram_pool_size values."""
+    rng = np.random.default_rng(99)
+    X = sp.random(1500, 60, density=0.05, format="csr", random_state=rng, dtype=np.float32).toarray()
+    y = rng.normal(size=1500).astype(np.float32)
+    w = rng.uniform(0.1, 10.0, size=1500).astype(np.float32)
+    base_params = {
+        "objective": "regression",
+        "extra_trees": True,
+        "deterministic": True,
+        "num_threads": 1,
+        "num_leaves": 31,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "device_type": "cpu",
+        "verbosity": -1,
+    }
+    p_unlim = flc.train(
+        {**base_params, "histogram_pool_size": -1},
+        flc.Dataset(X, y, weight=w, params=base_params),
+        num_boost_round=5,
+    ).predict(X)
+    p_tiny = flc.train(
+        {**base_params, "histogram_pool_size": 0.01},
+        flc.Dataset(X, y, weight=w, params=base_params),
+        num_boost_round=5,
+    ).predict(X)
+    np.testing.assert_array_equal(p_tiny, p_unlim)

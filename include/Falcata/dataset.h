@@ -227,11 +227,14 @@ class Metadata {
   inline const label_t* label() const { return label_.data(); }
 
   /*!
-  * \brief Number of stored label values (num_data times the number of
-  * targets for multi-target objectives; equal to num_data otherwise)
+  * \brief Number of rows in this dataset
   */
   inline data_size_t num_data() const { return num_data_; }
 
+  /*!
+  * \brief Number of stored label values (num_data times the number of
+  * targets for multi-target objectives; equal to num_data otherwise)
+  */
   inline size_t label_size() const { return label_.size(); }
 
   /*!

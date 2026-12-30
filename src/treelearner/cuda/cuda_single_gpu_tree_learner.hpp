@@ -101,6 +101,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                data_size_t total_num_data, const data_size_t* bag_indices,
                                data_size_t bag_cnt, const double* train_score) const override;
 
+  void SetRenewalRowMask(const uint8_t* host_row_mult, const uint8_t* cuda_row_mult) const override {
+    renewal_host_row_mult_ = host_row_mult;
+    renewal_cuda_row_mult_ = cuda_row_mult;
+  }
+
+  void SetSkipRenewalHostSync(bool skip) const override {
+    skip_renewal_host_sync_ = skip;
+  }
+
   void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                              const double* train_score) const override;
 
@@ -2204,6 +2213,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   uint64_t cuda_honest_tree_counter_ = 0;
   mutable bool cuda_honest_est_active_ = false;
   bool cuda_honest_struct_active_ = false;
+  mutable const uint8_t* renewal_cuda_row_mult_ = nullptr;
+  mutable bool skip_renewal_host_sync_ = false;
 };
 
 }  // namespace Falcata

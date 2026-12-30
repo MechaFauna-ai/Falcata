@@ -314,6 +314,10 @@ class SerialTreeLearner: public TreeLearner {
 
   void SetAllowEmptyLeafRenewal(bool allow) override { allow_empty_leaf_renewal_ = allow; }
 
+  void SetRenewalRowMask(const uint8_t* host_row_mult, const uint8_t* /*cuda_row_mult*/) const override {
+    renewal_host_row_mult_ = host_row_mult;
+  }
+
   void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                              const double* train_score) const override;
 
@@ -573,6 +577,8 @@ class SerialTreeLearner: public TreeLearner {
   double ComputeLeafMinHessian(const data_size_t* indices, data_size_t cnt) const;
   /*! \brief Allow empty/unlabelled leaves during refit leaf renewal */
   mutable bool allow_empty_leaf_renewal_ = false;
+  /*! \brief Optional host row mask (0 = excluded) during refit leaf renewal */
+  mutable const uint8_t* renewal_host_row_mult_ = nullptr;
   /*! \brief SmallNodeSearchHandlesBins, once known for the training data; -1 before */
   int small_node_bins_ok_ = -1;
   /*! \brief Largest number of bins of a feature */

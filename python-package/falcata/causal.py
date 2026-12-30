@@ -406,31 +406,41 @@ class CausalForest(_SklearnParamsMixin):
             raise ValueError(f"criterion must be one of {sorted(_CRITERION_MAP)}, got {criterion!r}")
         if aggregation not in _AGG_MAP:
             raise ValueError(f"aggregation must be one of {sorted(_AGG_MAP)}, got {aggregation!r}")
-        _, gid = _resolve_device(device_type, gpu_device_id)
+        _resolve_device(device_type, gpu_device_id)
+        _check_int32(n_estimators, "n_estimators")
+        _check_int32(max_depth, "max_depth")
+        _check_int32(max_leaves, "max_leaves")
+        _check_int32(max_bins, "max_bins")
+        _check_int32(min_samples_leaf, "min_samples_leaf")
+        _check_int32(min_treatment_leaf, "min_treatment_leaf")
+        _check_int32(ci_group_size, "ci_group_size")
+        _check_int32(nuisance_folds, "nuisance_folds")
+        _check_uint64(seed, "seed")
+        _check_int32(num_threads, "num_threads")
 
-        self.n_estimators = _check_int32(n_estimators, "n_estimators")
-        self.max_depth = _check_int32(max_depth, "max_depth")
-        self.max_leaves = _check_int32(max_leaves, "max_leaves")
-        self.max_bins = _check_int32(max_bins, "max_bins")
-        self.min_samples_leaf = _check_int32(min_samples_leaf, "min_samples_leaf")
-        self.min_treatment_leaf = _check_int32(min_treatment_leaf, "min_treatment_leaf")
-        self.criterion = _INV_CRITERION_MAP[_CRITERION_MAP[criterion]]
-        self.honest = bool(honest)
-        self.honest_fraction = float(honest_fraction)
-        self.subsample_fraction = float(subsample_fraction)
-        self.colsample_fraction = float(colsample_fraction)
-        self.alpha_imbalance = float(alpha_imbalance)
-        self.stabilize_splits = bool(stabilize_splits)
-        self.normalization_penalty = bool(normalization_penalty)
-        self.ci_group_size = _check_int32(ci_group_size, "ci_group_size")
-        self.aggregation = str(aggregation)
-        self.orthogonalize = bool(orthogonalize)
-        self.nuisance_folds = _check_int32(nuisance_folds, "nuisance_folds")
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.max_leaves = max_leaves
+        self.max_bins = max_bins
+        self.min_samples_leaf = min_samples_leaf
+        self.min_treatment_leaf = min_treatment_leaf
+        self.criterion = criterion
+        self.honest = honest
+        self.honest_fraction = honest_fraction
+        self.subsample_fraction = subsample_fraction
+        self.colsample_fraction = colsample_fraction
+        self.alpha_imbalance = alpha_imbalance
+        self.stabilize_splits = stabilize_splits
+        self.normalization_penalty = normalization_penalty
+        self.ci_group_size = ci_group_size
+        self.aggregation = aggregation
+        self.orthogonalize = orthogonalize
+        self.nuisance_folds = nuisance_folds
         self.nuisance_params = nuisance_params
         self.device_type = device_type
-        self.gpu_device_id = gid
-        self.seed = _check_uint64(seed, "seed")
-        self.num_threads = _check_int32(num_threads, "num_threads")
+        self.gpu_device_id = gpu_device_id
+        self.seed = seed
+        self.num_threads = num_threads
 
         self._handle_box: list = [None]
         self._finalizer: Optional[weakref.finalize] = None
@@ -604,29 +614,29 @@ class CausalForest(_SklearnParamsMixin):
                 ctypes.c_void_p(0),  # treatment_arm derived natively from original binary treatment
                 yh_ptr,
                 wh_ptr,
-                ctypes.c_int32(self.n_estimators),
-                ctypes.c_int32(self.max_depth),
-                ctypes.c_int32(self.max_leaves),
-                ctypes.c_int32(self.max_bins),
-                ctypes.c_int32(self.min_samples_leaf),
-                ctypes.c_int32(self.min_treatment_leaf),
+                ctypes.c_int32(_check_int32(self.n_estimators, "n_estimators")),
+                ctypes.c_int32(_check_int32(self.max_depth, "max_depth")),
+                ctypes.c_int32(_check_int32(self.max_leaves, "max_leaves")),
+                ctypes.c_int32(_check_int32(self.max_bins, "max_bins")),
+                ctypes.c_int32(_check_int32(self.min_samples_leaf, "min_samples_leaf")),
+                ctypes.c_int32(_check_int32(self.min_treatment_leaf, "min_treatment_leaf")),
                 ctypes.c_int32(crit_id),
                 ctypes.c_int32(1 if self.honest else 0),
-                ctypes.c_double(self.honest_fraction),
-                ctypes.c_double(self.subsample_fraction),
-                ctypes.c_double(self.colsample_fraction),
-                ctypes.c_double(self.alpha_imbalance),
+                ctypes.c_double(float(self.honest_fraction)),
+                ctypes.c_double(float(self.subsample_fraction)),
+                ctypes.c_double(float(self.colsample_fraction)),
+                ctypes.c_double(float(self.alpha_imbalance)),
                 ctypes.c_int32(1 if self.stabilize_splits else 0),
                 ctypes.c_int32(1 if self.normalization_penalty else 0),
-                ctypes.c_int32(self.ci_group_size),
+                ctypes.c_int32(_check_int32(self.ci_group_size, "ci_group_size")),
                 ctypes.c_int32(agg_id),
                 ctypes.c_int32(1 if do_orth else 0),
-                ctypes.c_int32(self.nuisance_folds),
+                ctypes.c_int32(_check_int32(self.nuisance_folds, "nuisance_folds")),
                 nuis_bytes,
                 ctypes.c_int32(use_cuda),
                 ctypes.c_int32(gpu_id),
-                ctypes.c_uint64(self.seed),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_uint64(_check_uint64(self.seed, "seed")),
+                ctypes.c_int32(_check_int32(self.num_threads, "num_threads")),
                 ctypes.c_void_p(int(out_yh.ctypes.data)) if (out_yh is not None and nrow > 0) else ctypes.c_void_p(0),
                 ctypes.c_void_p(int(out_wh.ctypes.data)) if (out_wh is not None and nrow > 0) else ctypes.c_void_p(0),
                 ctypes.byref(new_handle),
@@ -670,7 +680,7 @@ class CausalForest(_SklearnParamsMixin):
                 ctypes.c_int32(ncol),
                 ctypes.c_int32(agg_id),
                 ctypes.c_int32(use_cuda),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_int32(int(self.num_threads)),
                 ctypes.c_void_p(int(out_cate.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
                 ctypes.c_void_p(int(out_std.ctypes.data)) if (out_std is not None and nrow > 0) else ctypes.c_void_p(0),
             )
@@ -713,7 +723,7 @@ class CausalForest(_SklearnParamsMixin):
                 ctypes.c_int32(agg_id),
                 ctypes.c_double(float(alpha)),
                 ctypes.c_int32(use_cuda),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_int32(int(self.num_threads)),
                 ctypes.c_void_p(int(out_cate.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
                 ctypes.c_void_p(int(out_lo.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
                 ctypes.c_void_p(int(out_hi.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
@@ -761,7 +771,7 @@ class CausalForest(_SklearnParamsMixin):
                 ctypes.c_int32(agg_id),
                 ctypes.c_double(float(alpha)),
                 ctypes.c_int32(use_cuda),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_int32(int(self.num_threads)),
                 ctypes.byref(out_ate),
                 ctypes.byref(out_se),
                 ctypes.byref(out_lo),

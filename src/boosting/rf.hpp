@@ -1655,18 +1655,24 @@ class RF : public GBDT {
     const bool breiman = IsBreimanBinaryRF();
     if (!breiman && !skipped_class) {
       if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() &&
-          !new_tree->is_linear() && new_tree->num_leaves() > 1 && config_->refit_decay_rate < 1.0) {
+          !new_tree->is_linear() && new_tree->num_leaves() >= 1 && config_->refit_decay_rate < 1.0) {
         const double pred = RefitTreeBias(tree_id);
         auto residual_getter = [pred](const label_t* lbl, int i) { return static_cast<double>(lbl[i]) - pred; };
         const double* renew_score = train_score_updater_->score();
+        const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+        const uint8_t* cuda_base_rm = nullptr;
         #ifdef USE_CUDA
         if (boosting_on_gpu_) {
           const size_t offset = static_cast<size_t>(tree_id) * static_cast<size_t>(num_data_);
           CHECK_GE(cuda_init_score_.Size(), offset + static_cast<size_t>(num_data_));
           renew_score = cuda_init_score_.RawData() + offset;
+          if (data_sample_strategy_ != nullptr) {
+            cuda_base_rm = data_sample_strategy_->cuda_row_mult();
+          }
         }
         #endif  // USE_CUDA
-        RenewRefitTreeOutputs(old_tree, new_tree, tree_id, config_->refit_decay_rate, renew_score, residual_getter);
+        RenewRefitTreeOutputs(old_tree, new_tree, tree_id, config_->refit_decay_rate, renew_score, residual_getter,
+                              /*allow_single_leaf=*/true, base_rm, cuda_base_rm);
       }
       return false;
     }

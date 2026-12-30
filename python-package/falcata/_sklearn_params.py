@@ -11,6 +11,7 @@ class _SklearnParamsMixin:
     """Duck-typed ``get_params`` / ``set_params`` / ``__sklearn_tags__`` compatible with ``sklearn.base.clone``."""
 
     _estimator_type: Optional[str] = None
+    _is_multi_output: bool = False
 
     @classmethod
     def _get_param_names(cls) -> List[str]:
@@ -60,6 +61,9 @@ class _SklearnParamsMixin:
     def _sklearn_estimator_type(self) -> Optional[str]:
         return self._estimator_type
 
+    def _sklearn_multi_output(self) -> bool:
+        return self._is_multi_output
+
     def __sklearn_tags__(self) -> Any:
         from sklearn.utils._tags import (  # noqa: PLC0415
             ClassifierTags,
@@ -70,10 +74,15 @@ class _SklearnParamsMixin:
         )
 
         est_type = self._sklearn_estimator_type()
+        multi_out = self._sklearn_multi_output()
         return Tags(
             estimator_type=est_type,
-            target_tags=TargetTags(required=est_type in ("classifier", "regressor")),
+            target_tags=TargetTags(
+                required=est_type in ("classifier", "regressor"),
+                multi_output=multi_out,
+                single_output=not multi_out,
+            ),
             input_tags=InputTags(two_d_array=True, allow_nan=True),
-            classifier_tags=ClassifierTags() if est_type == "classifier" else None,
+            classifier_tags=ClassifierTags(multi_label=multi_out) if est_type == "classifier" else None,
             regressor_tags=RegressorTags() if est_type == "regressor" else None,
         )

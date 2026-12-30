@@ -1981,14 +1981,26 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
         std::fabs(extra_prefix_scales[src_idx] - 1.0) > 1e-15) {
       const double extra_scale = extra_prefix_scales[src_idx];
       copy->Shrinkage(extra_scale);
+      const double scaled_shrink = copy->shrinkage();
+      const size_t bias_iter =
+          (boost_from_average_iter_ >= 0) ? static_cast<size_t>(boost_from_average_iter_) : 0;
       if (vector_leaf_mode_) {
-        if (src_idx == 0) {
+        if (src_idx == bias_iter) {
           RestoreVectorLeafLazyBias(copy.get(), extra_scale);
+          copy->SetShrinkage(scaled_shrink);
         }
-      } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
-        const double bias = boost_from_average_bias_[src_idx];
-        if (std::fabs(bias) > kEpsilon) {
-          copy->AddBias(bias * (1.0 - extra_scale));
+      } else {
+        const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+        const size_t base = bias_iter * per_iter;
+        if (src_idx >= base && src_idx < base + per_iter) {
+          const size_t out_idx = src_idx - base;
+          if (out_idx < boost_from_average_bias_.size()) {
+            const double bias = boost_from_average_bias_[out_idx];
+            if (std::fabs(bias) > kEpsilon) {
+              copy->AddBias(bias * (1.0 - extra_scale));
+              copy->SetShrinkage(scaled_shrink);
+            }
+          }
         }
       }
     }

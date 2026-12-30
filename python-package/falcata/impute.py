@@ -102,19 +102,19 @@ class MissForestImputer(_SklearnParamsMixin):
     ) -> None:
         if mode not in ("jacobi", "sequential"):
             raise ValueError(f"mode must be 'jacobi' or 'sequential', got {mode!r}.")
-        self.max_iter = int(max_iter)
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.min_child_samples = int(min_child_samples)
+        self.max_iter = max_iter
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_child_samples = min_child_samples
         self.max_features = max_features
         self.mode = mode
-        self.pmm_k = int(pmm_k)
+        self.pmm_k = pmm_k
         self.categorical_features = categorical_features
-        self.seed = int(seed)
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
-        self.max_active_slots = int(max_active_slots)
-        self.max_bin = int(max_bin)
+        self.num_threads = num_threads
+        self.max_active_slots = max_active_slots
+        self.max_bin = max_bin
 
     def _encode_input(
         self, X: Any, *, fit_schema: bool
@@ -218,7 +218,7 @@ class MissForestImputer(_SklearnParamsMixin):
                 out[:, j] = cats[codes].astype(np.float32)
         return out
 
-    def fit_transform(self, X: Any) -> MissForestResult:
+    def fit_transform(self, X: Any, y: Any = None) -> MissForestResult:
         """Fit chained forests on incomplete ``X`` and return a :class:`MissForestResult`."""
         arr, miss_mask, col_names, is_df, orig_index = self._encode_input(X, fit_schema=True)
         n_rows, n_cols = arr.shape

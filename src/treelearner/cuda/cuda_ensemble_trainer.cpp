@@ -2640,8 +2640,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       if (!m.is_rf && is_first_tree && std::fabs(m.init_score) > kEpsilon) {
+        const double prev_shrink = cuda_tree->shrinkage();
         cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
-        m.dart_tree0_bias = m.init_score;
+        if (m.is_dart) {
+          cuda_tree->SetShrinkage(prev_shrink);
+          m.dart_tree0_bias = m.init_score;
+        }
       }
       slot_trained_[w] = 1u;
       m.trees.push_back(std::move(tree));
@@ -4886,7 +4890,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (std::fabs(ratio - 1.0) > 1e-15) {
             m.trees[idx]->Shrinkage(ratio);
             if (idx == 0 && std::fabs(m.dart_tree0_bias) > kEpsilon) {
+              const double prev_shrink = m.trees[idx]->shrinkage();
               m.trees[idx]->AddBias(m.dart_tree0_bias * (1.0 - ratio));
+              m.trees[idx]->SetShrinkage(prev_shrink);
             }
           }
         }
@@ -4951,11 +4957,13 @@ void CUDAEnsembleTrainer::DartDropForMember(MemberState* m, cudaStream_t stream)
     for (int idx : m->dart_drop_index) {
       Tree* t = m->trees[static_cast<size_t>(idx)].get();
       if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+        const double prev_shrink = t->shrinkage();
         if (t->is_cuda_tree()) {
           static_cast<CUDATree*>(t)->AddBiasOnStream(-m->dart_tree0_bias, stream);
         } else {
           t->AddBias(-m->dart_tree0_bias);
         }
+        t->SetShrinkage(prev_shrink);
       }
       if (t->is_cuda_tree()) {
         static_cast<CUDATree*>(t)->ShrinkageOnStream(-1.0, stream);
@@ -5020,11 +5028,13 @@ void CUDAEnsembleTrainer::DartRestoreDroppedForMember(MemberState* m, cudaStream
   for (int idx : m->dart_drop_index) {
     if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
       Tree* t = m->trees[0].get();
+      const double prev_shrink = t->shrinkage();
       if (t->is_cuda_tree()) {
         static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
       } else {
         t->AddBias(m->dart_tree0_bias);
       }
+      t->SetShrinkage(prev_shrink);
     }
   }
   m->dart_drop_index.clear();
@@ -5072,11 +5082,13 @@ void CUDAEnsembleTrainer::DartNormalizeForMember(MemberState* m, cudaStream_t st
     for (int idx : m->dart_drop_index) {
       if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
         Tree* t = m->trees[0].get();
+        const double prev_shrink = t->shrinkage();
         if (t->is_cuda_tree()) {
           static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
         } else {
           t->AddBias(m->dart_tree0_bias);
         }
+        t->SetShrinkage(prev_shrink);
       }
     }
   }

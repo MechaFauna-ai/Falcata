@@ -123,7 +123,7 @@
    "metric_name": "rmse"
   },
   "dense/quant-dart-bagged": {
-   "md5": "dd64a8a4208a09bdf4c0fd3fc8f74708",
+   "md5": "24b538b36652a8d99b02def5f3348263",
    "metric": 2.543002,
    "metric_name": "rmse"
   },

@@ -29,6 +29,7 @@ class MultiOutputFalcataClassifier(_SklearnParamsMixin):
     """
 
     _estimator_type = "classifier"
+    _is_multi_output = True
 
     def __init__(
         self,
@@ -49,19 +50,19 @@ class MultiOutputFalcataClassifier(_SklearnParamsMixin):
         max_bin: int = 254,
     ) -> None:
         self.learner = learner
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.learning_rate = float(learning_rate)
-        self.subsample = float(subsample)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
         self.max_features = max_features
-        self.reg_lambda = float(reg_lambda)
-        self.min_child_samples = int(min_child_samples)
-        self.early_stopping_window = int(early_stopping_window)
-        self.seed = int(seed)
+        self.reg_lambda = reg_lambda
+        self.min_child_samples = min_child_samples
+        self.early_stopping_window = early_stopping_window
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
-        self.max_active_slots = int(max_active_slots)
-        self.max_bin = int(max_bin)
+        self.num_threads = num_threads
+        self.max_active_slots = max_active_slots
+        self.max_bin = max_bin
         self._result: Optional[FitManyResult] = None
         self.n_labels_: int = 0
 
@@ -72,26 +73,28 @@ class MultiOutputFalcataClassifier(_SklearnParamsMixin):
         if X_arr.shape[0] != Y_arr.shape[0]:
             raise ValueError(f"X rows ({X_arr.shape[0]}) != Y rows ({Y_arr.shape[0]}).")
         self.n_labels_ = Y_arr.shape[1]
-        seeds = [int((self.seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_labels_)]
+        self.classes_ = [np.array([0, 1], dtype=np.int64) for _ in range(self.n_labels_)]
+        seed = int(self.seed)
+        seeds = [int((seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_labels_)]
         self._result = fit_many(
             X_arr,
             Y_arr,
             learner=self.learner,
             tasks="binary",
             seeds=seeds,
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            learning_rate=self.learning_rate,
-            subsample=self.subsample,
+            n_estimators=int(self.n_estimators),
+            max_depth=int(self.max_depth),
+            learning_rate=float(self.learning_rate),
+            subsample=float(self.subsample),
             bootstrap=self.learner == "rf",
             max_features=self.max_features,
-            reg_lambda=self.reg_lambda,
-            min_child_samples=self.min_child_samples,
-            early_stopping_window=self.early_stopping_window,
-            max_bin=self.max_bin,
+            reg_lambda=float(self.reg_lambda),
+            min_child_samples=int(self.min_child_samples),
+            early_stopping_window=int(self.early_stopping_window),
+            max_bin=int(self.max_bin),
             device=self.device,
-            num_threads=self.num_threads,
-            max_active_slots=self.max_active_slots,
+            num_threads=int(self.num_threads),
+            max_active_slots=int(self.max_active_slots),
             keep_models=True,
         )
         return self
@@ -106,11 +109,17 @@ class MultiOutputFalcataClassifier(_SklearnParamsMixin):
         """Return binary multi-label predictions of shape ``(n_samples, n_labels)``."""
         return (self.predict_proba(X) >= threshold).astype(np.int32)
 
+    def score(self, X: Any, Y: Any) -> float:
+        """Return subset exact-match accuracy across all labels."""
+        Y_arr = np.asarray(Y)
+        return float(np.mean(np.all(self.predict(X) == Y_arr, axis=1)))
+
 
 class MultiOutputFalcataRegressor(_SklearnParamsMixin):
     """Multi-output regressor backed by a single batched ``fit_many`` call (CPU & CUDA)."""
 
     _estimator_type = "regressor"
+    _is_multi_output = True
 
     def __init__(
         self,
@@ -131,19 +140,19 @@ class MultiOutputFalcataRegressor(_SklearnParamsMixin):
         max_bin: int = 254,
     ) -> None:
         self.learner = learner
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.learning_rate = float(learning_rate)
-        self.subsample = float(subsample)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
         self.max_features = max_features
-        self.reg_lambda = float(reg_lambda)
-        self.min_child_samples = int(min_child_samples)
-        self.early_stopping_window = int(early_stopping_window)
-        self.seed = int(seed)
+        self.reg_lambda = reg_lambda
+        self.min_child_samples = min_child_samples
+        self.early_stopping_window = early_stopping_window
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
-        self.max_active_slots = int(max_active_slots)
-        self.max_bin = int(max_bin)
+        self.num_threads = num_threads
+        self.max_active_slots = max_active_slots
+        self.max_bin = max_bin
         self._result: Optional[FitManyResult] = None
         self.n_outputs_: int = 0
 
@@ -152,26 +161,27 @@ class MultiOutputFalcataRegressor(_SklearnParamsMixin):
         X_arr = _to_f32_2d(X, "X")
         Y_arr = _to_f32_2d(Y, "Y")
         self.n_outputs_ = Y_arr.shape[1]
-        seeds = [int((self.seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_outputs_)]
+        seed = int(self.seed)
+        seeds = [int((seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_outputs_)]
         self._result = fit_many(
             X_arr,
             Y_arr,
             learner=self.learner,
             tasks="regression",
             seeds=seeds,
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            learning_rate=self.learning_rate,
-            subsample=self.subsample,
+            n_estimators=int(self.n_estimators),
+            max_depth=int(self.max_depth),
+            learning_rate=float(self.learning_rate),
+            subsample=float(self.subsample),
             bootstrap=self.learner == "rf",
             max_features=self.max_features,
-            reg_lambda=self.reg_lambda,
-            min_child_samples=self.min_child_samples,
-            early_stopping_window=self.early_stopping_window,
-            max_bin=self.max_bin,
+            reg_lambda=float(self.reg_lambda),
+            min_child_samples=int(self.min_child_samples),
+            early_stopping_window=int(self.early_stopping_window),
+            max_bin=int(self.max_bin),
             device=self.device,
-            num_threads=self.num_threads,
-            max_active_slots=self.max_active_slots,
+            num_threads=int(self.num_threads),
+            max_active_slots=int(self.max_active_slots),
             keep_models=True,
         )
         return self
@@ -182,6 +192,16 @@ class MultiOutputFalcataRegressor(_SklearnParamsMixin):
             raise ValueError("Model is not fitted yet.")
         return self._result.predict(_to_f32_2d(X, "X"))
 
+    def score(self, X: Any, Y: Any) -> float:
+        """Return uniform-average coefficient of determination :math:`R^2` across outputs."""
+        y_true = np.asarray(Y, dtype=np.float64)
+        y_pred = np.asarray(self.predict(X), dtype=np.float64)
+        ss_res = np.sum((y_true - y_pred) ** 2, axis=0)
+        ss_tot = np.sum((y_true - np.mean(y_true, axis=0)) ** 2, axis=0)
+        nonzero = ss_tot > 0.0
+        r2 = np.where(nonzero, 1.0 - ss_res / np.where(nonzero, ss_tot, 1.0), np.where(ss_res == 0.0, 1.0, 0.0))
+        return float(np.mean(r2))
+
 
 class FalcataClassifierChain(_SklearnParamsMixin):
     """Classifier chain (Read et al. 2011) trained in ONE batched ``fit_many`` pass over ``[X, Y]``.
@@ -191,6 +211,7 @@ class FalcataClassifierChain(_SklearnParamsMixin):
     """
 
     _estimator_type = "classifier"
+    _is_multi_output = True
 
     def __init__(
         self,
@@ -212,18 +233,18 @@ class FalcataClassifierChain(_SklearnParamsMixin):
     ) -> None:
         self.order = order
         self.learner = learner
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.learning_rate = float(learning_rate)
-        self.subsample = float(subsample)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
         self.max_features = max_features
-        self.reg_lambda = float(reg_lambda)
-        self.min_child_samples = int(min_child_samples)
-        self.seed = int(seed)
+        self.reg_lambda = reg_lambda
+        self.min_child_samples = min_child_samples
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
-        self.max_active_slots = int(max_active_slots)
-        self.max_bin = int(max_bin)
+        self.num_threads = num_threads
+        self.max_active_slots = max_active_slots
+        self.max_bin = max_bin
         self._result: Optional[FitManyResult] = None
         self.order_: List[int] = []
         self.n_features_in_: int = 0
@@ -237,6 +258,7 @@ class FalcataClassifierChain(_SklearnParamsMixin):
         n_lbl = Y_arr.shape[1]
         self.n_features_in_ = n_feat
         self.n_labels_ = n_lbl
+        self.classes_ = [np.array([0, 1], dtype=np.int64) for _ in range(n_lbl)]
 
         if self.order is None:
             self.order_ = list(range(n_lbl))
@@ -255,7 +277,8 @@ class FalcataClassifierChain(_SklearnParamsMixin):
             masks.append(base_feats + earlier)
             Y_ordered[:, pos] = Y_arr[:, lbl_idx]
 
-        seeds = [int((self.seed + pos * 1009) & 0xFFFFFFFF) for pos in range(n_lbl)]
+        seed = int(self.seed)
+        seeds = [int((seed + pos * 1009) & 0xFFFFFFFF) for pos in range(n_lbl)]
         self._result = fit_many(
             XY,
             Y_ordered,
@@ -263,18 +286,18 @@ class FalcataClassifierChain(_SklearnParamsMixin):
             tasks="binary",
             seeds=seeds,
             feature_masks=masks,
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            learning_rate=self.learning_rate,
-            subsample=self.subsample,
+            n_estimators=int(self.n_estimators),
+            max_depth=int(self.max_depth),
+            learning_rate=float(self.learning_rate),
+            subsample=float(self.subsample),
             bootstrap=self.learner == "rf",
             max_features=self.max_features,
-            reg_lambda=self.reg_lambda,
-            min_child_samples=self.min_child_samples,
-            max_bin=self.max_bin,
+            reg_lambda=float(self.reg_lambda),
+            min_child_samples=int(self.min_child_samples),
+            max_bin=int(self.max_bin),
             device=self.device,
-            num_threads=self.num_threads,
-            max_active_slots=self.max_active_slots,
+            num_threads=int(self.num_threads),
+            max_active_slots=int(self.max_active_slots),
             keep_models=True,
         )
         return self
@@ -300,11 +323,17 @@ class FalcataClassifierChain(_SklearnParamsMixin):
         """Predict binary multi-label targets of shape ``(n_samples, n_labels)``."""
         return (self.predict_proba(X) >= threshold).astype(np.int32)
 
+    def score(self, X: Any, Y: Any) -> float:
+        """Return subset exact-match accuracy across all labels."""
+        Y_arr = np.asarray(Y)
+        return float(np.mean(np.all(self.predict(X) == Y_arr, axis=1)))
+
 
 class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
     """Ensemble of ``n_chains`` Classifier Chains with random label orderings trained in ONE ``fit_many`` batch."""
 
     _estimator_type = "classifier"
+    _is_multi_output = True
 
     def __init__(
         self,
@@ -324,20 +353,20 @@ class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
         max_active_slots: int = 0,
         max_bin: int = 254,
     ) -> None:
-        self.n_chains = max(1, int(n_chains))
+        self.n_chains = n_chains
         self.learner = learner
-        self.n_estimators = int(n_estimators)
-        self.max_depth = int(max_depth)
-        self.learning_rate = float(learning_rate)
-        self.subsample = float(subsample)
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
         self.max_features = max_features
-        self.reg_lambda = float(reg_lambda)
-        self.min_child_samples = int(min_child_samples)
-        self.seed = int(seed)
+        self.reg_lambda = reg_lambda
+        self.min_child_samples = min_child_samples
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
-        self.max_active_slots = int(max_active_slots)
-        self.max_bin = int(max_bin)
+        self.num_threads = num_threads
+        self.max_active_slots = max_active_slots
+        self.max_bin = max_bin
         self._result: Optional[FitManyResult] = None
         self.orders_: List[List[int]] = []
         self.n_features_in_: int = 0
@@ -351,11 +380,14 @@ class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
         n_lbl = Y_arr.shape[1]
         self.n_features_in_ = n_feat
         self.n_labels_ = n_lbl
+        self.classes_ = [np.array([0, 1], dtype=np.int64) for _ in range(n_lbl)]
 
-        rng = np.random.default_rng(self.seed)
-        self.orders_ = [rng.permutation(n_lbl).tolist() for _ in range(self.n_chains)]
+        n_chains = max(1, int(self.n_chains))
+        seed = int(self.seed)
+        rng = np.random.default_rng(seed)
+        self.orders_ = [rng.permutation(n_lbl).tolist() for _ in range(n_chains)]
         XY = np.ascontiguousarray(np.hstack([X_arr, Y_arr]), dtype=np.float32)
-        binned_xy = FitManyBinnedMatrix(XY, max_bin=self.max_bin, num_threads=self.num_threads)
+        binned_xy = FitManyBinnedMatrix(XY, max_bin=int(self.max_bin), num_threads=int(self.num_threads))
 
         base_feats = list(range(n_feat))
         masks: List[List[int]] = []
@@ -366,7 +398,7 @@ class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
                 earlier = [n_feat + order[prev] for prev in range(pos)]
                 masks.append(base_feats + earlier)
                 Y_cols.append(Y_arr[:, lbl_idx])
-                seeds.append(int((self.seed + c_idx * 100003 + pos * 1009) & 0xFFFFFFFF))
+                seeds.append(int((seed + c_idx * 100003 + pos * 1009) & 0xFFFFFFFF))
 
         Y_all = np.ascontiguousarray(np.column_stack(Y_cols), dtype=np.float32)
         self._result = fit_many(
@@ -376,17 +408,17 @@ class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
             tasks="binary",
             seeds=seeds,
             feature_masks=masks,
-            n_estimators=self.n_estimators,
-            max_depth=self.max_depth,
-            learning_rate=self.learning_rate,
-            subsample=self.subsample,
+            n_estimators=int(self.n_estimators),
+            max_depth=int(self.max_depth),
+            learning_rate=float(self.learning_rate),
+            subsample=float(self.subsample),
             bootstrap=self.learner == "rf",
             max_features=self.max_features,
-            reg_lambda=self.reg_lambda,
-            min_child_samples=self.min_child_samples,
+            reg_lambda=float(self.reg_lambda),
+            min_child_samples=int(self.min_child_samples),
             device=self.device,
-            num_threads=self.num_threads,
-            max_active_slots=self.max_active_slots,
+            num_threads=int(self.num_threads),
+            max_active_slots=int(self.max_active_slots),
             keep_models=True,
         )
         return self
@@ -406,17 +438,23 @@ class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
                 p_pos = self._result.predict(XY_buf)[:, base_m + pos]
                 acc[:, lbl_idx] += p_pos
                 XY_buf[:, self.n_features_in_ + lbl_idx] = (p_pos >= 0.5).astype(np.float32)
-        return acc / float(self.n_chains)
+        return acc / float(len(self.orders_))
 
     def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
         """Return thresholded ensemble binary predictions."""
         return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+    def score(self, X: Any, Y: Any) -> float:
+        """Return subset exact-match accuracy across all labels."""
+        Y_arr = np.asarray(Y)
+        return float(np.mean(np.all(self.predict(X) == Y_arr, axis=1)))
 
 
 class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
     """Single shared-structure vector-leaf GBDT with SketchBoost output sketching (CPU & CUDA)."""
 
     _estimator_type = "classifier"
+    _is_multi_output = True
 
     def __init__(
         self,
@@ -432,16 +470,16 @@ class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
         device: str = "auto",
         num_threads: int = 0,
     ) -> None:
-        self.n_estimators = int(n_estimators)
-        self.num_leaves = int(num_leaves)
-        self.max_depth = int(max_depth)
-        self.learning_rate = float(learning_rate)
+        self.n_estimators = n_estimators
+        self.num_leaves = num_leaves
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
         self.sketch_method = sketch_method
-        self.sketch_dim = int(sketch_dim)
-        self.reg_lambda = float(reg_lambda)
-        self.seed = int(seed)
+        self.sketch_dim = sketch_dim
+        self.reg_lambda = reg_lambda
+        self.seed = seed
         self.device = device
-        self.num_threads = int(num_threads)
+        self.num_threads = num_threads
         self.booster_: Optional[Booster] = None
         self.n_labels_: int = 0
 
@@ -450,6 +488,7 @@ class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
         X_arr = _to_f32_2d(X, "X")
         Y_arr = _to_f32_2d(Y, "Y")
         self.n_labels_ = Y_arr.shape[1]
+        self.classes_ = [np.array([0, 1], dtype=np.int64) for _ in range(self.n_labels_)]
         if self.device == "cpu":
             dev_str = "cpu"
         elif self.device in ("cuda", "gpu"):
@@ -467,18 +506,18 @@ class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
             "num_class": self.n_labels_,
             "tree_mode": "vector_leaf",
             "sketch_method": self.sketch_method,
-            "sketch_dim": min(self.sketch_dim, self.n_labels_),
-            "num_leaves": self.num_leaves,
-            "max_depth": self.max_depth,
-            "learning_rate": self.learning_rate,
-            "lambda_l2": self.reg_lambda,
+            "sketch_dim": min(int(self.sketch_dim), self.n_labels_),
+            "num_leaves": int(self.num_leaves),
+            "max_depth": int(self.max_depth),
+            "learning_rate": float(self.learning_rate),
+            "lambda_l2": float(self.reg_lambda),
             "device_type": dev_str,
-            "seed": self.seed,
+            "seed": int(self.seed),
             "verbose": -1,
         }
-        if self.num_threads > 0:
-            params["num_threads"] = self.num_threads
-        self.booster_ = train(params, dtrain, num_boost_round=self.n_estimators)
+        if int(self.num_threads) > 0:
+            params["num_threads"] = int(self.num_threads)
+        self.booster_ = train(params, dtrain, num_boost_round=int(self.n_estimators))
         return self
 
     def predict_proba(self, X: Any) -> np.ndarray:
@@ -497,6 +536,11 @@ class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
     def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
         """Return thresholded multi-label binary predictions."""
         return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+    def score(self, X: Any, Y: Any) -> float:
+        """Return subset exact-match accuracy across all labels."""
+        Y_arr = np.asarray(Y)
+        return float(np.mean(np.all(self.predict(X) == Y_arr, axis=1)))
 
 
 __all__ = [

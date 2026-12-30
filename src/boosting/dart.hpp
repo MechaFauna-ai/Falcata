@@ -429,6 +429,10 @@ class DART: public GBDT {
     }
     ReverseDartNormalizationForPrefix(target_iteration);
     GBDT::RollbackToIteration(target_iteration);
+    if (target_iteration <= boost_from_average_iter_) {
+      boost_from_average_bias_.clear();
+      boost_from_average_iter_ = 0;
+    }
 #ifdef USE_CUDA
     InvalidateCUDADartCachesFrom(models_.size());
 #endif  // USE_CUDA
@@ -522,8 +526,12 @@ class DART: public GBDT {
   }
 
   bool TreeHasInitBias(size_t curr_tree) const {
+    if (boost_from_average_bias_.empty() || boost_from_average_iter_ < 0) {
+      return false;
+    }
+    const size_t bias_iter = static_cast<size_t>(boost_from_average_iter_);
     if (vector_leaf_mode_) {
-      if (curr_tree != 0 || boost_from_average_bias_.empty()) {
+      if (curr_tree != bias_iter) {
         return false;
       }
       for (double b : boost_from_average_bias_) {
@@ -533,15 +541,21 @@ class DART: public GBDT {
       }
       return false;
     }
-    return curr_tree < static_cast<size_t>(num_tree_per_iteration_) &&
-           curr_tree < boost_from_average_bias_.size() &&
-           std::fabs(boost_from_average_bias_[curr_tree]) > kEpsilon;
+    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+    const size_t base = bias_iter * per_iter;
+    if (curr_tree < base || curr_tree >= base + per_iter) {
+      return false;
+    }
+    const size_t out_idx = curr_tree - base;
+    return out_idx < boost_from_average_bias_.size() &&
+           std::fabs(boost_from_average_bias_[out_idx]) > kEpsilon;
   }
 
   void ApplyInitBiasToTree(size_t curr_tree, double sign) {
     if (!TreeHasInitBias(curr_tree)) {
       return;
     }
+    const double prev_shrink = models_[curr_tree]->shrinkage();
     if (vector_leaf_mode_) {
       std::vector<double> delta(boost_from_average_bias_.size());
       for (size_t k = 0; k < delta.size(); ++k) {
@@ -549,19 +563,24 @@ class DART: public GBDT {
       }
       models_[curr_tree]->AddBiasVec(delta);
     } else {
-      models_[curr_tree]->AddBias(sign * boost_from_average_bias_[curr_tree]);
+      const size_t out_idx = curr_tree % static_cast<size_t>(num_tree_per_iteration_);
+      models_[curr_tree]->AddBias(sign * boost_from_average_bias_[out_idx]);
     }
+    models_[curr_tree]->SetShrinkage(prev_shrink);
   }
 
   void RestoreInitBiasAfterScale(size_t curr_tree, double factor) {
     if (!TreeHasInitBias(curr_tree)) {
       return;
     }
+    const double prev_shrink = models_[curr_tree]->shrinkage();
     if (vector_leaf_mode_) {
       RestoreVectorLeafLazyBias(models_[curr_tree].get(), factor);
     } else {
-      models_[curr_tree]->AddBias(boost_from_average_bias_[curr_tree] * (1.0 - factor));
+      const size_t out_idx = curr_tree % static_cast<size_t>(num_tree_per_iteration_);
+      models_[curr_tree]->AddBias(boost_from_average_bias_[out_idx] * (1.0 - factor));
     }
+    models_[curr_tree]->SetShrinkage(prev_shrink);
   }
 
   /*!
