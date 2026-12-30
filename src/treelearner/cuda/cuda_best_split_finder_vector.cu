@@ -112,7 +112,7 @@ __device__ __forceinline__ double VectorSplitGainWithRecip(
 
 // Certified FP32 gain-bound pruning constants for T-target vector-leaf split
 // finding (T <= kMaxVectorTargets = 16; no L1, path_smooth, or max_delta_step,
-// all gated off by Config for vector_leaf).
+// which dispatch to cuda_best_split_finder_vector_reg.cu when active).
 //
 // Because every per-target gain term G_{L,t}^2 / D_L and G_{R,t}^2 / D_R is
 // non-negative (D_L, D_R > 0), there is zero cancellation across targets, so

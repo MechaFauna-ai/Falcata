@@ -950,7 +950,28 @@ def test_automatic_max_delta_step_stays_out_of_the_split_search(device):
         for step in (-1.0, 0.0, 1.0)
     )
     assert_same_structure(auto, off)
+    assert np.abs(off.predict(X, raw_score=True)).max() > 1.0 + 1e-3
     assert np.abs(auto.predict(X, raw_score=True)).max() <= 1.0 + 1e-9
+    assert np.abs(explicit.predict(X, raw_score=True)).max() <= 1.0 + 1e-9
+
+    def split_gains(booster):
+        gains = []
+
+        def walk(node):
+            if "leaf_index" in node:
+                return
+            gains.append(node["split_gain"])
+            walk(node["left_child"])
+            walk(node["right_child"])
+
+        walk(booster.dump_model()["tree_info"][0]["tree_structure"])
+        return gains
+
+    auto_gains = split_gains(auto)
+    off_gains = split_gains(off)
+    exp_gains = split_gains(explicit)
+    assert auto_gains == pytest.approx(off_gains, rel=1e-10)
+    assert sum(exp_gains) < sum(auto_gains)
     assert auto.model_to_string().split("\nparameters:")[0] != explicit.model_to_string().split("\nparameters:")[0]
 
 

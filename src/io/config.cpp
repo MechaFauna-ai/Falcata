@@ -1406,7 +1406,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (lambda_l1 > 0.0 || path_smooth > 0.0 || (max_delta_step > 0.0 && !max_delta_step_from_auto) ||
           feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0 || extra_trees) {
         Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support lambda_l1, path_smooth, "
-                   "max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
+                   "explicit max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
                    era_split_mode.c_str());
       }
       // named here as well when the general checks of tree_mode=vector_leaf refuse them: those may be lifted for the

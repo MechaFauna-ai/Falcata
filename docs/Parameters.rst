@@ -711,7 +711,7 @@ Learning Control Parameters
 
    -  negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass``, ``multiclassova``, ``fairgbm``, ``ordinal_cdf`` and ``survival_cox`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA / fairgbm / ordinal_cdf) or raw score (softmax / Cox log-hazard)
 
-   -  automatic stabilization prevents enormous Newton updates when classification or Cox Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
+   -  automatic stabilization prevents enormous Newton updates when classification or Cox Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA, except with ``tree_mode=vector_leaf``, where it limits only the refitted leaf outputs (an explicit positive value also limits split search)
 
    -  ``0`` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
 
