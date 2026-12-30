@@ -731,7 +731,7 @@ __device__ void FindBestSplitsVectorInner(
   const unsigned int threadIdx_x = threadIdx.x;
   const double sum_hessians = leaf_splits_planes[0].sum_of_hessians + 2 * kEpsilon;
   const data_size_t num_data = num_data_in_leaf;
-  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_denom = CUDAVectorCountDenominator(leaf_splits_planes[0].sum_of_hessians);
   const double cnt_factor = static_cast<double>(num_data) / cnt_denom;
 
   // Load block-uniform per-plane metadata and evaluate per-target parent gain
@@ -831,7 +831,7 @@ __device__ void FindBestSplitsVectorInner(
       // right after so it routes to the right child), matching the scalar
       // kernel's chain per stream
       const bool is_hess_row = (row == 0 || row == raw_hess_row);
-      double acc0 = is_hess_row ? CUDAUnpadParentHessian(sum_hessians) : shared_parent_grad[row - 1];
+      double acc0 = is_hess_row ? leaf_splits_planes[0].sum_of_hessians : shared_parent_grad[row - 1];
       for (unsigned int i = 1; i < bound; ++i) {
         acc0 -= row_buffer[i];
       }
@@ -1015,7 +1015,7 @@ __device__ void FindBestSplitsVectorInner(
     const data_size_t win_cnt_prefix = static_cast<data_size_t>(
       CUDARoundInt(vec_prefix_rows[raw_hess_row * kVecPrefixStride + win_tid] * cnt_factor));
     const double sum_left_hessian = reverse ? (sum_hessians - win_lh) : win_lh;
-    const double sum_right_hessian = sum_hessians - sum_left_hessian;
+    const double sum_right_hessian = reverse ? win_lh : (sum_hessians - win_lh);
     const data_size_t left_count = reverse ? (num_data - win_cnt_prefix) : win_cnt_prefix;
     const data_size_t right_count = num_data - left_count;
     if (lane == 0u) {
@@ -1025,7 +1025,7 @@ __device__ void FindBestSplitsVectorInner(
       out->default_left = task->assume_out_default_left;
       out->num_vec_targets = num_targets;
       out->left_sum_hessians = sum_left_hessian - kEpsilon;
-      out->right_sum_hessians = sum_hessians - sum_left_hessian - kEpsilon;
+      out->right_sum_hessians = sum_right_hessian - kEpsilon;
       out->left_count = left_count;
       out->right_count = right_count;
     }
@@ -1097,10 +1097,11 @@ __device__ void FindBestSplitsVectorInner(
     out->default_left = task->assume_out_default_left;
     out->num_vec_targets = num_targets;
     const double sum_left_hessian = reverse ? (sum_hessians - local_hess) : local_hess;
+    const double sum_right_hessian = reverse ? local_hess : (sum_hessians - local_hess);
     const data_size_t left_count = reverse ? (num_data - local_cnt_prefix) : local_cnt_prefix;
     const data_size_t right_count = num_data - left_count;
     out->left_sum_hessians = sum_left_hessian - kEpsilon;
-    out->right_sum_hessians = sum_hessians - sum_left_hessian - kEpsilon;
+    out->right_sum_hessians = sum_right_hessian - kEpsilon;
     out->left_count = left_count;
     out->right_count = right_count;
     best_local_hess = local_hess;
@@ -1111,7 +1112,7 @@ __device__ void FindBestSplitsVectorInner(
   if (best_found && threadIdx_x < static_cast<unsigned int>(num_targets)) {
     const int t = static_cast<int>(threadIdx_x);
     const double sum_left_hessian = reverse ? (sum_hessians - best_local_hess) : best_local_hess;
-    const double sum_right_hessian = sum_hessians - sum_left_hessian;
+    const double sum_right_hessian = reverse ? best_local_hess : (sum_hessians - best_local_hess);
     const data_size_t left_count = reverse ? (num_data - best_cnt_prefix) : best_cnt_prefix;
     const data_size_t right_count = num_data - left_count;
     const double sum_gradients_t = shared_parent_grad[t];
@@ -1864,7 +1865,7 @@ __device__ void FindBestSplitsVectorWarpInner(
   constexpr uint32_t kRowStride = kScanCap + 1u;
   const uint32_t lane = threadIdx.x & 31u;
   const double sum_hessians = leaf_splits_planes[0].sum_of_hessians + 2 * kEpsilon;
-  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_denom = CUDAVectorCountDenominator(leaf_splits_planes[0].sum_of_hessians);
   const double cnt_factor = static_cast<double>(num_data) / cnt_denom;
 
   const bool lane_is_target = lane < static_cast<uint32_t>(num_targets);
@@ -1950,7 +1951,7 @@ __device__ void FindBestSplitsVectorWarpInner(
     const uint32_t bound = num_bin < kScanCap ? num_bin : kScanCap;
     if (restore_mfb0) {
       const bool is_hess_row = (row == 0 || row == raw_hess_row);
-      double acc0 = is_hess_row ? CUDAUnpadParentHessian(sum_hessians) : s_parent_grad[row - 1];
+      double acc0 = is_hess_row ? leaf_splits_planes[0].sum_of_hessians : s_parent_grad[row - 1];
       for (uint32_t i = 1u; i < bound; ++i) {
         acc0 -= row_buffer[i];
       }
@@ -2188,7 +2189,7 @@ __device__ void FindBestSplitsVectorWarpInner(
     const data_size_t best_cnt_prefix = static_cast<data_size_t>(
       CUDARoundInt(warp_rows[static_cast<uint32_t>(raw_hess_row) * kRowStride + best_pos] * cnt_factor));
     const double sum_left_hessian = reverse ? (sum_hessians - win_lh) : win_lh;
-    const double sum_right_hessian = sum_hessians - sum_left_hessian;
+    const double sum_right_hessian = reverse ? win_lh : (sum_hessians - win_lh);
     const data_size_t left_count = reverse ? (num_data - best_cnt_prefix) : best_cnt_prefix;
     const data_size_t right_count = num_data - left_count;
     const double g_prefix = warp_rows[(1u + lane) * kRowStride + best_pos];
@@ -2210,7 +2211,7 @@ __device__ void FindBestSplitsVectorWarpInner(
       out->default_left = task->assume_out_default_left;
       out->num_vec_targets = num_targets;
       out->left_sum_hessians = sum_left_hessian - kEpsilon;
-      out->right_sum_hessians = sum_hessians - sum_left_hessian - kEpsilon;
+      out->right_sum_hessians = sum_right_hessian - kEpsilon;
       out->left_count = left_count;
       out->right_count = right_count;
       out->left_sum_gradients = sum_left_gradient;

@@ -210,7 +210,7 @@ __global__ void WideHistAndSplitKernel(
   const double sum_g = active_sum_g[slot];
   const double sum_h = active_sum_h[slot];
   const double sum_h_eps = sum_h + 2.0 * kEpsilon;
-  const double cnt_denom = (sum_h > kEpsilon) ? sum_h : sum_h_eps;
+  const double cnt_denom = CUDACountDenominator(sum_h_eps);  // as in FeatureHistogram
   const double cnt_factor = (sum_h_eps > kEpsilon) ? (static_cast<double>(n_rows) / cnt_denom) : 0.0;
   const double parent_out = active_parent_out[slot];
   const double parent_gain = WideLeafGain(sum_g, sum_h_eps, static_cast<int32_t>(n_rows),
@@ -307,6 +307,12 @@ __global__ void WideHistAndSplitKernel(
                    static_cast<int32_t>(n_rows) - rc_eff,
                    static_cast<int32_t>(n_rows) - rc_phys, 1u);
       }
+    } else if (has_na_bin && num_bin == 2u) {
+      // one finite bin and the missing values: the CPU sums the side of the missing values
+      const double rh = kEpsilon + s_h[na_bin];
+      const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(s_h[na_bin] * cnt_factor));
+      eval_split(0u, sum_g - s_g[na_bin], sum_h_eps - rh, rh, static_cast<int32_t>(n_rows) - rc_eff,
+                 static_cast<int32_t>(n_rows) - na_cnt, 0u);
     } else if (has_na_bin) {
       // MissingType::NaN: match CUDABestSplitFinder task order (REVERSE/default_left=1 first,
       // then FORWARD/default_left=0 including b == max_num_bin - 1 for finite-vs-NaN splits).

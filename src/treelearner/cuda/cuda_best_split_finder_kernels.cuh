@@ -4490,10 +4490,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
           (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
         right_output_unconstrained;
       cuda_best_split_info->left_sum_gradients = sum_left_gradient;
-      cuda_best_split_info->left_sum_hessians = sum_left_hessian;
+      cuda_best_split_info->left_sum_hessians = sum_left_hessian - kEpsilon;
       cuda_best_split_info->left_count = left_count;
       cuda_best_split_info->right_sum_gradients = sum_right_gradient;
-      cuda_best_split_info->right_sum_hessians = sum_right_hessian;
+      cuda_best_split_info->right_sum_hessians = sum_right_hessian - kEpsilon;
       cuda_best_split_info->right_count = right_count;
       cuda_best_split_info->left_value = left_output;
       cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient,

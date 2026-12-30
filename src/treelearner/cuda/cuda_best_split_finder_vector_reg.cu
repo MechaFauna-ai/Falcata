@@ -894,7 +894,7 @@ __device__ void FindBestSplitVectorReg(
     static_cast<double>(static_cast<int32_t>(leaf_planes[0].sum_of_gradients_hessians & 0xffffffffLL)) :
     leaf_planes[0].sum_of_hessians + 2 * kEpsilon;
   const double sum_hessians = total_hess * hess_scale;
-  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_denom = CUDAVectorCountDenominator(leaf_planes[0].sum_of_hessians);
   const double cnt_factor = kQuantized
       ? (total_hess > 0.0 ? static_cast<double>(num_data) / total_hess : 0.0)
       : (static_cast<double>(num_data) / cnt_denom);
@@ -1015,7 +1015,7 @@ __device__ void FindBestSplitVectorReg(
       } else if (kQuantized) {
         missing = total_hess;
       } else {
-        missing = CUDAUnpadParentHessian(total_hess);
+        missing = leaf_planes[0].sum_of_hessians;
       }
       for (unsigned int i = 1; i < bound; ++i) {
         missing -= row[i];
