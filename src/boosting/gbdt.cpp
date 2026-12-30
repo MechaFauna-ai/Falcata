@@ -6351,8 +6351,20 @@ void GBDT::ResetConfig(const Config* config) {
         ResetGradientBuffers();
       }
     }
+#ifdef USE_CUDA
+    // last: a failure above leaves the slots on the kept config
+    ResetOwnGrowthSlots(new_config.get());
+#endif  // USE_CUDA
   } catch (...) {
     if (config_ != nullptr) {
+#ifdef USE_CUDA
+      // first: no slot may stay on new_config, whatever the rest of the way back does
+      try {
+        ResetOwnGrowthSlots(config_.get());
+      } catch (...) {
+        AbandonOwnGrowthSlots();  // the first error is the one to report
+      }
+#endif  // USE_CUDA
       early_stopping_round_ = config_->early_stopping_round;
       shrinkage_rate_ = config_->learning_rate;
       if (tree_learner_ != nullptr) {
@@ -6459,7 +6471,6 @@ void GBDT::ResetConfig(const Config* config) {
       ReleaseGrowthSlots();  // silently: a registered logger that throws would report a reset that holds as failed
     }
   }
-  ResetOwnGrowthSlots();
   if (multiclass_trainer_ != nullptr && !MulticlassConcurrentUsable()) {
     multiclass_trainer_.reset();
   }

@@ -420,11 +420,13 @@ void CUDAForestTrainer::ResetConfig(const Config* config) {
     if (small_grower_ != nullptr) {
       small_grower_->ResetConfig(config_, *slots_[0]->mutable_col_sampler());
     } else {
+      // made before the slots go: a failure here keeps them
+      std::unique_ptr<CUDASmallTreeBatchGrower> grower(new CUDASmallTreeBatchGrower(
+          config_, train_data_, *slots_[0]->mutable_col_sampler(), slots_[0]->gpu_device_id()));
       DropSlots(1);
       memory_bound_ = false;
       small_batch_cap_ = CUDASmallTreeBatchGrower::kMaxBatchTrees;
-      small_grower_.reset(new CUDASmallTreeBatchGrower(
-          config_, train_data_, *slots_[0]->mutable_col_sampler(), slots_[0]->gpu_device_id()));
+      small_grower_ = std::move(grower);
     }
     return;
   }
@@ -432,7 +434,15 @@ void CUDAForestTrainer::ResetConfig(const Config* config) {
     small_grower_.reset();
     slots_[0]->PresizeLevelBuffers();
   }
+  // test hook: FALCATA_TEST_FOREST_RESET_THROW=n[,m] makes the last secondary slot fail to take a config of n (or m)
+  // leaves
+  const char* fail_leaves = std::getenv("FALCATA_TEST_FOREST_RESET_THROW");
+  const std::string fail_list = fail_leaves == nullptr ? "" : "," + std::string(fail_leaves) + ",";
   for (int slot = 1; slot < num_slots(); ++slot) {
+    if (slot == num_slots() - 1 &&
+        fail_list.find("," + std::to_string(config->num_leaves) + ",") != std::string::npos) {
+      Log::Fatal("forest slot reset failure (injected for a test)");
+    }
     slots_[slot]->ResetConfig(config);
   }
 }

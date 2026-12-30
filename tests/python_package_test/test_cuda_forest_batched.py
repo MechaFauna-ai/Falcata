@@ -289,6 +289,39 @@ def test_forest_batched_reset_num_leaves_cuda(objective, kind, quant_mode):
     _assert_same(got, want, X, "forest_group:4")
 
 
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode", "fail_leaves"),
+    [
+        # the reset fails and every slot takes the kept config back, its class's rounding residual included
+        ("multiclass", "multiclass", "fixedpoint", "63"),
+        # the way back fails too: no residual to lose, the slots are made again
+        ("binary", "binary", "stochastic", "63,127"),
+        # the way back fails too and takes the class residuals with it: training stops
+        ("multiclass", "multiclass", "fixedpoint", "63,127"),
+    ],
+)
+def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mode, fail_leaves):
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective")
+    want = _train(params, OFF, X, y, 12)
+    # updated by hand, so that the slots are there at the reset (train() gives them back after its last round)
+    ds = flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}, free_raw_data=False)
+    booster = flc.Booster({**params, "cuda_plan": "auto,forest_group:4"}, ds)
+    for _ in range(6):
+        booster.update()
+    monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", fail_leaves)
+    with pytest.raises(flc.basic.FalcataError, match="injected for a test"):
+        booster.reset_parameter({"num_leaves": 63})
+    monkeypatch.delenv("FALCATA_TEST_FOREST_RESET_THROW")
+    if quant_mode == "fixedpoint" and "127" in fail_leaves:
+        with pytest.raises(flc.basic.FalcataError, match="lost the rounding history"):
+            booster.update()
+        return
+    for _ in range(6):
+        booster.update()
+    _assert_same((booster, {}), want, X, fail_leaves)
+
+
 _CHILD = r"""
 import json, sys
 import numpy as np

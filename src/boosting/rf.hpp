@@ -131,6 +131,15 @@ class RF : public GBDT {
     metal_forest_trainer_.reset();
     #endif  // USE_METAL
     GBDT::ResetConfig(config);
+    #ifdef USE_CUDA
+    if (forest_trainer_ != nullptr) {
+      const bool allow_small =
+          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
+      if (!ForestGrowthUsable() || forest_trainer_->allow_small_batch() != allow_small) {
+        forest_trainer_.reset();
+      }
+    }
+    #endif  // USE_CUDA
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     breiman_stats_cached_ = false;
@@ -283,6 +292,12 @@ class RF : public GBDT {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
     CheckCanAddTrees();
+    #ifdef USE_CUDA
+    if (forest_history_lost_) {
+      Log::Fatal("A failed parameter reset lost the rounding history of the random forest's classes; "
+                 "create a new Booster to continue training");
+    }
+    #endif  // USE_CUDA
     last_tree_ridge_active_ = false;
     #ifdef USE_CUDA
     // the forest slots' learners keep the ridge and their own rounding residuals: once a model had to leave them
@@ -855,8 +870,7 @@ class RF : public GBDT {
    *  (see TrainOneIterForest) */
   void ReleaseForestSlots() {
     #ifdef USE_CUDA
-    if (forest_trainer_ != nullptr && forest_rounds_.empty() &&
-        !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef)) {
+    if (forest_trainer_ != nullptr && forest_rounds_.empty() && !ForestSlotsKeepHistory()) {
       forest_trainer_.reset();
     }
     if (forest_rounds_.empty()) {
@@ -1217,6 +1231,8 @@ class RF : public GBDT {
   int forest_auto_size_groups_ = 0;
   double forest_auto_size_ms_ = 0.0;
   std::unique_ptr<CUDAForestTrainer> forest_trainer_;
+  /*! \brief AbandonOwnGrowthSlots dropped slots that kept history: no further trees */
+  bool forest_history_lost_ = false;
   /*! \brief see TrainOneIter */
   bool forest_left_ = false;
   /*! \brief rounds grown ahead, oldest first */
@@ -1600,22 +1616,21 @@ class RF : public GBDT {
   }
 
   #ifdef USE_CUDA
-  void ResetOwnGrowthSlots() override {
-    if (forest_trainer_ == nullptr) {
-      return;
+  void ResetOwnGrowthSlots(const Config* config) override {
+    if (forest_trainer_ != nullptr) {
+      forest_trainer_->ResetConfig(config);
     }
-    const bool allow_small =
-        !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
-    if (!ForestGrowthUsable() || forest_trainer_->allow_small_batch() != allow_small) {
-      forest_trainer_.reset();
-      return;
-    }
-    try {
-      forest_trainer_->ResetConfig(config_.get());
-    } catch (...) {
-      // The reset itself holds: the slots are rebuilt by the next group. One left on the old config would outlive it.
-      forest_trainer_.reset();
-    }
+  }
+
+  void AbandonOwnGrowthSlots() override {
+    forest_history_lost_ = forest_history_lost_ || (forest_trainer_ != nullptr && ForestSlotsKeepHistory());
+    forest_trainer_.reset();
+  }
+
+  /*! \brief Whether the forest slots hold what later trees depend on: under fixedpoint error feedback a class's
+   *  rounding residual lives in the slot that grows the class's trees */
+  bool ForestSlotsKeepHistory() const {
+    return config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef;
   }
   #endif  // USE_CUDA
 
