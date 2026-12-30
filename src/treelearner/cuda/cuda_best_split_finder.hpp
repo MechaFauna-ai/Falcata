@@ -58,6 +58,8 @@ struct SplitFindTask {
   int rand_threshold;
   // per-feature split-gain scaling (config->feature_contri); 1.0 when unset
   double penalty;
+  // quantized training: estimate row counts from integer hessian quanta, not from scaled hessians
+  bool count_in_quanta;
 };
 
 
@@ -91,6 +93,8 @@ class CUDABestSplitFinder {
   ~CUDABestSplitFinder();
 
   void InitFeatureMetaInfo(const Dataset* train_data);
+
+  void SetTaskCountUnits();
 
   void Init();
 

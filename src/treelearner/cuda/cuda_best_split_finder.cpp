@@ -229,6 +229,17 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+void CUDABestSplitFinder::SetTaskCountUnits() {
+  // Integer quanta make every count independent of the weights' scale (min_data_in_leaf). The warp finder counts from
+  // scaled hessians, so where it can run on unweighted data the regular finder does too, and the plans agree. L1 and
+  // path smoothing exclude the warp finder.
+  const bool in_quanta = lambda_l1_ > 0.0 || use_smoothing_ || missing_value_policy_ != 0 ||
+                         train_data_->metadata().weights() != nullptr;
+  for (SplitFindTask& task : split_find_tasks_) {
+    task.count_in_quanta = in_quanta;
+  }
+}
+
 void CUDABestSplitFinder::SetTaskOneHot() {
   for (SplitFindTask& task : split_find_tasks_) {
     task.is_one_hot = task.is_categorical && static_cast<int>(task.num_bin) <= max_cat_to_onehot_;
@@ -565,6 +576,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
     });
 
   SetTaskFeaturePenalties();
+  SetTaskCountUnits();
 
   // Both consumers of the per-task RNG state: extra_trees draws one random
   // threshold per task, cat_random_search draws the categorical subsets.
@@ -715,6 +727,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   feature_contri_ = config->feature_contri;
   SetTaskFeaturePenalties();
   SetTaskOneHot();
+  SetTaskCountUnits();
   UpdateMonotoneConstraints(config);
   if (exec_stream_ != nullptr) {
     CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(),

@@ -1843,11 +1843,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const double sum_hess_int = static_cast<double>(static_cast<uint32_t>(sum_gradients_hessians & 0x00000000ffffffff));
-  // The unit of the hessians that the row counts are estimated from. It decides how exact halves round. With path
-  // smoothing it is the integer quantum, so that scaling all sample weights changes no count. Otherwise it is the scaled
-  // hessian, as in the warp finder (cuda_best_split_finder_warp.cuh), which never runs with path smoothing: the plans
-  // that use the one or the other then agree.
-  const double cnt_unit = (USE_SPECIAL && path_smooth > 0.0) ? 1.0 : hess_scale;
+  // The unit of the hessians that the row counts are estimated from decides how exact halves round
+  // (CUDABestSplitFinder::SetTaskCountUnits).
+  const double cnt_unit = task->count_in_quanta ? 1.0 : hess_scale;
   const GAIN_T cnt_unit_acc = static_cast<GAIN_T>(cnt_unit);
   const GAIN_T cnt_factor = (sum_hess_int != 0.0) ? static_cast<GAIN_T>(num_data / (sum_hess_int * cnt_unit)) : static_cast<GAIN_T>(0.0);
   const GAIN_T min_gain_shift = static_cast<GAIN_T>(parent_gain + min_gain_to_split);

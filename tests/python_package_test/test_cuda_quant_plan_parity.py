@@ -2,8 +2,8 @@
 """Quantized trees must not depend on the split finder that a CUDA plan uses.
 
 Which rows a candidate split has on each side is estimated from the Hessians, and the estimate is compared with
-min_data_in_leaf. The finders have to round exact halves alike, or the same data gives other trees under another plan.
-With path smoothing the estimate must also not change when all sample weights are scaled.
+min_data_in_leaf. The finders have to round exact halves alike, or the same unweighted data gives other trees under
+another plan. On weighted data the regular finder's estimate must not change when all sample weights are scaled.
 """
 
 import numpy as np
@@ -46,8 +46,18 @@ def test_multiclass_trees_do_not_depend_on_the_plan(quant):
 
 
 @pytest.mark.parametrize("weight_scale", [1, 5])
-@pytest.mark.parametrize("plan", ["auto", "auto,hybrid:off"])
-def test_exact_half_counts_with_path_smoothing_ignore_the_weight_scale(plan, weight_scale):
+@pytest.mark.parametrize(
+    ("plan", "regularization"),
+    [
+        ("auto", {"path_smooth": 1e-3}),
+        ("auto,hybrid:off", {"path_smooth": 1e-3}),
+        ("auto", {"lambda_l1": 1.0}),
+        ("auto,hybrid:off", {"lambda_l1": 1.0}),
+        ("auto,hybrid:off", {}),
+    ],
+    ids=["smoothing-auto", "smoothing-classic", "l1-auto", "l1-classic", "plain-classic"],
+)
+def test_exact_half_counts_ignore_the_weight_scale(plan, regularization, weight_scale):
     x = np.repeat([0.0, 1.0], [32, 20])
     weight = np.repeat([1.0, 2.0, 1.0, 2.0], [19, 13, 13, 7]) * weight_scale
     params = {
@@ -56,7 +66,6 @@ def test_exact_half_counts_with_path_smoothing_ignore_the_weight_scale(plan, wei
         "quant_mode": "fixedpoint",
         "stochastic_rounding": False,
         "num_grad_quant_bins": 4,
-        "path_smooth": 1e-3,
         "num_leaves": 3,
         "max_depth": 2,
         # the right side holds 54 of 144 hessian units in 52 rows: an estimated 19.5 rows, which counts as 20
@@ -68,6 +77,7 @@ def test_exact_half_counts_with_path_smoothing_ignore_the_weight_scale(plan, wei
         "seed": 0,
         "num_threads": 1,
         "verbosity": -1,
+        **regularization,
     }
     data = flc.Dataset(x.reshape(-1, 1), 10.0 * x, weight=weight, params=params)
     assert flc.train(params, data, 1).dump_model()["tree_info"][0]["num_leaves"] == 2
