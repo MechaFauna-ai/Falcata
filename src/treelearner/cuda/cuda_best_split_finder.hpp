@@ -58,6 +58,8 @@ struct SplitFindTask {
   int rand_threshold;
   // per-feature split-gain scaling (config->feature_contri); 1.0 when unset
   double penalty;
+  // quantized training: estimate row counts from integer hessian quanta, not from scaled hessians
+  bool count_in_quanta;
 };
 
 
@@ -91,6 +93,9 @@ class CUDABestSplitFinder {
   ~CUDABestSplitFinder();
 
   void InitFeatureMetaInfo(const Dataset* train_data);
+
+  /*! \brief Whether the rows of the next tree are weighted; call between trees */
+  void SetWeightedRows(const bool weighted_rows);
 
   void Init();
 
@@ -291,6 +296,9 @@ class CUDABestSplitFinder {
 
   /*! \brief Set which tasks search one-hot categorical splits, from max_cat_to_onehot */
   void SetTaskOneHot();
+
+  /*! \brief Set every task's count_in_quanta from the config and weighted_rows_ */
+  void SetTaskCountUnits();
 
 
   void BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree);
@@ -1439,6 +1447,7 @@ class CUDABestSplitFinder {
   // (FindBestSplitsDiscretizedForLeafKernel) and vector
   // (FindBestSplitsDiscretizedVectorInner) alike; 0 = none
   double hessian_ridge_quanta_ = 0.0;
+  bool weighted_rows_ = false;
   // at least one task fits the warp-per-task quantized level finder (see UpdateWarpFindEligibility); under
   // warp_find_mixed_cat, ineligible tasks (categoricals, >256 bins) run in a separate compact block launch
   bool warp_find_eligible_ = false;

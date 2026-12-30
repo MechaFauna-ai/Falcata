@@ -1843,8 +1843,11 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const double sum_hess_int = static_cast<double>(static_cast<uint32_t>(sum_gradients_hessians & 0x00000000ffffffff));
-  // Compute count factor in exact integer Hessian units (cancelling hess_scale) so .5 ties match CPU keep_int_hess.
-  const GAIN_T cnt_factor_int = (sum_hess_int != 0.0) ? static_cast<GAIN_T>(num_data / sum_hess_int) : static_cast<GAIN_T>(0.0);
+  // The unit of the hessians that the row counts are estimated from decides how exact halves round
+  // (CUDABestSplitFinder::SetTaskCountUnits).
+  const double cnt_unit = task->count_in_quanta ? 1.0 : hess_scale;
+  const GAIN_T cnt_unit_acc = static_cast<GAIN_T>(cnt_unit);
+  const GAIN_T cnt_factor = (sum_hess_int != 0.0) ? static_cast<GAIN_T>(num_data / (sum_hess_int * cnt_unit)) : static_cast<GAIN_T>(0.0);
   const GAIN_T min_gain_shift = static_cast<GAIN_T>(parent_gain + min_gain_to_split);
   const GAIN_T grad_scale_acc = static_cast<GAIN_T>(grad_scale);
   const GAIN_T hess_scale_acc = static_cast<GAIN_T>(hess_scale);
@@ -1986,7 +1989,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
           const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sr_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(c_sr_gh & 0x00000000ffffffff));
           const GAIN_T c_sr_h = c_sr_h_int * hess_scale_acc;
-          const data_size_t c_rc = static_cast<data_size_t>(CUDARoundInt(c_sr_h_int * cnt_factor_int));
+          const data_size_t c_rc = static_cast<data_size_t>(CUDARoundInt(c_sr_h_int * cnt_unit_acc * cnt_factor));
           const int64_t c_sl_gh = sum_gradients_hessians - c_sr_gh;
           const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sl_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sl_gh & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2038,7 +2041,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
           const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sl_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(c_sl_gh & 0x00000000ffffffff));
           const GAIN_T c_sl_h = c_sl_h_int * hess_scale_acc;
-          const data_size_t c_lc = static_cast<data_size_t>(CUDARoundInt(c_sl_h_int * cnt_factor_int));
+          const data_size_t c_lc = static_cast<data_size_t>(CUDARoundInt(c_sl_h_int * cnt_unit_acc * cnt_factor));
           const int64_t c_sr_gh = sum_gradients_hessians - c_sl_gh;
           const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sr_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sr_gh & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2157,7 +2160,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
       sum_right_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_right_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
       const GAIN_T sr_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(sum_right_gradient_hessian & 0x00000000ffffffff));
       sum_right_hessian = sr_h_int * hess_scale_acc;
-      right_count = static_cast<data_size_t>(CUDARoundInt(sr_h_int * cnt_factor_int));
+      right_count = static_cast<data_size_t>(CUDARoundInt(sr_h_int * cnt_unit_acc * cnt_factor));
       sum_left_gradient_hessian = sum_gradients_hessians - sum_right_gradient_hessian;
       sum_left_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_left_gradient_hessian & 0xffffffff00000000)>> 32)) * grad_scale_acc;
       sum_left_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_left_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2199,7 +2202,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
       sum_left_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_left_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
       const GAIN_T sl_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(sum_left_gradient_hessian & 0x00000000ffffffff));
       sum_left_hessian = sl_h_int * hess_scale_acc;
-      left_count = static_cast<data_size_t>(CUDARoundInt(sl_h_int * cnt_factor_int));
+      left_count = static_cast<data_size_t>(CUDARoundInt(sl_h_int * cnt_unit_acc * cnt_factor));
       sum_right_gradient_hessian = sum_gradients_hessians - sum_left_gradient_hessian;
       sum_right_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_right_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
       sum_right_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_right_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;

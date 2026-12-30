@@ -707,6 +707,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   WholeMapOnlyFaultCheckpoint(this, WholeMapOnlyFaultPoint::BeforeRootReuse);
 #endif
   prefill_launched_this_tree_ = false;
+  // Asked anew for every tree: weights can be set or cleared on the same Dataset, and a feature view's gradients come
+  // from the labels and weights of the training data.
+  cuda_best_split_finder_->SetWeightedRows(LabelMetadata().weights() != nullptr);
   {
     const FalcataPlan& plan = FalcataPlan::Get();
     if (cuda_histogram_constructor_->compact_view_active() &&

@@ -44,6 +44,7 @@ ALONE = {
     "test_clip_excess.py": "trains against wall-clock time limits of 0.6 to 2.5 s",
     "test_cuda_quant_renew_leaf.py": "compares quiet and GPU-loaded fits",
     "test_cuda_refit_leaf_counts.py": "compares quiet and GPU-loaded fits",
+    "test_cuda_quant_plan_parity.py": "20000-row classic-plan fits now and then differ while the card is shared (f-2088)",
     "test_device_memory.py": "reads this process's card memory",
     "test_gpu_guard_timeout.py": "wall-clock timeout of the card query",
     "test_hang_guard.py": "3 s per-test timeout",
