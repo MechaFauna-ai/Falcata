@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import _LIB, _safe_call
 
 __all__ = [
@@ -412,7 +413,7 @@ class _FittedEBMState:
     classes: Optional[np.ndarray]
 
 
-class _BaseEBM:
+class _BaseEBM(_SklearnParamsMixin):
     """Shared implementation for EBMRegressor and EBMClassifier."""
 
     def __init__(
@@ -452,8 +453,12 @@ class _BaseEBM:
             "early_stopping_rounds", early_stopping_rounds, _INT32_MIN, _INT32_MAX
         )
         self.learning_rate = _validate_float("learning_rate", learning_rate, 0.0, strict_min=True)
-        ilr = learning_rate if interaction_learning_rate is None else interaction_learning_rate
-        self.interaction_learning_rate = _validate_float("interaction_learning_rate", ilr, 0.0, strict_min=True)
+        if interaction_learning_rate is not None:
+            self.interaction_learning_rate: Optional[float] = _validate_float(
+                "interaction_learning_rate", interaction_learning_rate, 0.0, strict_min=True
+            )
+        else:
+            self.interaction_learning_rate = None
         self.max_leaves = _validate_int("max_leaves", max_leaves, 2, 256)
         self.max_interaction_leaves = _validate_int("max_interaction_leaves", max_interaction_leaves, 2, 256)
         self.min_samples_leaf = _validate_int("min_samples_leaf", min_samples_leaf, 1, _INT32_MAX)
@@ -681,7 +686,9 @@ class _BaseEBM:
                 ctypes.c_int32(self.max_interaction_rounds),
                 ctypes.c_int32(self.early_stopping_rounds),
                 ctypes.c_double(self.learning_rate),
-                ctypes.c_double(self.interaction_learning_rate),
+                ctypes.c_double(
+                    self.learning_rate if self.interaction_learning_rate is None else self.interaction_learning_rate
+                ),
                 ctypes.c_int32(self.max_leaves),
                 ctypes.c_int32(self.max_interaction_leaves),
                 ctypes.c_int32(self.min_samples_leaf),
@@ -1147,6 +1154,8 @@ class _BaseEBM:
 class EBMRegressor(_BaseEBM):
     """Glass-box Explainable Boosting Machine (EBM / GA2M) Regressor on CPU and CUDA."""
 
+    _estimator_type = "regressor"
+
     def fit(
         self,
         X: Any,
@@ -1188,6 +1197,8 @@ class EBMRegressor(_BaseEBM):
 
 class EBMClassifier(_BaseEBM):
     """Glass-box Explainable Boosting Machine (EBM / GA2M) Classifier (binary & multiclass) on CPU and CUDA."""
+
+    _estimator_type = "classifier"
 
     @property
     def classes_(self) -> np.ndarray:

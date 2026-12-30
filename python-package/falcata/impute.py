@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 
 
@@ -53,7 +54,7 @@ def _pmm_match(
     return out
 
 
-class MissForestImputer:
+class MissForestImputer(_SklearnParamsMixin):
     """Chained-forest imputer supporting mixed continuous/categorical data, PMM, and out-of-sample ``transform``.
 
     Parameters

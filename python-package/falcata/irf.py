@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import _LIB, _safe_call
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 
@@ -441,8 +442,11 @@ def irf(
         binned.close()
 
 
-class IterativeRandomForest:
+class IterativeRandomForest(_SklearnParamsMixin):
     """Scikit-learn-style Iterative Random Forest estimator for high-order interaction discovery."""
+
+    def _sklearn_estimator_type(self) -> str:
+        return "classifier" if str(self.task).lower() in ("binary", "classification", "logloss") else "regressor"
 
     def __init__(
         self,

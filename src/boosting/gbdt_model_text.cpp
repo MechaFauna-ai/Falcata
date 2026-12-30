@@ -1979,7 +1979,18 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     }
     if (has_extra_prefix_scales && src_idx < extra_prefix_scales.size() &&
         std::fabs(extra_prefix_scales[src_idx] - 1.0) > 1e-15) {
-      copy->Shrinkage(extra_prefix_scales[src_idx]);
+      const double extra_scale = extra_prefix_scales[src_idx];
+      copy->Shrinkage(extra_scale);
+      if (vector_leaf_mode_) {
+        if (src_idx == 0) {
+          RestoreVectorLeafLazyBias(copy.get(), extra_scale);
+        }
+      } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
+        const double bias = boost_from_average_bias_[src_idx];
+        if (std::fabs(bias) > kEpsilon) {
+          copy->AddBias(bias * (1.0 - extra_scale));
+        }
+      }
     }
     cloned->models_[static_cast<size_t>(i)] = std::move(copy);
     OMP_LOOP_EX_END();

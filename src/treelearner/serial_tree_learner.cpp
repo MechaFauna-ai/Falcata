@@ -879,6 +879,16 @@ void SerialTreeLearner::BeforeTrain() {
     smaller_leaf_splits_->ScaleSumHessians(cpu_scalar_quant_hess_scale_);
   }
 
+  if (has_varying_hessian_) {
+    leaf_min_hessian_.assign(static_cast<size_t>(config_->num_leaves), -1.0);
+    if (!leaf_min_hessian_.empty()) {
+      leaf_min_hessian_[0] = ComputeLeafMinHessian(
+          smaller_leaf_splits_->data_indices(), smaller_leaf_splits_->num_data_in_leaf());
+    }
+  } else {
+    leaf_min_hessian_.clear();
+  }
+
   larger_leaf_splits_->Init();
 
   if (cegb_ != nullptr) {
@@ -1294,10 +1304,9 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
   is_feature_used_scratch_.assign(num_features_, 0);
   int8_t* is_feature_used_data = is_feature_used_scratch_.data();
   const int8_t* is_feature_used_bytree = col_sampler_.is_feature_used_bytree().data();
-  const bool allow_relax =
-      has_varying_hessian_ ||
-      (!config_->monotone_constraints.empty() &&
-       config_->monotone_constraints_method == std::string("advanced"));
+  const bool allow_relax_monotone =
+      !config_->monotone_constraints.empty() &&
+      config_->monotone_constraints_method == std::string("advanced");
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 256) if (num_features_ >= 512)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     const bool is_forced = force_features != nullptr && force_features->find(feature_index) != force_features->end();
@@ -1305,10 +1314,18 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
     // a feature the parent could not split on is skipped (no histogram is built for it), except
     // a forced-split feature (ForceSplits reads its histogram whatever the parent found) or
     // advanced monotone constraints (where recomputed per-threshold bounds can relax stale parent bounds).
-    if (!is_forced && !allow_relax && parent_leaf_histogram_array_ != nullptr
-        && !parent_leaf_histogram_array_[feature_index].is_splittable()) {
-      smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
-      continue;
+    // With varying Hessians, skip only features proved unsplittable for every descendant leaf.
+    if (!is_forced && !allow_relax_monotone && parent_leaf_histogram_array_ != nullptr) {
+      if (has_varying_hessian_) {
+        if (!parent_leaf_histogram_array_[feature_index].is_child_splittable()) {
+          smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
+          smaller_leaf_histogram_array_[feature_index].set_is_child_splittable(false);
+          continue;
+        }
+      } else if (!parent_leaf_histogram_array_[feature_index].is_splittable()) {
+        smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
+        continue;
+      }
     }
     is_feature_used_data[feature_index] = 1;
   }
@@ -1790,6 +1807,24 @@ bool SerialTreeLearner::SplitInner(Tree* tree, int best_leaf, int* left_leaf,
                               best_split_info.left_output);
   }
 
+  if (has_varying_hessian_ && !leaf_min_hessian_.empty()) {
+    const double parent_min_h =
+        (best_leaf >= 0 && static_cast<size_t>(best_leaf) < leaf_min_hessian_.size())
+            ? leaf_min_hessian_[static_cast<size_t>(best_leaf)]
+            : -1.0;
+    const int smaller_leaf = smaller_leaf_splits_->leaf_index();
+    const int larger_leaf = larger_leaf_splits_->leaf_index();
+    if (larger_leaf >= 0 && static_cast<size_t>(larger_leaf) < leaf_min_hessian_.size()) {
+      leaf_min_hessian_[static_cast<size_t>(larger_leaf)] = parent_min_h;
+    }
+    if (smaller_leaf >= 0 && static_cast<size_t>(smaller_leaf) < leaf_min_hessian_.size()) {
+      leaf_min_hessian_[static_cast<size_t>(smaller_leaf)] =
+          (parent_min_h >= 0.0)
+              ? ComputeLeafMinHessian(smaller_leaf_splits_->data_indices(), smaller_leaf_splits_->num_data_in_leaf())
+              : -1.0;
+    }
+  }
+
   auto leaves_need_update = constraints_->Update(
       is_numerical_split, *left_leaf, *right_leaf,
       best_split_info.monotone_type, best_split_info.right_output,
@@ -1972,11 +2007,17 @@ void SerialTreeLearner::RenewTreeOutputForClass(int class_id, Tree* tree, const 
       const double output = static_cast<double>(tree->LeafOutput(i));
       data_size_t cnt_leaf_data = 0;
       auto index_mapper = data_partition_->GetIndexOnLeaf(i, &cnt_leaf_data);
-      if (cnt_leaf_data > 0 && (num_machines <= 1 || obj->HasLabelledRow(index_mapper, bag_mapper, cnt_leaf_data))) {
+      const bool has_rows =
+          cnt_leaf_data > 0 &&
+          ((num_machines <= 1 && !allow_empty_leaf_renewal_) || obj->HasLabelledRow(index_mapper, bag_mapper, cnt_leaf_data));
+      if (has_rows) {
         // bag_mapper[index_mapper[i]]
         const double new_output = obj->RenewTreeOutputForClass(
             class_id, output, residual_getter, index_mapper, bag_mapper, cnt_leaf_data);
         tree->SetLeafOutput(i, new_output);
+      } else if (allow_empty_leaf_renewal_) {
+        tree->SetLeafOutput(i, 0.0);
+        n_nozeroworker_perleaf[i] = 0;
       } else if (config_->tree_growth == std::string("oblivious")) {
         // Symmetric oblivious splits can intentionally create empty leaves (e.g., splitting the same
         // feature at successive depths); preserve inherited leaf output rather than failing single-machine check.
@@ -2168,6 +2209,37 @@ void SerialTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
   tree->SetLeafVar(std::move(leaf_var));
 }
 
+double SerialTreeLearner::ComputeLeafMinHessian(const data_size_t* indices, data_size_t cnt) const {
+  if (Network::num_machines() > 1 || hessians_ == nullptr || cnt <= 0) {
+    return -1.0;
+  }
+  const double h_scale = (cpu_scalar_quant_hess_scale_ > 0.0) ? cpu_scalar_quant_hess_scale_ : 1.0;
+  double min_h = std::numeric_limits<double>::infinity();
+  if (indices == nullptr) {
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const double h = static_cast<double>(hessians_[i]);
+      if (!(h >= 0.0) || !std::isfinite(h)) {
+        return -1.0;
+      }
+      if (h < min_h) {
+        min_h = h;
+      }
+    }
+  } else {
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const double h = static_cast<double>(hessians_[indices[i]]);
+      if (!(h >= 0.0) || !std::isfinite(h)) {
+        return -1.0;
+      }
+      if (h < min_h) {
+        min_h = h;
+      }
+    }
+  }
+  const double scaled = min_h * h_scale;
+  return std::isfinite(scaled) ? scaled : -1.0;
+}
+
 void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
     FeatureHistogram* histogram_array_, int feature_index, int real_fidx,
     int8_t is_feature_used, int num_data, const LeafSplits* leaf_splits,
@@ -2191,6 +2263,14 @@ void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
     histogram_array_[feature_index].FindBestThreshold(
         leaf_splits->sum_gradients(), leaf_splits->sum_hessians(), num_data,
         constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, scratch_split);
+  }
+  if (has_varying_hessian_) {
+    const int leaf_idx = leaf_splits->leaf_index();
+    const double leaf_min_h =
+        (leaf_idx >= 0 && static_cast<size_t>(leaf_idx) < leaf_min_hessian_.size())
+            ? leaf_min_hessian_[static_cast<size_t>(leaf_idx)]
+            : -1.0;
+    histogram_array_[feature_index].UpdateChildSplittable(leaf_splits->sum_hessians(), leaf_min_h);
   }
   scratch_split->feature = real_fidx;
   const double group_gw = col_sampler_.feature_group_gain_weight(feature_index);
@@ -2277,8 +2357,7 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
       col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
   const int8_t* node_used_ptr = node_used_features.data();
   // the same rule as in FindBestSplits: a feature it skipped has no histogram of this leaf
-  const bool allow_relax =
-      has_varying_hessian_ ||
+  const bool allow_relax_monotone =
       config_->monotone_constraints_method == std::string("advanced");
   if (cegb_ != nullptr) {
     cegb_->MarkLeafFullCache(leaf);
@@ -2286,8 +2365,10 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
 #pragma omp parallel for schedule(static) num_threads(num_threads)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
-    if (!col_sampler_.is_feature_used_bytree()[feature_index] ||
-        (!allow_relax && !histogram_array_[feature_index].is_splittable())) {
+    const bool pruned = !allow_relax_monotone &&
+        (has_varying_hessian_ ? !histogram_array_[feature_index].is_child_splittable()
+                              : !histogram_array_[feature_index].is_splittable());
+    if (!col_sampler_.is_feature_used_bytree()[feature_index] || pruned) {
       continue;
     }
     const int tid = omp_get_thread_num();

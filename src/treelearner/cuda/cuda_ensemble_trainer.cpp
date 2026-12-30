@@ -2641,6 +2641,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
       if (!m.is_rf && is_first_tree && std::fabs(m.init_score) > kEpsilon) {
         cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
+        m.dart_tree0_bias = m.init_score;
       }
       slot_trained_[w] = 1u;
       m.trees.push_back(std::move(tree));
@@ -2709,6 +2710,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         } else {
           const_val = m.init_score + rf_root_residual;
         }
+      }
+      if (!m.is_rf && is_first_tree && std::fabs(const_val) > kEpsilon) {
+        m.dart_tree0_bias = const_val;
       }
       tree->AsConstantTree(const_val, num_data_);
       if (m.is_rf) {
@@ -4881,6 +4885,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           const double ratio = m.best_dart_cum_scale[idx] / m.dart_cum_scale[idx];
           if (std::fabs(ratio - 1.0) > 1e-15) {
             m.trees[idx]->Shrinkage(ratio);
+            if (idx == 0 && std::fabs(m.dart_tree0_bias) > kEpsilon) {
+              m.trees[idx]->AddBias(m.dart_tree0_bias * (1.0 - ratio));
+            }
           }
         }
       }
@@ -4943,6 +4950,13 @@ void CUDAEnsembleTrainer::DartDropForMember(MemberState* m, cudaStream_t stream)
     cached_trees.reserve(m->dart_drop_index.size());
     for (int idx : m->dart_drop_index) {
       Tree* t = m->trees[static_cast<size_t>(idx)].get();
+      if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+        if (t->is_cuda_tree()) {
+          static_cast<CUDATree*>(t)->AddBiasOnStream(-m->dart_tree0_bias, stream);
+        } else {
+          t->AddBias(-m->dart_tree0_bias);
+        }
+      }
       if (t->is_cuda_tree()) {
         static_cast<CUDATree*>(t)->ShrinkageOnStream(-1.0, stream);
       } else {
@@ -5003,6 +5017,16 @@ void CUDAEnsembleTrainer::DartRestoreDroppedForMember(MemberState* m, cudaStream
   if (!cached_idx.empty()) {
     m->dart_cache->ApplyFusedScoreDelta(cached_idx, cached_trees, m->cuda_scores.RawData(), stream);
   }
+  for (int idx : m->dart_drop_index) {
+    if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+      Tree* t = m->trees[0].get();
+      if (t->is_cuda_tree()) {
+        static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
+      } else {
+        t->AddBias(m->dart_tree0_bias);
+      }
+    }
+  }
   m->dart_drop_index.clear();
 }
 
@@ -5044,6 +5068,16 @@ void CUDAEnsembleTrainer::DartNormalizeForMember(MemberState* m, cudaStream_t st
     }
     if (!cached_idx.empty()) {
       m->dart_cache->ApplyFusedScoreDelta(cached_idx, cached_trees, m->cuda_scores.RawData(), stream);
+    }
+    for (int idx : m->dart_drop_index) {
+      if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+        Tree* t = m->trees[0].get();
+        if (t->is_cuda_tree()) {
+          static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
+        } else {
+          t->AddBias(m->dart_tree0_bias);
+        }
+      }
     }
   }
   m->dart_cum_scale.push_back(1.0);

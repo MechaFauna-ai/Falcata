@@ -7480,7 +7480,7 @@ void MetalTreeLearner::RenewTreeOutputForClass(
           for (int i = 0; i < n_leaves; ++i) {
             if (leaf_count_[i] > 0) {
               tree->SetLeafOutput(i, renewed_vals[static_cast<size_t>(i)]);
-            } else if (config_->tree_growth != std::string("oblivious")) {
+            } else if (allow_empty_leaf_renewal_ || config_->tree_growth != std::string("oblivious")) {
               tree->SetLeafOutput(i, 0.0);
             }
           }
@@ -7493,11 +7493,11 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     for (int i = 0; i < n_leaves; ++i) {
       const double output = static_cast<double>(tree->LeafOutput(i));
       const data_size_t cnt = leaf_count_[i];
-      if (cnt > 0) {
+      if (cnt > 0 && (!allow_empty_leaf_renewal_ || obj->HasLabelledRow(indices + leaf_begin_[i], bag_mapper, cnt))) {
         const double new_output = obj->RenewTreeOutputForClass(
             class_id, output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
         tree->SetLeafOutput(i, new_output);
-      } else if (config_->tree_growth != std::string("oblivious")) {
+      } else if (allow_empty_leaf_renewal_ || config_->tree_growth != std::string("oblivious")) {
         tree->SetLeafOutput(i, 0.0);
       }
     }

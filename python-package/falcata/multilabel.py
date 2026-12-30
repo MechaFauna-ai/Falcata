@@ -5,6 +5,7 @@ from typing import Any, List, Optional, Sequence, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import Booster, Dataset, _resolve_device_type
 from .engine import train
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
@@ -20,12 +21,14 @@ def _to_f32_2d(arr: Any, name: str) -> np.ndarray:
     return out
 
 
-class MultiOutputFalcataClassifier:
+class MultiOutputFalcataClassifier(_SklearnParamsMixin):
     """Binary-relevance multi-label classifier backed by a single batched ``fit_many`` call (CPU & CUDA).
 
     Every label's model is bit-identical to training an independent single-label ``fit_many`` model
     with the same per-label seed.
     """
+
+    _estimator_type = "classifier"
 
     def __init__(
         self,
@@ -104,8 +107,10 @@ class MultiOutputFalcataClassifier:
         return (self.predict_proba(X) >= threshold).astype(np.int32)
 
 
-class MultiOutputFalcataRegressor:
+class MultiOutputFalcataRegressor(_SklearnParamsMixin):
     """Multi-output regressor backed by a single batched ``fit_many`` call (CPU & CUDA)."""
+
+    _estimator_type = "regressor"
 
     def __init__(
         self,
@@ -178,12 +183,14 @@ class MultiOutputFalcataRegressor:
         return self._result.predict(_to_f32_2d(X, "X"))
 
 
-class FalcataClassifierChain:
+class FalcataClassifierChain(_SklearnParamsMixin):
     """Classifier chain (Read et al. 2011) trained in ONE batched ``fit_many`` pass over ``[X, Y]``.
 
     At training time every link uses the true earlier labels as extra features, so all ``L`` links
     are independent and train simultaneously via per-link CSR ``feature_masks``.
     """
+
+    _estimator_type = "classifier"
 
     def __init__(
         self,
@@ -294,8 +301,10 @@ class FalcataClassifierChain:
         return (self.predict_proba(X) >= threshold).astype(np.int32)
 
 
-class FalcataClassifierChainEnsemble:
+class FalcataClassifierChainEnsemble(_SklearnParamsMixin):
     """Ensemble of ``n_chains`` Classifier Chains with random label orderings trained in ONE ``fit_many`` batch."""
+
+    _estimator_type = "classifier"
 
     def __init__(
         self,
@@ -404,8 +413,10 @@ class FalcataClassifierChainEnsemble:
         return (self.predict_proba(X) >= threshold).astype(np.int32)
 
 
-class VectorLeafMultiLabelClassifier:
+class VectorLeafMultiLabelClassifier(_SklearnParamsMixin):
     """Single shared-structure vector-leaf GBDT with SketchBoost output sketching (CPU & CUDA)."""
+
+    _estimator_type = "classifier"
 
     def __init__(
         self,

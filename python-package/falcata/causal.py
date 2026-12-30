@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 
+from ._sklearn_params import _SklearnParamsMixin
 from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
@@ -299,7 +300,7 @@ def _serialize_params_dict(params: Optional[Dict[str, Any]]) -> Optional[bytes]:
     return " ".join(parts).encode("utf-8")
 
 
-class CausalForest:
+class CausalForest(_SklearnParamsMixin):
     r"""GPU-accelerated GRF-style Causal Forest (Athey, Tibshirani & Wager, 2019).
 
     Estimates Conditional Average Treatment Effects (CATE) :math:`\tau(x) = E[Y(1) - Y(0) \mid X = x]`
@@ -372,6 +373,8 @@ class CausalForest:
         OpenMP threads for CPU execution (0 = default).
     """
 
+    _estimator_type = "regressor"
+
     def __init__(
         self,
         *,
@@ -423,8 +426,8 @@ class CausalForest:
         self.aggregation = str(aggregation)
         self.orthogonalize = bool(orthogonalize)
         self.nuisance_folds = _check_int32(nuisance_folds, "nuisance_folds")
-        self.nuisance_params = dict(nuisance_params) if nuisance_params is not None else None
-        self.device_type = device_type.strip().lower()
+        self.nuisance_params = nuisance_params
+        self.device_type = device_type
         self.gpu_device_id = gid
         self.seed = _check_uint64(seed, "seed")
         self.num_threads = _check_int32(num_threads, "num_threads")
@@ -866,6 +869,8 @@ class UpliftForest(CausalForest):
     divergence splitting (Rzepakowski & Jaroszewicz, 2012), ``orthogonalize=False``, and
     ``aggregation='tree_mean'``.
     """
+
+    _estimator_type = "regressor"
 
     def __init__(
         self,

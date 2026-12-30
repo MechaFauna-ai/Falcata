@@ -1964,9 +1964,15 @@ class GBDT : public GBDTBase {
    * \param has_init_score Whether the refit starts from given scores instead, or from an offset
    * \param init_score Set to the score that the refit starts from
    */
-  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score, bool is_dart,
+  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score,
                            double* init_score) const;
   static constexpr uint8_t kConstantFirstTree = 3;
+
+  /*! \brief Renew refitted leaf values for objectives with IsRenewTreeOutput() (e.g. quantile, mape, regression_l1)
+   *         and blend with old_tree according to decay and old_tree->shrinkage(). */
+  void RenewRefitTreeOutputs(const Tree* old_tree, Tree* new_tree, int tree_id, double decay,
+                             const double* score_ptr,
+                             std::function<double(const label_t*, int)> residual_getter) const;
 
   /*! \brief Learning rate of the first iteration. shrinkage_rate_ of DART is that of its last one, which dropped trees */
   double FirstTreeLearningRate() const {

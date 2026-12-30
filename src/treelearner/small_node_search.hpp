@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -156,13 +157,25 @@ class SmallNodeSearch {
     node.sum_hessians = sum_hessians;
     node.parent_output = parent_output;
     double true_sum_hessians = 0.0;
+    double min_h = std::numeric_limits<double>::infinity();
+    bool nonneg_h = cnt > 0;
     if (is_constant_hessian_) {
-      true_sum_hessians = static_cast<double>(cnt) * static_cast<double>(hessians_[0]);
+      const double h0 = static_cast<double>(hessians_[0]);
+      true_sum_hessians = static_cast<double>(cnt) * h0;
+      min_h = h0;
+      nonneg_h = nonneg_h && (h0 >= 0.0) && std::isfinite(h0);
     } else {
       for (data_size_t i = 0; i < cnt; ++i) {
-        true_sum_hessians += hessians_[rows[i]];
+        const double h = static_cast<double>(hessians_[rows[i]]);
+        true_sum_hessians += h;
+        if (!(h >= 0.0) || !std::isfinite(h)) {
+          nonneg_h = false;
+        } else if (h < min_h) {
+          min_h = h;
+        }
       }
     }
+    node.min_hessian = nonneg_h ? min_h : -1.0;
     node.hess_residue = sum_hessians - true_sum_hessians;
     node.most_freq_hess_is_true =
         node.smaller_sibling < 0 ? node.hess_residue == 0.0
@@ -209,6 +222,8 @@ class SmallNodeSearch {
     double parent_output = 0.0;
     /*! \brief sum_hessians minus the sum of the rows' hessians */
     double hess_residue = 0.0;
+    /*! \brief Minimum non-negative row Hessian in this node (or -1 if unsafe) */
+    double min_hessian = -1.0;
     /*! \brief Whether every feature's most frequent bin holds the sum of its rows' hessians */
     bool most_freq_hess_is_true = false;
   };
@@ -245,9 +260,9 @@ class SmallNodeSearch {
 
   bool SearchesFeature(int node, int feature, int tid) {
     const int parent = nodes_[node].parent;
-    // With varying Hessians, estimated counts can rise in a child after removing
-    // high-Hessian rows, so an unsplittable parent does not imply an unsplittable child.
-    return !chained_ || relax_splittable_ || parent < 0 || IsSplittable(parent, feature, tid);
+    // With varying Hessians, IsSplittable checks the sound child-splittable bound so
+    // only features proved unsplittable for every descendant leaf are skipped.
+    return !chained_ || parent < 0 || IsSplittable(parent, feature, tid);
   }
 
   /*!
@@ -260,7 +275,8 @@ class SmallNodeSearch {
     bool splittable = true;
     for (; node >= 0; node = nodes_[node].parent) {
       if (nodes_[node].hist != nullptr) {
-        splittable = nodes_[node].hist[feature].is_splittable();
+        splittable = relax_splittable_ ? nodes_[node].hist[feature].is_child_splittable()
+                                       : nodes_[node].hist[feature].is_splittable();
         break;
       }
       const uint8_t state = *State(node, feature);
@@ -476,8 +492,12 @@ class SmallNodeSearch {
       histogram.Init(scratch->hist.data() + 2 * meta.offset, &meta);
       histogram.FindBestThreshold(node.sum_gradients, node.sum_hessians, node.cnt, nullptr, node.parent_output, out);
     }
+    if (relax_splittable_) {
+      histogram.UpdateChildSplittable(node.sum_hessians, node.min_hessian);
+    }
+    const bool result = relax_splittable_ ? histogram.is_child_splittable() : histogram.is_splittable();
     Clear(feature, scratch);
-    return histogram.is_splittable();
+    return result;
   }
 
   const Dataset* data_ = nullptr;

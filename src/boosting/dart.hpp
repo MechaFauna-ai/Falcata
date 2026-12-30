@@ -269,6 +269,7 @@ class DART: public GBDT {
                                  static_cast<size_t>(cur_tree_id);
         if (curr_tree < models_.size()) {
           models_[curr_tree]->Shrinkage(-1.0);
+          ApplyInitBiasToTree(curr_tree, 1.0);
         }
       }
     }
@@ -342,7 +343,9 @@ class DART: public GBDT {
         if (log_undo[static_cast<size_t>(d)] != 0.0) {
           const double factor = std::exp(log_undo[static_cast<size_t>(d)]);
           for (size_t c = 0; c < per_iter; ++c) {
-            models_[static_cast<size_t>(d) * per_iter + c]->Shrinkage(factor);
+            const size_t curr_tree = static_cast<size_t>(d) * per_iter + c;
+            models_[curr_tree]->Shrinkage(factor);
+            RestoreInitBiasAfterScale(curr_tree, factor);
           }
           if (config_ != nullptr && !config_->uniform_drop && d >= num_init_iteration_) {
             const size_t tw_idx = static_cast<size_t>(d - num_init_iteration_);
@@ -518,15 +521,60 @@ class DART: public GBDT {
     }
   }
 
+  bool TreeHasInitBias(size_t curr_tree) const {
+    if (vector_leaf_mode_) {
+      if (curr_tree != 0 || boost_from_average_bias_.empty()) {
+        return false;
+      }
+      for (double b : boost_from_average_bias_) {
+        if (std::fabs(b) > kEpsilon) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return curr_tree < static_cast<size_t>(num_tree_per_iteration_) &&
+           curr_tree < boost_from_average_bias_.size() &&
+           std::fabs(boost_from_average_bias_[curr_tree]) > kEpsilon;
+  }
+
+  void ApplyInitBiasToTree(size_t curr_tree, double sign) {
+    if (!TreeHasInitBias(curr_tree)) {
+      return;
+    }
+    if (vector_leaf_mode_) {
+      std::vector<double> delta(boost_from_average_bias_.size());
+      for (size_t k = 0; k < delta.size(); ++k) {
+        delta[k] = sign * boost_from_average_bias_[k];
+      }
+      models_[curr_tree]->AddBiasVec(delta);
+    } else {
+      models_[curr_tree]->AddBias(sign * boost_from_average_bias_[curr_tree]);
+    }
+  }
+
+  void RestoreInitBiasAfterScale(size_t curr_tree, double factor) {
+    if (!TreeHasInitBias(curr_tree)) {
+      return;
+    }
+    if (vector_leaf_mode_) {
+      RestoreVectorLeafLazyBias(models_[curr_tree].get(), factor);
+    } else {
+      models_[curr_tree]->AddBias(boost_from_average_bias_[curr_tree] * (1.0 - factor));
+    }
+  }
+
   /*!
   * \brief drop trees based on drop_rate
   */
   void DroppingTrees() {
     SelectDroppedTrees();
-    // drop trees
+    // drop trees (keep the starting score added to iteration 0 out of dropout)
     for (auto i : drop_index_) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+        const size_t curr_tree = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_) +
+                                 static_cast<size_t>(cur_tree_id);
+        ApplyInitBiasToTree(curr_tree, -1.0);
         models_[curr_tree]->Shrinkage(-1.0);
       }
     }
@@ -540,11 +588,19 @@ class DART: public GBDT {
   void RestoreDroppedTrees() {
     for (auto i : drop_index_) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        auto curr_tree = i * num_tree_per_iteration_ + cur_tree_id;
+        const size_t curr_tree = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_) +
+                                 static_cast<size_t>(cur_tree_id);
         models_[curr_tree]->Shrinkage(-1.0);
       }
     }
     ApplyDroppedTreesToTrainScore();
+    for (auto i : drop_index_) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        const size_t curr_tree = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_) +
+                                 static_cast<size_t>(cur_tree_id);
+        ApplyInitBiasToTree(curr_tree, 1.0);
+      }
+    }
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
     }
@@ -607,6 +663,13 @@ class DART: public GBDT {
       }
       ApplyDroppedTreesToTrainScore();
       applied_scale = k / (k + config_->learning_rate);
+    }
+    for (auto i : drop_index_) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        const size_t curr_tree = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_) +
+                                 static_cast<size_t>(cur_tree_id);
+        ApplyInitBiasToTree(curr_tree, 1.0);
+      }
     }
     if (!drop_index_.empty()) {
       InvalidateFlatForest();

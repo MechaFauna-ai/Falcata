@@ -118,27 +118,32 @@ TEST(MissingLabelMask, FollowsLabelsThroughSubsetsPartitionAndStash) {
   }
 }
 
-TEST(MissingLabelMask, BinaryFileKeepsTheSavedLabelsOnly) {
+TEST(MissingLabelMask, BinaryFileRoundTripsAllTargetsAndMasks) {
   std::mt19937 rng(11);
   for (const data_size_t num_data : {1, 31, 32, 33, 100}) {
-    for (const double rate : {0.0, 0.1, 1.0}) {
-      SCOPED_TRACE(::testing::Message() << num_data << " rows, rate " << rate);
-      // the file holds the first num_data labels; the second target shares a word of the mask with them
-      std::vector<label_t> labels = RandomLabels(&rng, num_data, 2, rate);
-      std::fill(labels.begin() + num_data, labels.end(), std::numeric_limits<label_t>::quiet_NaN());
-      Metadata meta;
-      meta.Init(num_data, -1, -1);
-      meta.SetLabel(labels.data(), 2 * num_data);
-      MemWriter writer;
-      meta.SaveBinaryToFile(&writer);
-      ASSERT_EQ(writer.data.size(), meta.SizesInByte());
-      Metadata loaded;
-      loaded.LoadFromMemory(writer.data.data(), writer.data.size());
-      labels.resize(num_data);
-      ExpectTracks(loaded, num_data, labels);
-      MemWriter again;
-      loaded.SaveBinaryToFile(&again);
-      EXPECT_EQ(writer.data, again.data);
+    for (const int num_targets : {1, 2, 3}) {
+      for (const double rate : {0.0, 0.1, 1.0}) {
+        SCOPED_TRACE(::testing::Message() << num_data << " rows, " << num_targets << " targets, rate " << rate);
+        // multi-target labels share 32-bit mask words across target boundaries
+        std::vector<label_t> labels = RandomLabels(&rng, num_data, num_targets, rate);
+        if (num_targets >= 2) {
+          std::fill(labels.begin() + num_data, labels.begin() + 2 * num_data,
+                    std::numeric_limits<label_t>::quiet_NaN());
+        }
+        Metadata meta;
+        meta.Init(num_data, -1, -1);
+        meta.SetLabel(labels.data(), static_cast<data_size_t>(labels.size()));
+        MemWriter writer;
+        meta.SaveBinaryToFile(&writer);
+        ASSERT_EQ(writer.data.size(), meta.SizesInByte());
+        Metadata loaded;
+        loaded.LoadFromMemory(writer.data.data(), writer.data.size());
+        ASSERT_EQ(loaded.label_size(), labels.size());
+        ExpectTracks(loaded, num_data, labels);
+        MemWriter again;
+        loaded.SaveBinaryToFile(&again);
+        EXPECT_EQ(writer.data, again.data);
+      }
     }
   }
 }

@@ -3164,16 +3164,24 @@ class DiverseEnsemble:
         na_blocks = int(getattr(self, "na_summary_blocks_", 0))
         if na_blocks > 0:
             na_mat = self._compute_na_summary_any(X, na_blocks)
-            if PANDAS_INSTALLED and isinstance(X_cur, pd_DataFrame):
-                import pandas as pd  # noqa: PLC0415
-
-                na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
-                na_df = pd_DataFrame(na_mat, index=X_cur.index, columns=na_cols)
-                X_cur = pd.concat([X_cur, na_df], axis=1)
-            else:
-                X_arr = np.asarray(X_cur)
-                X_cur = np.ascontiguousarray(np.hstack([X_arr, na_mat.astype(X_arr.dtype, copy=False)]))
+            X_cur = self._append_na_summary(X_cur, na_mat, na_blocks)
         return X_cur
+
+    @staticmethod
+    def _append_na_summary(X_cur: Any, na_mat: np.ndarray, na_blocks: int) -> Any:
+        if PANDAS_INSTALLED and isinstance(X_cur, pd_DataFrame):
+            import pandas as pd  # noqa: PLC0415
+
+            na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
+            na_df = pd_DataFrame(na_mat, index=X_cur.index, columns=na_cols)
+            return pd.concat([X_cur, na_df], axis=1)
+        if _is_scipy_spmatrix(X_cur):
+            import scipy.sparse as sp  # noqa: PLC0415
+
+            out_dtype = X_cur.dtype if np.issubdtype(X_cur.dtype, np.floating) else np.float32
+            return sp.hstack([X_cur, sp.csr_matrix(na_mat.astype(out_dtype, copy=False))], format="csr")
+        X_arr = np.asarray(X_cur)
+        return np.ascontiguousarray(np.hstack([X_arr, na_mat.astype(X_arr.dtype, copy=False)]))
 
     def _transform_oblique(self, X: Any) -> Any:
         if self.oblique_pool_ is None:
@@ -4389,15 +4397,7 @@ class DiverseEnsemble:
         if plan["apply_na_summary"]:
             na_blocks = int(plan["na_summary_blocks"])
             na_mat = self._compute_na_summary_any(X, na_blocks)
-            if PANDAS_INSTALLED and isinstance(X_train_unified, pd_DataFrame):
-                import pandas as pd  # noqa: PLC0415
-
-                na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
-                na_df = pd_DataFrame(na_mat, index=X_train_unified.index, columns=na_cols)
-                X_train_unified = pd.concat([X_train_unified, na_df], axis=1)
-            else:
-                arr_u = np.asarray(X_train_unified)
-                X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
+            X_train_unified = self._append_na_summary(X_train_unified, na_mat, na_blocks)
             self.na_summary_blocks_ = na_blocks
 
         log1p_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_LOG1P]

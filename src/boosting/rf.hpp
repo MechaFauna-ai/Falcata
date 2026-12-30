@@ -1654,6 +1654,20 @@ class RF : public GBDT {
         (tree_id >= 0 && static_cast<size_t>(tree_id) < class_need_train_.size() && !class_need_train_[tree_id]);
     const bool breiman = IsBreimanBinaryRF();
     if (!breiman && !skipped_class) {
+      if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() &&
+          !new_tree->is_linear() && new_tree->num_leaves() > 1 && config_->refit_decay_rate < 1.0) {
+        const double pred = RefitTreeBias(tree_id);
+        auto residual_getter = [pred](const label_t* lbl, int i) { return static_cast<double>(lbl[i]) - pred; };
+        const double* renew_score = train_score_updater_->score();
+        #ifdef USE_CUDA
+        if (boosting_on_gpu_) {
+          const size_t offset = static_cast<size_t>(tree_id) * static_cast<size_t>(num_data_);
+          CHECK_GE(cuda_init_score_.Size(), offset + static_cast<size_t>(num_data_));
+          renew_score = cuda_init_score_.RawData() + offset;
+        }
+        #endif  // USE_CUDA
+        RenewRefitTreeOutputs(old_tree, new_tree, tree_id, config_->refit_decay_rate, renew_score, residual_getter);
+      }
       return false;
     }
     if (breiman) {

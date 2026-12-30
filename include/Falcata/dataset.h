@@ -230,6 +230,8 @@ class Metadata {
   * \brief Number of stored label values (num_data times the number of
   * targets for multi-target objectives; equal to num_data otherwise)
   */
+  inline data_size_t num_data() const { return num_data_; }
+
   inline size_t label_size() const { return label_.size(); }
 
   /*!
@@ -551,8 +553,10 @@ class Metadata {
   void CalculateQueryWeights();
   /*! \brief Calculate query boundaries from queries */
   void CalculateQueryBoundaries();
-  /*! \brief True if a label that SaveBinaryToFile writes (the first num_data) is missing */
+  /*! \brief True if a label in the first num_data (target 0) is missing */
   bool SavesLabelMask() const;
+  /*! \brief True if a label in targets 1..num_targets-1 is missing */
+  bool SavesExtraLabelMask() const;
   /*! \brief Set or clear one bit of the missing-label mask, creating it on the first missing label */
   void MarkLabelMissing(size_t index, bool missing);
   /*! \brief Insert labels at the given index */

@@ -192,6 +192,9 @@ class TreeLearner {
     RenewTreeOutput(tree, obj, residual_getter, total_num_data, bag_indices, bag_cnt, train_score);
   }
 
+  /*! \brief Allow leaves with zero active rows during refit leaf renewal (sets them to 0.0 instead of asserting). */
+  virtual void SetAllowEmptyLeafRenewal(bool /*allow*/) {}
+
   virtual void RenewTreeOutputVector(Tree* /*tree*/, const ObjectiveFunction* /*obj*/,
                                      const double* /*train_score*/) const {
     Log::Fatal("RenewTreeOutputVector is not implemented for this tree learner.");

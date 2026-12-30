@@ -174,6 +174,7 @@ class NCCLGBDT: public GBDT_T {
   void ScaleExistingModel(double factor) override;
 
   void ShrinkAndAddDroppedDART(double scale, bool add_to_train);
+  void ApplyInitBiasToDroppedDART(double sign);
 
   void OnPostResetConfig(int old_drop_seed);
 

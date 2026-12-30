@@ -846,6 +846,106 @@ class FeatureHistogram {
    */
   void set_is_splittable(bool val) { is_splittable_ = val; }
 
+  /*!
+   * \brief True if a descendant leaf could possibly split on this feature under varying Hessians.
+   *
+   * When is_splittable() is false under varying Hessians, estimated counts N_C * H_C(L) / H_C can
+   * rise in a child C <= P after high-Hessian rows leave. However, if all rows in P have
+   * h_i >= leaf_min_hessian >= 0, then H_C(side) <= H_P(side) and N_C / H_C <= 1 / leaf_min_hessian,
+   * so no descendant can ever reach min_data_in_leaf or min_sum_hessian_in_leaf if no bin partition
+   * in P puts >= safe_side_hess on both sides.
+   */
+  bool is_child_splittable() const { return is_child_splittable_; }
+
+  /*!
+   * \brief Set child-splittable flag on this histogram
+   */
+  void set_is_child_splittable(bool val) { is_child_splittable_ = val; }
+
+  /*!
+   * \brief Update is_child_splittable_ after FindBestThreshold under varying Hessians.
+   */
+  void UpdateChildSplittable(double sum_hessian, double leaf_min_hessian) {
+    if (is_splittable_) {
+      is_child_splittable_ = true;
+      return;
+    }
+    if (leaf_min_hessian < 0.0 || !std::isfinite(sum_hessian) || sum_hessian < 0.0) {
+      is_child_splittable_ = true;
+      return;
+    }
+    const data_size_t min_data = meta_->config->min_data_in_leaf;
+    const double min_hess = meta_->config->min_sum_hessian_in_leaf;
+    const double data_bound =
+        (leaf_min_hessian > 0.0 && min_data >= 1)
+            ? (static_cast<double>(min_data) - 0.75) * leaf_min_hessian
+            : 0.0;
+    const double hess_bound = (min_hess > kEpsilon) ? (min_hess - kEpsilon) : 0.0;
+    const double raw_bound = std::max(data_bound, hess_bound);
+    const double total_h = sum_hessian;
+    const double safe_side_hess = raw_bound * (1.0 - 1e-5) - 16.0 * kEpsilon - 1e-9 * total_h;
+    if (!(safe_side_hess > 0.0)) {
+      is_child_splittable_ = true;
+      return;
+    }
+    const int num_bin = meta_->num_bin;
+    const int offset = meta_->offset;
+    double stored_h = 0.0;
+    double max_bin_h = 0.0;
+    for (int i = 0; i < num_bin - offset; ++i) {
+      const double h = std::max(0.0, static_cast<double>(GET_HESS(data_, i)));
+      stored_h += h;
+      if (h > max_bin_h) {
+        max_bin_h = h;
+      }
+    }
+    const double bin0_h = (offset == 1) ? std::max(0.0, total_h - stored_h) : 0.0;
+    if (offset == 1 && bin0_h > max_bin_h) {
+      max_bin_h = bin0_h;
+    }
+    const double eff_total_h = (offset == 1) ? (stored_h + bin0_h) : stored_h;
+    if (eff_total_h - max_bin_h < safe_side_hess) {
+      is_child_splittable_ = false;
+      return;
+    }
+    if (meta_->bin_type != BinType::NumericalBin) {
+      is_child_splittable_ = true;
+      return;
+    }
+    int mbin = -1;
+    if (meta_->missing_type == MissingType::NaN) {
+      mbin = num_bin - 1;
+    } else if (meta_->missing_type == MissingType::Zero) {
+      mbin = static_cast<int>(meta_->default_bin);
+    }
+    auto bin_hess = [&](int b) -> double {
+      if (b == 0 && offset == 1) {
+        return bin0_h;
+      }
+      return std::max(0.0, static_cast<double>(GET_HESS(data_, b - offset)));
+    };
+    const double mh = (mbin >= 0 && mbin < num_bin) ? bin_hess(mbin) : 0.0;
+    const double obs_h = std::max(0.0, eff_total_h - mh);
+    if (mh >= safe_side_hess && obs_h >= safe_side_hess) {
+      is_child_splittable_ = true;
+      return;
+    }
+    double pref_h = 0.0;
+    for (int b = 0; b < num_bin; ++b) {
+      if (b == mbin) {
+        continue;
+      }
+      pref_h += bin_hess(b);
+      const double rem_h = obs_h - pref_h;
+      if ((pref_h + mh >= safe_side_hess && rem_h >= safe_side_hess) ||
+          (pref_h >= safe_side_hess && rem_h + mh >= safe_side_hess)) {
+        is_child_splittable_ = true;
+        return;
+      }
+    }
+    is_child_splittable_ = false;
+  }
+
   // Delegates to the shared SplitGainMath core (tree_split_math.h) so CPU and
   // CUDA never diverge on these formulas.
   static double ThresholdL1(double s, double l1) {
@@ -1310,6 +1410,7 @@ class FeatureHistogram {
   hist_t* data_;
   FindBestThresholdFn find_best_threshold_fun_ = nullptr;
   bool is_splittable_ = true;
+  bool is_child_splittable_ = true;
 };
 
 /*!
