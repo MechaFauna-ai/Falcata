@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
+import falcata.libpath as flc_libpath
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TASK", "") != "cuda",
@@ -169,13 +170,58 @@ def test_forest_batched_same_forest_cuda(objective, kind, quant_mode, shape, ext
         _assert_same(_train(params, plan, X, y, 13), want, X, name)
 
 
-def test_forest_batched_empty_class_cuda():
-    """An empty class is skipped: the group's trees still use their own class's error-feedback residuals."""
-    X, y = _data("multiclass")
-    y[y == 2] = 1
-    params = _params("multiclass", "fixedpoint", "prefix")
-    want = _md5(_train(params, OFF, X, y, 12)[0])
-    assert _md5(_train(params, GROUPS["auto"], X, y, 12)[0]) == want
+@pytest.mark.parametrize("objective", ["multiclass", "multiclassova"])
+@pytest.mark.parametrize("empty", [True, False])
+def test_forest_batched_empty_class_cuda(objective, empty):
+    """Forest plans preserve valid class scores when a fixedpoint class has no rows."""
+    X, y = _data("multiclass", rows=6000)
+    if empty:
+        y[y == 2] = 1
+    Xv, yv = _data("multiclass", rows=1200, seed=11)
+    if empty:
+        yv[yv == 2] = 1
+    params = _params(objective, "fixedpoint", "prefix", metric="multi_logloss")
+    if objective == "multiclassova":
+        params["num_class"] = 5
+    want, want_evals = _train(params, OFF, X, y, 4, valid=(Xv, yv), eval_train=True)
+    got, got_evals = _train(params, GROUPS["auto"], X, y, 4, valid=(Xv, yv), eval_train=True)
+    assert _md5(got) == _md5(want)
+    assert got.current_iteration() == want.current_iteration() == 4
+    assert got.num_trees() == want.num_trees() == 20
+    np.testing.assert_array_equal(got.predict(X[:512]), want.predict(X[:512]))
+    np.testing.assert_array_equal(
+        np.asarray(got._Booster__inner_predict(data_idx=0)), np.asarray(want._Booster__inner_predict(data_idx=0))
+    )
+    assert got_evals.keys() == want_evals.keys()
+    for data_name, metrics in want_evals.items():
+        for metric, values in metrics.items():
+            np.testing.assert_allclose(got_evals[data_name][metric], values, rtol=1e-12)
+
+    blocks = _strip_parameters(got.model_to_string()).split("end of trees")[0].split("\nTree=")[1:]
+    leaf_counts = [
+        int(next(line.split("=")[1] for line in block.splitlines() if line.startswith("num_leaves=")))
+        for block in blocks
+    ]
+    assert len(leaf_counts) == 20
+    if empty:
+        assert all(leaf_counts[round_idx * 5 + 2] == 1 for round_idx in range(4))
+        assert all(any(leaf_counts[round_idx * 5 + cls] > 1 for round_idx in range(4)) for cls in (0, 1, 3, 4))
+        pred = got.predict(X[:512])
+        assert np.isfinite(pred).all()
+        if objective == "multiclass":
+            np.testing.assert_array_equal(pred[:, 2], 0.0)
+            np.testing.assert_allclose(pred.sum(axis=1), 1.0, rtol=0.0, atol=1e-7)
+        else:
+            assert np.all(pred[:, 2] > 0.0)
+            assert np.all(pred[:, 2] < 1e-12)
+            compact = _params("multiclassova", "fixedpoint", "prefix", metric="multi_logloss", num_class=4)
+            kept = [0, 1, 3, 4]
+            compact_y = np.searchsorted(kept, y).astype(np.float32)
+            compact_model, _ = _train(compact, GROUPS["auto"], X, compact_y, 4)
+            compact_pred = compact_model.predict(X[:512])
+            np.testing.assert_array_equal(pred[:, kept], compact_pred)
+        assert _multiclass_forest_diag(params, GROUPS["auto"], empty)
+        assert not _multiclass_forest_diag(params, OFF, empty)
 
 
 def test_forest_batched_readers_cuda():
@@ -250,6 +296,41 @@ def _diag(params):
         check=False,
     )
     assert res.returncode == 0, res.stderr[-3000:]
+    return [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] rounds")]
+
+
+def _multiclass_forest_diag(params, plan, empty):
+    child = r"""
+import json, sys
+import numpy as np
+import falcata as flc
+import falcata.libpath as libpath
+cfg=json.loads(sys.argv[1]); rng=np.random.default_rng(3)
+X=rng.standard_normal((3000,16)).astype(np.float32)
+z=X[:,0]-0.5*X[:,1]+np.sin(X[:,2])+0.2*X[:,3:].sum(1)+0.3*rng.standard_normal(3000)
+y=np.digitize(z,[-1.5,-0.5,0.5,1.5]).astype(np.float32)
+if cfg['empty']: y[y==2]=1
+print('FALCATA_LIB_PATH='+str(libpath._LIB_PATH))
+flc.train({**cfg['params'],'cuda_plan':cfg['plan']},flc.Dataset(X,label=y),num_boost_round=2)
+"""
+    env = os.environ.copy()
+    env["FALCATA_DEBUG"] = "diag"
+    cfg = {"params": params, "plan": plan, "empty": empty}
+    res = subprocess.run(
+        [sys.executable, "-c", child, json.dumps(cfg)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    child_lib = next(
+        line.removeprefix("FALCATA_LIB_PATH=")
+        for line in res.stdout.splitlines()
+        if line.startswith("FALCATA_LIB_PATH=")
+    )
+    assert os.path.realpath(child_lib) == os.path.realpath(flc_libpath._LIB_PATH)
     return [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] rounds")]
 
 
