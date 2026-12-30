@@ -10,6 +10,8 @@ import pytest
 
 import falcata
 
+from .test_oob_early_stopping import _philox_uniform
+
 pytestmark = pytest.mark.skipif(
     os.environ.get("TASK", "") != "cuda",
     reason="requires CUDA-enabled Falcata build (set TASK=cuda)",
@@ -56,6 +58,22 @@ assert np.all(np.isfinite(bst.predict(X)))
     assert res.returncode == 0, res.stderr[-2000:]
     assert "using CUDASmallTreeBatchGrower" in res.stderr, res.stderr[-2000:]
     assert "mode small_batch" in res.stderr, res.stderr[-2000:]
+
+
+def _assert_same_routing(a, b, X, rows):
+    """Both trees send the in-bag rows to the same leaves, with the same values."""
+    assert ("split_feature" in a) == ("split_feature" in b)
+    if "split_feature" not in a:
+        assert a["leaf_count"] == b["leaf_count"] == len(rows)
+        np.testing.assert_allclose(a["leaf_value"], b["leaf_value"], rtol=1e-5, atol=1e-5)
+        return
+    assert a["split_feature"] == b["split_feature"]
+    assert a["internal_count"] == b["internal_count"] == len(rows)
+    values = X[rows, a["split_feature"]]
+    left = values <= a["threshold"]
+    np.testing.assert_array_equal(left, values <= b["threshold"])
+    _assert_same_routing(a["left_child"], b["left_child"], X, rows[left])
+    _assert_same_routing(a["right_child"], b["right_child"], X, rows[~left])
 
 
 def test_issue_1313_multi_regression_rf_parity_and_determinism():
@@ -109,15 +127,35 @@ def test_issue_1313_multi_regression_rf_parity_and_determinism():
     rmse_seq = float(np.sqrt(np.mean((pseq - y) ** 2)))
     assert abs(rmse_fast - rmse_seq) < 0.02
 
-    # With min_data_in_leaf=15 (no 2-row pure-leaf exact ties), predictions match CUDA seq tightly.
-    p_mdl = {**base_params, "min_data_in_leaf": 15}
-    b_f = falcata.train(p_mdl, ds, num_boost_round=10)
-    b_s = falcata.train(
-        {**p_mdl, "cuda_plan": "auto,nonquant_deterministic:on,forest_batched:off"},
-        ds,
-        num_boost_round=10,
+    # With min_data_in_leaf=15 (no 2-row pure-leaf exact ties), both send the in-bag rows to the same leaves. Only a
+    # threshold may lie elsewhere in a gap without in-bag rows: CUDA seq gets the histogram of the zero bin, which is
+    # empty here, by subtraction, and what rounding leaves in it decides between thresholds that split those rows alike.
+    p_mdl = {**base_params, "min_data_in_leaf": 15, "bagging_seed": 400}
+    p_mdl_seq = {**p_mdl, "cuda_plan": "auto,nonquant_deterministic:on,forest_batched:off"}
+    trees_f, trees_s = (
+        [t["tree_structure"] for t in falcata.train(p, ds, num_boost_round=10).dump_model()["tree_info"]]
+        for p in (p_mdl, p_mdl_seq)
     )
-    np.testing.assert_allclose(b_f.predict(X), b_s.predict(X), rtol=1e-5, atol=1e-5)
+    bags = [
+        np.flatnonzero(_philox_uniform(np.arange(400), i, 400) < np.float32(p_mdl["bagging_fraction"]))
+        for i in range(10)
+    ]
+    assert len(trees_f) == len(trees_s) == 80
+    for i, (tree_f, tree_s) in enumerate(zip(trees_f, trees_s, strict=True)):
+        _assert_same_routing(tree_f, tree_s, X, bags[i // 8])
+
+    # The comparison must notice a threshold that moves one in-bag row, although all recorded counts stay the same.
+    values = np.unique(X[bags[0], trees_f[0]["split_feature"]])
+    moved = {**trees_f[0], "threshold": float(values[values > trees_f[0]["threshold"]][0])}
+    with pytest.raises(AssertionError, match="Arrays are not equal"):
+        _assert_same_routing(moved, trees_s[0], X, bags[0])
+
+    # Away from zero no bin inside the data is filled by subtraction, so the thresholds and predictions match too.
+    X_shifted = X + np.float32(100.0)
+    ds_shifted = falcata.Dataset(X_shifted, label=y)
+    b_f = falcata.train(p_mdl, ds_shifted, num_boost_round=10)
+    b_s = falcata.train(p_mdl_seq, ds_shifted, num_boost_round=10)
+    np.testing.assert_allclose(b_f.predict(X_shifted), b_s.predict(X_shifted), rtol=1e-5, atol=1e-5)
 
 
 def test_small_batch_missing_labels_weights_and_nan_features():
