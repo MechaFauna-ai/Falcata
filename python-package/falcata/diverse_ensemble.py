@@ -3142,7 +3142,9 @@ class DiverseEnsemble:
 
     def transform_features(self, X: Any, *, device: Optional[str] = None) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
-        X = self._apply_parse_datetimes(X)
+        return self._transform_features(self._in_training_column_order(self._apply_parse_datetimes(X)), device=device)
+
+    def _transform_features(self, X: Any, *, device: Optional[str] = None) -> Any:
         if device is not None:
             pool_dev: Optional[str] = "metal" if str(device).strip().lower() == "metal" else "cpu"
         elif getattr(self, "effective_device_type_", "cpu") == "metal" and _has_metal_predictor():
@@ -7960,7 +7962,10 @@ class DiverseEnsemble:
         from .explain import _shap_explanation  # noqa: PLC0415
 
         X_model = self._apply_parse_datetimes(X)
-        if X_model is not X:
+        if X_model is X:
+            X_model = self._in_training_column_order(X)
+        else:
+            X_model = self._in_training_column_order(X_model)
             order = getattr(self, "_datetime_input_columns", None) or list(X.columns)
             sources = self._datetime_sources(order, {col for col, _ in self._datetime_specs})
             position = {col: i for i, col in enumerate(X.columns)}
@@ -8737,7 +8742,7 @@ class DiverseEnsemble:
         unified_space = getattr(self, "_unified_feature_space_", False)
         na_blocks_prob = int(getattr(self, "na_summary_blocks_", 0))
         if na_blocks_prob > 0:
-            X_full_prob = self.transform_features(X)
+            X_full_prob = self._transform_features(X)
             for bst, w in self.raw_prob_boosters_:
                 cols.append(
                     np.asarray(

@@ -13,6 +13,7 @@ out-of-fold (when ``fold_ids`` is given) or multi-permutation Ordered Target Sta
 """
 
 import ctypes
+import datetime
 import json
 import warnings
 from os import environ
@@ -198,32 +199,49 @@ _PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 
 
 def _category_to_json(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
     if isinstance(value, np.generic) and not isinstance(value, (np.datetime64, np.timedelta64)):
         return value.item()
-    if type(value).__name__ == "Timestamp":
-        return {"timestamp": value.isoformat()}
+    if isinstance(value, tuple):
+        return {"tuple": [_category_to_json(v) for v in value]}
+    kind = type(value).__name__
+    if kind in ("Timestamp", "datetime", "date"):
+        return {kind.lower(): value.isoformat()}
+    if kind == "Interval":
+        return {"interval": [_category_to_json(value.left), _category_to_json(value.right), value.closed]}
     raise TypeError(
-        f"Cannot save a pool fitted on pandas categories of type {type(value).__name__}. Convert the column to strings "
-        "first, or pickle the pool."
+        f"Cannot save a pool fitted on pandas categories of type {kind}. Convert the column to strings first, or pickle "
+        "the pool."
     )
 
 
 def _category_from_json(value: Any) -> Any:
-    if isinstance(value, dict):
-        import pandas as pd  # noqa: PLC0415
+    if not isinstance(value, dict):
+        return value
+    import pandas as pd  # noqa: PLC0415
 
-        return pd.Timestamp(value["timestamp"])
-    return value
+    ((kind, content),) = value.items()
+    if kind == "tuple":
+        return tuple(_category_from_json(v) for v in content)
+    if kind == "interval":
+        return pd.Interval(_category_from_json(content[0]), _category_from_json(content[1]), content[2])
+    parse = {
+        "timestamp": pd.Timestamp,
+        "datetime": datetime.datetime.fromisoformat,
+        "date": datetime.date.fromisoformat,
+    }
+    return parse[kind](content)
 
 
 def _add_pandas_categories(text: str, pandas_categorical: Optional[List[Tuple[int, List[Any]]]]) -> str:
     """Append the pandas categories, whose codes the native pool stores, to its text."""
     if pandas_categorical is None:
         return text
-    payload = [[int(col_i), list(cats)] for col_i, cats in pandas_categorical]
+    payload = [[int(col_i), [_category_to_json(v) for v in cats]] for col_i, cats in pandas_categorical]
     if not text.endswith("\n"):
         text += "\n"
-    return f"{text}{_PANDAS_CAT_TRAILER_PREFIX}{json.dumps(payload, default=_category_to_json)}\n"
+    return f"{text}{_PANDAS_CAT_TRAILER_PREFIX}{json.dumps(payload)}\n"
 
 
 def _split_pandas_categories(text: str) -> Tuple[str, Optional[List[Tuple[int, List[Any]]]]]:
