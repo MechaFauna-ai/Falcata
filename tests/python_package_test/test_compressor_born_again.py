@@ -268,7 +268,7 @@ def test_born_again_warns_when_max_leaves_makes_the_tree_wrong() -> None:
     assert exact.stats.extra["lossless"] is True
     np.testing.assert_allclose(exact.predict(X), bst.predict(X), atol=1e-6)
 
-    with pytest.warns(UserWarning, match="does NOT predict what the original model does"):
+    with pytest.warns(UserWarning, match="is not exact"):
         capped = bst.compress("born-again", max_leaves=8)
     assert capped.stats.extra["lossless"] is False
 

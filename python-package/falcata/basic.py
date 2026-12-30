@@ -7679,6 +7679,10 @@ class Booster:
         ``leaf_value`` nodes; multi-column pools and sparse oblique splits emit
         complete ``falcata_preprocessing`` tables.
 
+        A split that only separates missing values has the threshold ``+inf``, which JSON cannot
+        hold. It is written as the largest double, so only an input of ``+inf`` can be routed
+        differently.
+
         Parameters
         ----------
         filename : str, pathlib.Path, or None, optional (default=None)
@@ -7734,6 +7738,10 @@ class Booster:
         or for :meth:`export_treelite_json`). Raises ``ValueError`` if the exported model
         still requires external ``falcata_preprocessing`` (use :meth:`export_onnx` for
         self-contained multi-column pool inference).
+
+        A split that only separates missing values has the threshold ``+inf``, which JSON cannot
+        hold. It is written as the largest double, so only an input of ``+inf`` can be routed
+        differently.
 
         Parameters
         ----------
@@ -7819,7 +7827,7 @@ class Booster:
                 else:
                     builder.numerical_test(
                         feature_id=int(node["split_feature_id"]),
-                        threshold=float(node["threshold"]) if node["threshold"] < np.finfo(np.float64).max else np.inf,
+                        threshold=float(node["threshold"]),
                         default_left=bool(node["default_left"]),
                         opname=str(node["comparison_op"]),
                         left_child_key=int(node["left_child"]),

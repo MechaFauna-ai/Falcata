@@ -746,10 +746,12 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
     bcfg.objective = (prof.num_trees <= 15 && prof.max_depth <= 4)
                          ? BornAgainObjective::kDepthLeaves
                          : BornAgainObjective::kHeuristic;
+    bool hit_leaf_limit = false;
     try {
       BornAgainStats bst;
       auto born_again_gbdt = CompressBornAgain(*gbdt, bcfg, &bst);
-      if (!bst.lossless) {
+      hit_leaf_limit = !bst.lossless;
+      if (hit_leaf_limit) {
         throw std::runtime_error("Born-Again stopped at max_leaves");
       }
       born_again_booster_.reset(new Booster(std::move(born_again_gbdt)));
@@ -759,9 +761,11 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
     } catch (...) {
       // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits, and its tree is wrong
       // once it reaches max_leaves.
-      // Fall back cleanly to sign-mode ADD (when applicable) or native CPU.
+      // Fall back cleanly to sign-mode ADD (when applicable) or native CPU. ADD does not apply embedded feature pools.
       born_again_booster_.reset();
-      if (sign_only_ && prof.is_binary) {
+      const bool has_pools = gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
+                             gbdt->GetObliquePool() != nullptr;
+      if (sign_only_ && prof.is_binary && !hit_leaf_limit && !has_pools) {
         try {
           AddConfig acfg;
           acfg.mode = AddMode::kSign;

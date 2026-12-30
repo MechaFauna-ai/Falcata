@@ -111,7 +111,7 @@ std::string FormatDoubleStrict(double v, const char* context) {
 }
 
 // A split that only separates missing values has the threshold +inf, which JSON cannot hold: write the largest double.
-// Only an input of +inf can tell the two apart; Booster.to_treelite() turns the value back into +inf.
+// Only an input of +inf can tell the two apart.
 std::string FormatThresholdJson(double thr, const char* context) {
   return FormatDoubleStrict(thr == std::numeric_limits<double>::infinity() ? std::numeric_limits<double>::max() : thr,
                             context);
@@ -141,7 +141,8 @@ float DoubleToFloatLeqThreshold(double thr) {
     Log::Fatal("ExportOnnx: encountered NaN split threshold.");
   }
   if (thr >= static_cast<double>(std::numeric_limits<float>::max())) {
-    return std::numeric_limits<float>::infinity();
+    // an input of +inf goes left only if the threshold is +inf itself
+    return std::isinf(thr) ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::max();
   }
   if (thr < -static_cast<double>(std::numeric_limits<float>::max())) {
     return -std::numeric_limits<float>::infinity();
@@ -2724,9 +2725,13 @@ struct Exporter {
           }
           oss << "  <DerivedField name=\"" << XmlEscape(PmmlFieldName(gbdt, col_cursor++, num_raw, num_aug))
               << "\" optype=\"continuous\" dataType=\"double\">\n"
-              << "    <Apply function=\"max\"><Constant dataType=\"double\">" << neg_max_abs
+              // min and max skip missing operands: without the test, a missing result would become the clamp value
+              << "    <Apply function=\"if\"><Apply function=\"and\">"
+              << "<Apply function=\"isNotMissing\"><FieldRef field=\"" << fa << "\"/></Apply>"
+              << "<Apply function=\"isNotMissing\"><FieldRef field=\"" << fb << "\"/></Apply></Apply>"
+              << "<Apply function=\"max\"><Constant dataType=\"double\">" << neg_max_abs
               << "</Constant><Apply function=\"min\"><Constant dataType=\"double\">" << max_abs << "</Constant>"
-              << expr << "</Apply></Apply>\n"
+              << expr << "</Apply></Apply></Apply>\n"
               << "  </DerivedField>\n";
         }
         for (int32_t fi = 0; fi < fp.num_freq; ++fi) {

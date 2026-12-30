@@ -1000,7 +1000,9 @@ def test_export_split_that_only_separates_missing_values(default_left):
     json.loads(treelite_json, parse_constant=lambda c: pytest.fail(f"{c} is not valid JSON"))
     np.testing.assert_array_equal(_eval_treelite_json(treelite_json, X[finite]).ravel(), want[finite])
     if _HAS_TREELITE:
-        np.testing.assert_array_equal(treelite.gtil.predict(bst.to_treelite(), X).ravel(), want)
+        tl_model = bst.to_treelite()
+        np.testing.assert_array_equal(treelite.gtil.predict(tl_model, X[finite]).ravel(), want[finite])
+        json.loads(tl_model.dump_as_json())
 
     root = ET.fromstring(bst.export_pmml())
     tree = next(e for e in root.iter() if e.tag.endswith("}TreeModel"))
@@ -1008,3 +1010,78 @@ def test_export_split_that_only_separates_missing_values(default_left):
     names = {e.get("field") for e in top.iter() if e.get("field")}
     got = [_pmml_tree_score(top, dict.fromkeys(names, x)) for x in X[:, 0]]
     np.testing.assert_array_equal(got, want)
+
+
+def _pmml_expression(el, row):
+    """Value of a PMML expression; NaN is a missing value. min and max skip missing operands, as PMML says."""
+    tag = el.tag.split("}")[-1]
+    if tag == "Constant":
+        return float(el.text)
+    if tag == "FieldRef":
+        return row[el.get("field")]
+    args = [_pmml_expression(c, row) for c in el]
+    present = [a for a in args if not np.isnan(a)]
+    function = el.get("function")
+    functions_of_missing_values = {
+        "min": lambda: min(present, default=np.nan),
+        "max": lambda: max(present, default=np.nan),
+        "isNotMissing": lambda: float(len(present) == 1),
+        "and": lambda: float(all(args)),
+        "if": lambda: ([*args, np.nan])[1 if args[0] == 1.0 else 2],
+    }
+    if function in functions_of_missing_values:
+        return functions_of_missing_values[function]()
+    functions = {
+        "lessThan": lambda a, b: float(a < b),
+        "abs": np.abs,
+        "ln": np.log,
+        "+": np.add,
+        "-": np.subtract,
+        "*": np.multiply,
+        "/": np.divide,
+    }
+    with np.errstate(all="ignore"):
+        return functions[function](*args) if len(present) == len(args) else np.nan
+
+
+def test_export_pmml_keeps_missing_interaction_features_missing():
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(2000, 4))
+    X[rng.random(X.shape) < 0.2] = np.nan
+    y = np.nan_to_num(X[:, 0] - X[:, 1], nan=3.0) + 0.1 * rng.normal(size=2000)
+    pool = flc.FeaturePool(
+        max_interactions=4,
+        max_groupby_pairs=0,
+        min_interaction_gain=0.0,
+        max_freq_cols=0,
+        enable_row_stats=False,
+        svd_rank=0,
+    )
+    X_pool = pool.fit_transform(X, y, numeric_cols=[0, 1, 2, 3], categorical_cols=[])
+    assert X_pool.shape[1] > X.shape[1], "the pool made no interaction feature"
+    bst = flc.train({"device_type": "cpu", "num_leaves": 15, "verbosity": -1}, flc.Dataset(X_pool, y), 10)
+    bst.set_feature_pool(pool)
+
+    root = ET.fromstring(bst.export_pmml())
+    fields = [e.get("name") for e in root.iter() if e.tag.endswith("}DataField")][: X.shape[1]]
+    derived = [e for e in root.iter() if e.tag.endswith("}DerivedField")]
+    trees = [next(c for c in e if c.tag.endswith("}Node")) for e in root.iter() if e.tag.endswith("}TreeModel")]
+    got = []
+    for x in X[:200]:
+        row = dict(zip(fields, x, strict=True))
+        for field in derived:
+            row[field.get("name")] = _pmml_expression(field[0], row)
+        got.append(sum(_pmml_tree_score(t, row) for t in trees))
+    np.testing.assert_allclose(got, bst.predict(X[:200]), rtol=1e-6, atol=1e-6)
+
+
+def test_export_onnx_sends_infinity_right_of_a_very_large_threshold():
+    X = np.array([[1.0], [2.0]] * 20)
+    bst = flc.train({"min_data_in_leaf": 1, "num_leaves": 2, "verbosity": -1}, flc.Dataset(X, X[:, 0]), 1)
+    lines = bst.model_to_string().split("\n")
+    text = "\n".join("threshold=1e300" if s.startswith("threshold=") else s for s in lines if "tree_sizes" not in s)
+    bst = flc.Booster(model_str=text)
+    probe = np.array([[1.0], [3e38], [np.inf], [-np.inf]], dtype=np.float32)
+    want = bst.predict(probe)
+    assert want[2] != want[1]
+    np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(), probe).ravel(), want, rtol=1e-6)

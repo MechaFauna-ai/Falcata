@@ -154,8 +154,8 @@ def compress_born_again(
     max_dp_states : int, default=500000
         Safety cap on DP memoized states.
     max_leaves : int, default=1000000
-        Safety cap on emitted tree leaves. If it is reached, the tree no longer predicts what the booster does:
-        Falcata warns and ``stats.extra["lossless"]`` is ``False``.
+        Safety cap on emitted tree leaves. If it is reached, the tree is no longer exact and can predict
+        something else than the booster: Falcata warns and ``stats.extra["lossless"]`` is ``False``.
     time_limit_s : float, default=30.0
         Wall-clock time limit for DP search in seconds.
     fallback_to_heuristic : bool, default=True
@@ -237,8 +237,8 @@ def compress_born_again(
     )
     if not stats.extra["lossless"]:
         _log_warning(
-            f"born-again: construction stopped at max_leaves={max_leaves}, so the compressed tree does NOT predict what "
-            "the original model does. Raise max_leaves, compress a smaller model or use another method."
+            f"born-again: construction stopped at max_leaves={max_leaves}, so the compressed tree is not exact and "
+            "can predict something else than the original model. Raise max_leaves, compress a smaller model or use another method."
         )
     return BornAgainModel(booster=compressed_bst, stats=stats, mode=resolved_mode)
 
