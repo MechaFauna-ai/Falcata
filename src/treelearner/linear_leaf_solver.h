@@ -156,7 +156,8 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
 // Whether a leaf keeps the constant output instead of a solved model.
 //   min_rows: complete rows that a leaf with linear features needs. The split search only estimates row counts from the
 //             Hessians when they vary, so a leaf can hold far fewer rows than min_data_in_leaf, and a linear model of a
-//             handful of rows extrapolates without bounds (#1548). An intercept alone does not.
+//             handful of rows extrapolates without bounds (#1548). An intercept alone does not. A refit never asks for
+//             more rows than the leaf had in training: a merged model has the parameters of its first member.
 //   plain_leaves_constant: refit only, PlainLeavesKeepConstant(old_tree)
 bool KeepsConstant(int num_feat, int complete_rows, int min_rows, const Tree* old_tree, int leaf,
                    bool plain_leaves_constant);

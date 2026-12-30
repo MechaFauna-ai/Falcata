@@ -757,6 +757,9 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
 
 bool KeepsConstant(int num_feat, int complete_rows, int min_rows, const Tree* old_tree, int leaf,
                    bool plain_leaves_constant) {
+  if (old_tree != nullptr && old_tree->data_count(~leaf) > 0) {
+    min_rows = std::min(min_rows, old_tree->data_count(~leaf));
+  }
   if (complete_rows < num_feat + 1 || (num_feat > 0 && complete_rows < min_rows)) {
     return true;
   }
@@ -767,6 +770,7 @@ bool PlainLeavesKeepConstant(const Tree* old_tree) {
   if (old_tree == nullptr) {
     return false;
   }
+  bool seen = false;
   for (int leaf = 0; leaf < old_tree->num_leaves(); ++leaf) {
     if (!old_tree->LeafFeatures(leaf).empty()) {
       continue;
@@ -777,8 +781,9 @@ bool PlainLeavesKeepConstant(const Tree* old_tree) {
     if (std::fabs(leaf_const - leaf_output) > 2e-7 * std::max(std::fabs(leaf_const), std::fabs(leaf_output))) {
       return false;
     }
+    seen = seen || std::fabs(leaf_output) > kZeroThreshold;  // both rules give 0 for gradients that cancel
   }
-  return true;
+  return seen;
 }
 
 void StoreRefitConstant(Tree* tree, const Tree& old_tree, int leaf,

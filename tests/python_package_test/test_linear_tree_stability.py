@@ -668,3 +668,48 @@ def test_refit_in_place_starts_as_training(device: str, linear: bool):
     booster.update()
     before = booster.predict(X, raw_score=True)
     np.testing.assert_allclose(_refit_in_place(booster, X).predict(X, raw_score=True), before, atol=1e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_refit_keeps_the_learning_rate_of_the_first_tree_without_average(device: str):
+    """A learning rate of 1 looks like the shrinkage of a tree that holds the average."""
+    X, y = _two_values(2.0, 20.0)
+    params = _step_params(device, boost_from_average=False, lambda_l2=32.0)
+    schedule = flc.reset_parameter(learning_rate=[1.0, 0.1])
+    model = flc.train(params, flc.Dataset(X, y, params=params), 2, callbacks=[schedule])
+    np.testing.assert_allclose(model.refit(X, y, decay_rate=0.0).predict(X), model.predict(X), rtol=1e-3)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_refit_solves_the_intercept_of_a_leaf_that_was_zero(device: str):
+    X = np.repeat([[0.0], [1.0], [2.0]], 32, axis=0)
+    params = _step_params(
+        device, linear_tree=True, linear_split_gain=True, learning_rate=0.5, lambda_l2=32.0, boost_from_average=False
+    )
+
+    def fit(*label):
+        return flc.train(params, flc.Dataset(X, np.repeat(label, 32), params=params), 1)
+
+    refitted = fit(0.0, 10.0, 12.0).refit(X, np.repeat([-2.0, 10.0, 12.0], 32), decay_rate=0.0)
+    np.testing.assert_allclose(refitted.predict(X[:32]), fit(-2.0, 10.0, 12.0).predict(X[:32]), atol=1e-2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_refit_of_merged_models_keeps_slopes_of_small_leaves(device: str):
+    """The merged model has the min_data_in_leaf of its first member, 32; the leaf of the second has 16 rows."""
+    counts = [8, 8, 32, 32]
+    X = np.repeat([[-2.0], [-1.0], [1.0], [2.0]], counts, axis=0)
+    y = np.repeat([-8.0, -4.0, 10.0, 12.0], counts)
+    members = []
+    for min_data_in_leaf in (32, 4):
+        params = _step_params(
+            device,
+            linear_tree=True,
+            linear_split_gain=True,
+            learning_rate=0.5,
+            boost_from_average=False,
+            min_data_in_leaf=min_data_in_leaf,
+        )
+        members.append(flc.train(params, flc.Dataset(X, y, params=params), 1))
+    merged = flc.merge_boosters(members, weights=[0.0, 1.0]).refit(X, y, decay_rate=0.0)
+    np.testing.assert_allclose(merged.predict(X), members[1].refit(X, y, decay_rate=0.0).predict(X), atol=1e-3)

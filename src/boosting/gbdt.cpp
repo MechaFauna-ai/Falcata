@@ -2779,8 +2779,9 @@ uint8_t GBDT::FirstTreeRebuild(const Tree& first_tree, int tree_id, bool average
   const Metadata& metadata = train_data_->metadata();
   const bool starts_from_average = averages && (!has_init_score || metadata.init_score_is_offset());
   if (!starts_from_average && (has_init_score || has_step)) {
-    // no average to start from; a step still needs the learning rate that AddBias took from the tree
-    return has_unit_shrinkage && has_step ? 1 : 0;
+    // no average to start from. If training added one (Tree::AddBias), the step still needs the learning rate that this
+    // took from the tree; otherwise the shrinkage of the tree is its learning rate
+    return averages && has_unit_shrinkage && has_step ? 1 : 0;
   }
   if (has_init_score) {
     *init_score = objective_function_->BoostFromScoreWithOffset(tree_id, metadata.init_score(), nullptr);
