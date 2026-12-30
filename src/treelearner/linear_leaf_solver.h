@@ -164,8 +164,10 @@ bool KeepsConstant(int num_feat, int complete_rows, int min_rows, const Tree* ol
 
 // Whether training kept the regularized constant output in the leaves without linear features (as it does on data with
 // missing values) instead of solving an intercept. Asks all of them: a single solved intercept can equal the output by
-// chance. false without an old_tree.
-bool PlainLeavesKeepConstant(const Tree* old_tree);
+// chance. Leaves of 0 tell the rules apart only with an L1 penalty, which the intercepts do not have. false without an
+// old_tree.
+//   lambda_l1: penalty of the refit
+bool PlainLeavesKeepConstant(const Tree* old_tree, double lambda_l1);
 
 // Refit of a leaf that keeps the constant output: decays the old model and adds the step that the refit made in the
 // leaf output (already decayed and shrunk). Features that the refit data lacks are dropped, so coefficients and both

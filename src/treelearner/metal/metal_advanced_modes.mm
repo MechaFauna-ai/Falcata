@@ -2602,7 +2602,7 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
       impl_->linear_feature_scales.empty() ? nullptr : impl_->linear_feature_scales.data();
   const int num_feature_scales = static_cast<int>(impl_->linear_feature_scales.size());
   const int min_rows = config->min_data_in_leaf;
-  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree);
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree, config->lambda_l1);
 
   {
     OMP_INIT_EX();

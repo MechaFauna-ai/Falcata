@@ -534,7 +534,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, const Tre
   };
 
   const int min_rows = this->config_->min_data_in_leaf;
-  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree);
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree, this->config_->lambda_l1);
   double tree_mean_h = 0.0;
   auto solve_leaf = [&](int leaf_num, int total_nonzero, const double* leaf_xtg, const double* leaf_xthx) {
     const int num_feat = leaf_meta_ptr[leaf_num].num_feat;

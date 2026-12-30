@@ -695,6 +695,18 @@ def test_refit_solves_the_intercept_of_a_leaf_that_was_zero(device: str):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_second_refit_keeps_the_l1_penalty_of_leaves_without_slopes(device: str):
+    """The first refit sets both leaves to 0, so they no longer show that training kept the constant output."""
+    X, y = _two_values(-2.0, 2.0)
+    params = _step_params(device, linear_tree=True, learning_rate=0.5, lambda_l1=32.0, boost_from_average=False)
+    model = flc.train(params, flc.Dataset(X, y, params=params), 1)
+    np.testing.assert_allclose(model.predict(X), np.sign(y) * 0.5, rtol=1e-3)
+    once = model.refit(X, y / 4, decay_rate=0.0)
+    np.testing.assert_allclose(once.predict(X), 0.0, atol=1e-6)
+    np.testing.assert_allclose(once.refit(X, y / 4, decay_rate=0.5).predict(X), 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_refit_of_merged_models_keeps_slopes_of_small_leaves(device: str):
     """The merged model has the min_data_in_leaf of its first member, 32; the leaf of the second has 16 rows."""
     counts = [8, 8, 32, 32]

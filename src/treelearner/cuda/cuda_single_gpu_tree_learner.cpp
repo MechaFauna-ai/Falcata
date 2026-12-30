@@ -15596,7 +15596,7 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const Tree& old_t
   }
   const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
       num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
-  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(&old_tree);
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(&old_tree, config_->lambda_l1);
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];

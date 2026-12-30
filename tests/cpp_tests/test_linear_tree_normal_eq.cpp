@@ -153,7 +153,7 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
   }
   const double tree_mean_h = (cnt_all > 0) ? (sum_h_all / static_cast<double>(cnt_all)) : 0.0;
 
-  const bool plain_leaves_constant = Falcata::LinearLeafSolver::PlainLeavesKeepConstant(old_tree);
+  const bool plain_leaves_constant = Falcata::LinearLeafSolver::PlainLeavesKeepConstant(old_tree, 0.0);
   for (int l = 0; l < num_leaves; ++l) {
     const int nf = static_cast<int>(leaf_features[l].size());
     const int total_nz = leaf_nz[l];
