@@ -1884,7 +1884,7 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
         model->cpu_kind_ = CpuBackendKind::kBornAgain;
         reason = "goal='interpretability': single-tree Born-Again compression.";
       } else if (prof.IsSingleOutputAxisAligned() && cfg.sign_only &&
-                 prof.is_binary && prof.num_trees <= 50) {
+                 prof.is_binary && prof.num_trees <= 50 && !has_embedded_pools) {  // ADD does not apply pools
         model->cpu_kind_ = CpuBackendKind::kAdd;
         reason = "goal='interpretability': binary sign ADD collapse.";
       } else {
@@ -1930,7 +1930,11 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       }
     }
 
+    const CpuBackendKind planned_kind = model->cpu_kind_;
     model->BuildCpuBackendLocked();
+    if (planned_kind == CpuBackendKind::kBornAgain && model->cpu_kind_ != planned_kind) {
+      reason = "Born-Again gives no exact single tree for this model; another method is used.";
+    }
     model->gpu_kind_ = SelectGpuKind(prof, cfg.device_policy, cfg.gpu_backend, cfg.goal);
     if (model->gpu_kind_ != GpuBackendKind::kNone &&
         (cfg.eager_gpu || cfg.device_policy == AutoDevicePolicy::kCuda)) {
@@ -2047,7 +2051,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
     if (prof.IsSingleOutputAxisAligned()) {
       if (cfg.sign_only && prof.is_binary && prof.num_trees <= 20 && prof.max_depth <= 4) {
         cands.push_back({CpuBackendKind::kBornAgain, 1, "born-again"});
-        cands.push_back({CpuBackendKind::kAdd, 1, "add"});
+        if (!has_embedded_pools) {
+          cands.push_back({CpuBackendKind::kAdd, 1, "add"});
+        }
       }
       if (prof.num_trees_gt_64 == 0) {
         cands.push_back({CpuBackendKind::kVQuickScorer, 1, "v-quickscorer"});

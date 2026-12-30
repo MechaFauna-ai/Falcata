@@ -1025,14 +1025,15 @@ def _pmml_expression(el, row):
     functions_of_missing_values = {
         "min": lambda: min(present, default=np.nan),
         "max": lambda: max(present, default=np.nan),
-        "isNotMissing": lambda: float(len(present) == 1),
-        "and": lambda: float(all(args)),
-        "if": lambda: ([*args, np.nan])[1 if args[0] == 1.0 else 2],
+        # false decides, then missing
+        "and": lambda: 0.0 if 0.0 in present else (1.0 if len(present) == len(args) else np.nan),
+        "if": lambda: np.nan if np.isnan(args[0]) else ([*args, np.nan])[1 if args[0] == 1.0 else 2],
     }
     if function in functions_of_missing_values:
         return functions_of_missing_values[function]()
     functions = {
         "lessThan": lambda a, b: float(a < b),
+        "lessOrEqual": lambda a, b: float(a <= b),
         "abs": np.abs,
         "ln": np.log,
         "+": np.add,
@@ -1066,13 +1067,17 @@ def test_export_pmml_keeps_missing_interaction_features_missing():
     fields = [e.get("name") for e in root.iter() if e.tag.endswith("}DataField")][: X.shape[1]]
     derived = [e for e in root.iter() if e.tag.endswith("}DerivedField")]
     trees = [next(c for c in e if c.tag.endswith("}Node")) for e in root.iter() if e.tag.endswith("}TreeModel")]
+    probe = X[:200].copy()
+    probe[0] = [1.0, np.inf, 2.0, 3.0]
+    probe[1] = [-np.inf, 1.0, 2.0, 3.0]
+    probe[2] = [1e308, -1e308, 1e200, 1e200]
     got = []
-    for x in X[:200]:
+    for x in probe:
         row = dict(zip(fields, x, strict=True))
         for field in derived:
             row[field.get("name")] = _pmml_expression(field[0], row)
         got.append(sum(_pmml_tree_score(t, row) for t in trees))
-    np.testing.assert_allclose(got, bst.predict(X[:200]), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(got, bst.predict(probe), rtol=1e-6, atol=1e-6)
 
 
 def test_export_onnx_sends_infinity_right_of_a_very_large_threshold():

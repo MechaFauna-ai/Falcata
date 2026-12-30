@@ -281,3 +281,17 @@ def test_auto_compression_does_not_use_an_inexact_born_again_tree() -> None:
     bst = flc.train({"num_leaves": 31, "max_depth": 6, "verbosity": -1}, flc.Dataset(X, y), 10)
     compressed = flc.compress(bst, "auto", goal="interpretability")
     np.testing.assert_allclose(compressed.predict(X), bst.predict(X), atol=1e-6)
+    assert "no exact single tree" in compressed.plan["reason"]
+
+
+def test_auto_compression_does_not_choose_add_for_a_model_with_pools() -> None:
+    """ADD sees only the trees, so predicting raw rows failed for want of the pool's columns."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(1000, 4))
+    y = (X[:, 0] - X[:, 1] > 0).astype(float)
+    pool = flc.FeaturePool(max_interactions=4, max_groupby_pairs=0, min_interaction_gain=0.0, max_freq_cols=0)
+    X_pool = pool.fit_transform(X, y, numeric_cols=[0, 1, 2, 3], categorical_cols=[])
+    bst = flc.train({"objective": "binary", "num_leaves": 2, "verbosity": -1}, flc.Dataset(X_pool, y), 31)
+    bst.set_feature_pool(pool)
+    compressed = flc.compress(bst, "auto", goal="interpretability", sign_only=True)
+    np.testing.assert_array_equal(compressed.predict(X) > 0.5, bst.predict(X) > 0.5)

@@ -2723,12 +2723,16 @@ struct Exporter {
           } else {
             Log::Fatal("ExportPmml: unsupported FeaturePool interaction op %d.", op);
           }
+          // As in EmbeddedFeaturePool, the feature is missing if an operand or the result is missing or infinite. min and
+          // max alone would skip a missing operand and return the clamp value.
+          const auto is_finite = [](const std::string& x) {
+            return "<Apply function=\"lessOrEqual\"><Apply function=\"abs\">" + x +
+                   "</Apply><Constant dataType=\"double\">1.7976931348623157e+308</Constant></Apply>";
+          };
           oss << "  <DerivedField name=\"" << XmlEscape(PmmlFieldName(gbdt, col_cursor++, num_raw, num_aug))
               << "\" optype=\"continuous\" dataType=\"double\">\n"
-              // min and max skip missing operands: without the test, a missing result would become the clamp value
-              << "    <Apply function=\"if\"><Apply function=\"and\">"
-              << "<Apply function=\"isNotMissing\"><FieldRef field=\"" << fa << "\"/></Apply>"
-              << "<Apply function=\"isNotMissing\"><FieldRef field=\"" << fb << "\"/></Apply></Apply>"
+              << "    <Apply function=\"if\"><Apply function=\"and\">" << is_finite("<FieldRef field=\"" + fa + "\"/>")
+              << is_finite("<FieldRef field=\"" + fb + "\"/>") << is_finite(expr) << "</Apply>"
               << "<Apply function=\"max\"><Constant dataType=\"double\">" << neg_max_abs
               << "</Constant><Apply function=\"min\"><Constant dataType=\"double\">" << max_abs << "</Constant>"
               << expr << "</Apply></Apply></Apply>\n"
