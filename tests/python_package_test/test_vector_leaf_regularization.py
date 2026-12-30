@@ -972,42 +972,20 @@ def test_automatic_max_delta_step_stays_out_of_the_split_search(device):
 
     prob = np.full((len(X), 3), 1.0 / 3.0)
     grad = prob - np.eye(3)[label]
-    shared_hess = 1.5 * prob[0, 0] * (1.0 - prob[0, 0])
-    total_g = grad.sum(axis=0)
-    total_h = len(X) * shared_hess
-
-    def best_root(cap):
-        p = {**DEFAULTS, **params, "max_delta_step": cap}
-        parent = _gain(total_g, total_h, 0.0, len(X), 0.0, p)
-        best = (-np.inf, None)
-        for f in range(X.shape[1]):
-            col = X[:, f]
-            missing = np.isnan(col)
-            vals = np.unique(col[~missing])
-            for thr in vals[:-1]:
-                for missing_left in (True, False):
-                    mask = np.where(missing, missing_left, col <= thr)
-                    nl = int(mask.sum())
-                    if min(nl, len(X) - nl) < p["min_data_in_leaf"]:
-                        continue
-                    gl = grad[mask].sum(axis=0)
-                    hl = nl * shared_hess
-                    gain = _gain(gl, hl, 0.0, nl, 0.0, p) + _gain(total_g - gl, total_h - hl, 0.0, len(X) - nl, 0.0, p)
-                    gain -= parent
-                    if gain > best[0]:
-                        best = (gain, (f, missing_left, mask))
-        return best
-
-    unlim_gain, (unlim_f, unlim_missing, unlim_mask) = best_root(0.0)
-    lim_gain, (lim_f, lim_missing, lim_mask) = best_root(1.0)
-    assert not np.array_equal(unlim_mask, lim_mask)
+    hess = np.full(len(X), 1.5 * prob[0, 0] * (1.0 - prob[0, 0]))
+    bins = [{"values": np.unique(x[~np.isnan(x)]), "nan": bool(np.isnan(x).any())} for x in X.T]
+    unlim_ref = grow_reference(X, bins, set(), grad, hess, 0, {**params, "num_leaves": 2, "max_delta_step": 0.0})
+    lim_ref = grow_reference(X, bins, set(), grad, hess, 0, {**params, "num_leaves": 2, "max_delta_step": 1.0})
+    assert unlim_ref.split is not None
+    assert lim_ref.split is not None
+    assert not np.array_equal(unlim_ref.split[0], lim_ref.split[0])
     for node in (auto_root, off_root):
-        assert (node["split_feature"], node["default_left"]) == (unlim_f, unlim_missing)
-        np.testing.assert_array_equal(left_mask(node), unlim_mask)
-        assert node["split_gain"] == pytest.approx(unlim_gain, rel=1e-6)
-    assert (exp_root["split_feature"], exp_root["default_left"]) == (lim_f, lim_missing)
-    np.testing.assert_array_equal(left_mask(exp_root), lim_mask)
-    assert exp_root["split_gain"] == pytest.approx(lim_gain, rel=1e-6)
+        assert (node["split_feature"], node["default_left"]) == (2, True)
+        np.testing.assert_array_equal(left_mask(node), unlim_ref.split[0])
+        assert node["split_gain"] == pytest.approx(unlim_ref.gain, rel=1e-6)
+    assert (exp_root["split_feature"], exp_root["default_left"]) == (2, True)
+    np.testing.assert_array_equal(left_mask(exp_root), lim_ref.split[0])
+    assert exp_root["split_gain"] == pytest.approx(lim_ref.gain, rel=1e-6)
     assert not np.array_equal(left_mask(auto_root), left_mask(exp_root))
 
 
