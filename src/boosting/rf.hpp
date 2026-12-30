@@ -131,17 +131,6 @@ class RF : public GBDT {
     metal_forest_trainer_.reset();
     #endif  // USE_METAL
     GBDT::ResetConfig(config);
-    #ifdef USE_CUDA
-    if (forest_trainer_ != nullptr) {
-      const bool allow_small =
-          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
-      if (ForestGrowthUsable() && forest_trainer_->allow_small_batch() == allow_small) {
-        forest_trainer_->ResetConfig(config_.get());
-      } else {
-        forest_trainer_.reset();
-      }
-    }
-    #endif  // USE_CUDA
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     breiman_stats_cached_ = false;
@@ -1609,6 +1598,26 @@ class RF : public GBDT {
     rf_const_class_scores_.clear();
     rf_const_class_valid_.clear();
   }
+
+  #ifdef USE_CUDA
+  void ResetOwnGrowthSlots() override {
+    if (forest_trainer_ == nullptr) {
+      return;
+    }
+    const bool allow_small =
+        !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
+    if (!ForestGrowthUsable() || forest_trainer_->allow_small_batch() != allow_small) {
+      forest_trainer_.reset();
+      return;
+    }
+    try {
+      forest_trainer_->ResetConfig(config_.get());
+    } catch (...) {
+      // The reset itself holds: the slots are rebuilt by the next group. One left on the old config would outlive it.
+      forest_trainer_.reset();
+    }
+  }
+  #endif  // USE_CUDA
 
   void InvalidateConstClassCache() override {
     InvalidateRFConstClassCache();

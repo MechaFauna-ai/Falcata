@@ -6459,6 +6459,7 @@ void GBDT::ResetConfig(const Config* config) {
       ReleaseGrowthSlots();  // silently: a registered logger that throws would report a reset that holds as failed
     }
   }
+  ResetOwnGrowthSlots();
   if (multiclass_trainer_ != nullptr && !MulticlassConcurrentUsable()) {
     multiclass_trainer_.reset();
   }

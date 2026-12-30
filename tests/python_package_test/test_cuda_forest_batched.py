@@ -271,6 +271,24 @@ def test_forest_batched_reset_and_rollback_cuda(objective, kind, quant_mode):
         np.testing.assert_array_equal(train, results["off"][2], err_msg=name)
 
 
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode"),
+    [
+        ("binary", "binary", "stochastic"),
+        ("multiclass", "multiclass", "fixedpoint"),
+    ],
+)
+def test_forest_batched_reset_num_leaves_cuda(objective, kind, quant_mode):
+    # every slot takes the new leaf budget, comparing it with the config it held (a sanitizer build checks that
+    # this config is still alive)
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective")
+    reset = flc.reset_parameter(num_leaves=[15] * 4 + [31] * 4 + [7] * 4)
+    want = _train(params, OFF, X, y, 12, callbacks=[reset])
+    got = _train(params, "auto,forest_group:4", X, y, 12, callbacks=[reset])
+    _assert_same(got, want, X, "forest_group:4")
+
+
 _CHILD = r"""
 import json, sys
 import numpy as np

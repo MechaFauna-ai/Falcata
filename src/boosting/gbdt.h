@@ -2023,6 +2023,9 @@ class GBDT : public GBDTBase {
   double ComputeAutomaticInitialScore(int class_id) const;
   virtual double ConstantClassScore(int class_id) const { return ComputeAutomaticInitialScore(class_id); }
   virtual void InvalidateConstClassCache() {}
+  /*! \brief ResetConfig: growth slots that a subclass owns take config_ here, while the config they hold is still
+   *  alive (their learners read it to tell what changed) */
+  virtual void ResetOwnGrowthSlots() {}
   static uint64_t NextRowMultVersion();
   void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
   uint64_t row_mult_version_ = 0;
