@@ -260,25 +260,145 @@ def test_rotating_feature_views_learn_under_very_unequal_class_weights(device):
     assert _largest_leaf(booster) <= 1.0 + 1e-9
 
 
-@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
-def test_ensemble_member_without_a_split_warns():
-    X, y, _, _ = _data(100)
-    params = _params("cuda", quant_mode="fixedpoint", verbose=0)
+cuda_only = pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+
+
+def _fit_ensemble(params, X, y, members, retries=True, **kwargs):
+    """An Ensemble and what it logged; retries=False trains no splitless member again."""
+    params = dict(params, verbose=1)
+    if not retries:
+        params["cuda_plan"] = "auto,ridge_retries:0"
     log = _Log()
     previous = flc.basic._LOGGER
     flc.register_logger(log)
     try:
-        ensemble = flc.Ensemble(
-            params=params,
-            members=flc.Bags(k=2, base_seed=5),
-            overrides={"scale_pos_weight": [_weighted(y, 0.001), 1.0]},
-            num_boost_round=5,
-        ).fit(flc.Dataset(X, label=y, params=params, free_raw_data=False).construct())
+        ensemble = flc.Ensemble(params=params, num_boost_round=5, **members).fit(
+            flc.Dataset(X, label=y, params=params, free_raw_data=False).construct(), **kwargs
+        )
     finally:
         flc.register_logger(previous)
-    assert _splits(ensemble.boosters_[0]) == 0
-    assert _splits(ensemble.boosters_[1]) > 0
-    assert sum("has no split" in line for line in log.lines) == 1
+    return ensemble, "".join(log.lines)
+
+
+def _mixed_members(y, num_members):
+    """Every other member has a class weight under which no split is worth more than the safety term."""
+    weights = [_weighted(y, 0.001) if k % 2 == 0 else 1.0 for k in range(num_members)]
+    return {"members": flc.Bags(k=num_members, base_seed=5), "overrides": {"scale_pos_weight": weights}}
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("extra", "fit"),
+    [
+        ({}, {}),
+        ({"feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1}, {}),
+        ({"boosting": "dart"}, {}),
+        ({}, {"member_rows": [flc.BalancedRUS()] * 4}),
+        ({}, {"early_stopping_rounds": 3, "early_stopping_mode": "per_fold"}),
+    ],
+    ids=["plain", "sampled", "dart", "balanced_rus", "per_fold_early_stopping"],
+)
+def test_ensemble_trains_splitless_members_again_and_leaves_the_others_alone(extra, fit):
+    X, y, X_test, y_test = _data(100)
+    params = _params("cuda", quant_mode="fixedpoint", num_leaves=31, **extra)
+    folds = (np.arange(len(y)) % 4).astype(np.uint8)
+    members = _mixed_members(y, 4)
+    kwargs = dict(fold_ids=folds, return_oof=True, oof_raw_score=True, **fit)
+    once, _ = _fit_ensemble(params, X, y, members, retries=False, **kwargs)
+    again, log = _fit_ensemble(params, X, y, members, **kwargs)
+
+    repaired = [k for k in range(4) if _splits(once.boosters_[k]) == 0]
+    assert repaired, "the data no longer gives a member without a split"
+    assert "they are grown without the term" in log
+    assert "has no split" not in log
+    for k in range(4):
+        held_out = folds == k
+        if k in repaired:
+            assert _splits(again.boosters_[k]) > 0
+            assert _auc(again.boosters_[k].predict(X_test), y_test) > 0.65
+            np.testing.assert_allclose(
+                again.oof_predictions_[held_out],
+                again.boosters_[k].predict(X[held_out], raw_score=True, num_iteration=again.best_iterations_[k] or -1),
+                rtol=0,
+                atol=1e-9,
+            )
+        else:
+            assert _trees(again.boosters_[k]) == _trees(once.boosters_[k])
+            np.testing.assert_array_equal(again.oof_predictions_[held_out], once.oof_predictions_[held_out])
+            np.testing.assert_array_equal(
+                again.valid_metrics_[: len(once.valid_metrics_), k], once.valid_metrics_[:, k]
+            )
+
+
+@cuda_only
+def test_ensemble_retry_keeps_each_member_s_own_seeds():
+    """More members than slots: a retried member is the one that the same parameters grow alone."""
+    X, y, _, _ = _data(100)
+    params = _params("cuda", quant_mode="fixedpoint", num_leaves=31, feature_fraction=0.8)
+    folds = (np.arange(len(y)) % 3).astype(np.uint8)
+    weight = _weighted(y, 0.001)
+
+    def member(k):
+        return {"scale_pos_weight": weight if k % 2 == 0 else 1.0, "bagging_seed": 5, "feature_fraction_seed": k}
+
+    def fit(members):
+        return _fit_ensemble(params, X, y, {"members": members}, fold_ids=folds, member_fold_ids=[0] * len(members))[0]
+
+    group = fit([member(k) for k in range(18)])
+    for k in (0, 8, 16):
+        alone = fit([member(k)])
+        assert _splits(alone.boosters_[0]) > 0
+        assert _trees(group.boosters_[k]) == _trees(alone.boosters_[0])
+    assert _trees(group.boosters_[0]) != _trees(group.boosters_[8])
+
+
+@cuda_only
+@pytest.mark.parametrize("control", ["balanced", "zero_signal"])
+def test_ensemble_without_a_repairable_member_is_unchanged(control):
+    X, y, _, _ = _data(100)
+    params = _params("cuda", quant_mode="fixedpoint", num_leaves=31)
+    if control == "zero_signal":
+        X = np.zeros_like(X)
+        params["scale_pos_weight"] = _weighted(y, 0.001)
+    folds = (np.arange(len(y)) % 3).astype(np.uint8)
+    members = {"members": flc.Bags(k=3, base_seed=5)}
+    once, _ = _fit_ensemble(params, X, y, members, retries=False, fold_ids=folds, return_oof=True)
+    again, log = _fit_ensemble(params, X, y, members, fold_ids=folds, return_oof=True)
+    assert "grown without the term" not in log
+    assert [_trees(b) for b in again.boosters_] == [_trees(b) for b in once.boosters_]
+    np.testing.assert_array_equal(again.oof_predictions_, once.oof_predictions_)
+
+
+@cuda_only
+def test_ensemble_with_mean_early_stopping_warns_instead_of_training_again():
+    X, y, _, _ = _data(100)
+    params = _params("cuda", quant_mode="fixedpoint", num_leaves=31, scale_pos_weight=_weighted(y, 0.001))
+    folds = (np.arange(len(y)) % 3).astype(np.uint8)
+    ensemble, log = _fit_ensemble(
+        params,
+        X,
+        y,
+        {"members": flc.Bags(k=3, base_seed=5)},
+        fold_ids=folds,
+        early_stopping_rounds=3,
+        early_stopping_mode="mean",
+    )
+    assert [_splits(b) for b in ensemble.boosters_] == [0, 0, 0]
+    assert log.count("has no split") == 3
+
+
+@cuda_only
+@pytest.mark.parametrize("quant_mode", ["fixedpoint", "none"])
+@pytest.mark.parametrize("zero_signal", [True, False])
+def test_multiclass_ensemble_member_without_a_split_warns(quant_mode, zero_signal):
+    X, y, _, _ = _data(100)
+    labels = y + (X[:, 2] > 0)
+    if zero_signal:
+        X = np.zeros_like(X)
+    params = _params("cuda", objective="multiclass", num_class=3, quant_mode=quant_mode, num_leaves=31)
+    ensemble, log = _fit_ensemble(params, X, labels, {"members": flc.Bags(k=2, base_seed=5)})
+    assert all((_splits(b) == 0) == zero_signal for b in ensemble.boosters_)
+    assert log.count("has no split") == (2 if zero_signal and quant_mode == "fixedpoint" else 0)
 
 
 def _trees(booster):
