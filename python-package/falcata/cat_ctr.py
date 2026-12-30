@@ -206,6 +206,8 @@ def _category_to_json(value: Any) -> Any:
     if isinstance(value, tuple):
         return {"tuple": [_category_to_json(v) for v in value]}
     kind = type(value).__name__
+    if kind == "Timestamp" and value.tz is not None:
+        return {"timestamp": [value.isoformat(), str(value.tz)]}
     if kind in ("Timestamp", "datetime", "date"):
         return {kind.lower(): value.isoformat()}
     if kind == "Interval":
@@ -226,6 +228,8 @@ def _category_from_json(value: Any) -> Any:
         return tuple(_category_from_json(v) for v in content)
     if kind == "interval":
         return pd.Interval(_category_from_json(content[0]), _category_from_json(content[1]), content[2])
+    if isinstance(content, list):
+        return pd.Timestamp(content[0]).tz_convert(content[1])
     parse = {
         "timestamp": pd.Timestamp,
         "datetime": datetime.datetime.fromisoformat,

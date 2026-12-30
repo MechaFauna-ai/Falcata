@@ -75,6 +75,8 @@ def test_transformed_features_and_shap_values_do_not_depend_on_the_column_order(
     explanation = ensemble.shap_explanation(X[["b", "a"]])
     total = explanation.values.sum(axis=1) + explanation.base_values
     np.testing.assert_allclose(total, ensemble.predict(X[["a", "b"]]), rtol=1e-5, atol=1e-5)
+    with pytest.raises(flc.basic.FalcataError, match="Expected .a. at position 0"):
+        ensemble.shap_explanation(X[["b", "a"]], validate_features=True)
     np.testing.assert_array_equal(explanation.data, X[list(explanation.feature_names)].to_numpy())
 
 
@@ -99,6 +101,7 @@ CATEGORIES = {
     "timestamps": list(pd.date_range("2024-01-01", periods=4)),
     "dates": list(pd.date_range("2024-01-01", periods=4).date),
     "intervals": list(pd.interval_range(0, 4)),
+    "time zone": list(pd.interval_range(pd.Timestamp("2024-03-29", tz="Europe/Zurich"), periods=4)),
     "tuples": [("x", 1), ("x", 2), ("y", 1), ("y", 2)],
 }
 

@@ -7962,10 +7962,10 @@ class DiverseEnsemble:
         from .explain import _shap_explanation  # noqa: PLC0415
 
         X_model = self._apply_parse_datetimes(X)
-        if X_model is X:
-            X_model = self._in_training_column_order(X)
-        else:
+        has_dates = X_model is not X
+        if not kwargs.get("validate_features"):
             X_model = self._in_training_column_order(X_model)
+        if has_dates:
             order = getattr(self, "_datetime_input_columns", None) or list(X.columns)
             sources = self._datetime_sources(order, {col for col, _ in self._datetime_specs})
             position = {col: i for i, col in enumerate(X.columns)}

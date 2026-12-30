@@ -76,7 +76,8 @@ void DispatchFitManyBackend(const char* api_name,
       }
       const size_t n = static_cast<size_t>(binned.n_rows);
       const float* y = input.y + static_cast<size_t>(t) * n;
-      const float* weights = input.row_weights_mode == 0 ? nullptr : input.row_weights;
+      const bool has_weights = input.row_weights_mode == 1 || input.row_weights_mode == 2;
+      const float* weights = has_weights ? input.row_weights : nullptr;
       if (weights != nullptr && input.row_weights_mode == 2) {
         weights += static_cast<size_t>(t) * n;
       }
