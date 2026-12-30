@@ -36,6 +36,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   machines started from the average of the machines' own starting scores instead of the score of all rows.
 - **Models change:** when two leaves have exactly the same gain, leaf-wise growth on CUDA splits the one with the lower
   index first, as the CPU does. It could take the other one, which changes the tree if `num_leaves` is reached first.
+- **Models change:** with row weights or a non-constant Hessian (binary, multiclass, ranking), the number of rows in each child
+  of a candidate split is an estimate from the Hessians. `min_data_in_leaf` is compared with it. The estimate is now rounded
+  once instead of once per bin, on all devices (#1557). With uneven weights this avoids the smallest leaves: in a test with
+  Poisson(1) weights and `min_data_in_leaf=20`, the smallest leaf had 9 rows instead of 1. It is still an estimate, so leaves
+  can have fewer rows than `min_data_in_leaf`.
 - Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on
   the data, and with 65,536 leaves or more it stopped with "invalid argument".
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`

@@ -258,7 +258,6 @@ inline void FindBestSplitForFeatureReg(
     int best_trial = -1;
     for (int trial = 0; trial < config->cat_random_search && max_size > 0; ++trial) {
       auto subset = subset_of(trial);
-      double sum_lh = eps;
       double sum_lh_units = 0.0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int i = 0; !subset.Done(); ++i) {
@@ -267,11 +266,11 @@ inline void FindBestSplitForFeatureReg(
         }
         const double* row = bin_row(candidates[static_cast<size_t>(i)]);
         sum_lh_units += row[0];
-        sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
         }
       }
+      const double sum_lh = sum_lh_units * hess_scale + eps;
       const data_size_t lc = bin_count(sum_lh_units);
       const double sum_rh = sum_hessians - sum_lh;
       if (lc < min_count || num_data - lc < min_count || sum_lh < min_sum_hessian_in_leaf ||
@@ -339,14 +338,13 @@ inline void FindBestSplitForFeatureReg(
     int best_dir = 0;
     int best_idx = -1;
     for (int dir = 0; dir < 2; ++dir) {
-      double sum_lh = eps;
       double sum_lh_units = 0.0;
       data_size_t last_accepted_lc = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int j = 0; j < num_thresholds; ++j) {
         const double* row = bin_row(sorted_bin(dir, j));
         sum_lh_units += row[0];
-        sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
+        const double sum_lh = sum_lh_units * hess_scale + eps;  // as in FeatureHistogram and on CUDA
         const data_size_t lc = bin_count(sum_lh_units);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];

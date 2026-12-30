@@ -1015,7 +1015,7 @@ __device__ void EvalFeatureHistBlock(
           const int dir = dirs[pass];
           int pos = starts[pass];
           int32_t last_accepted_lc = 0;
-          double lg = 0.0, lh = kEpsilon;
+          double lg = 0.0, lh_raw = 0.0;
           int32_t lc_phys = 0;
           for (int i = 0; i < scan_limit; ++i) {
             const uint32_t b = ctr_bins[pos];
@@ -1023,8 +1023,9 @@ __device__ void EvalFeatureHistBlock(
             const double bg = s_g[b];
             const double bh = s_h[b];
             lg += bg;
-            lh += bh;
-            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt((lh - kEpsilon) * cnt_factor));
+            lh_raw += bh;
+            const double lh = lh_raw + kEpsilon;
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
             lc_phys += s_cnt[b];
 
             if (lc_eff < hp.min_data_in_leaf || lh < hp.min_sum_hessian_in_leaf) continue;

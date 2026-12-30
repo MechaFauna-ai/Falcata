@@ -679,7 +679,6 @@ inline void FindBestSplitForFeature(
     double best_left_g[16];
 
     for (int dir = 0; dir < 2; ++dir) {
-      double sum_lh = eps;
       double sum_lh_units = 0.0;
       data_size_t last_accepted_lc = 0;
       for (int k = 0; k < K; ++k) {
@@ -691,7 +690,7 @@ inline void FindBestSplitForFeature(
         const double* row = feat_hist + static_cast<size_t>(b) * static_cast<size_t>(stride);
         const double h_units = row[0];
         sum_lh_units += h_units;
-        sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + h_units);
+        const double sum_lh = sum_lh_units * hess_scale + eps;  // as in FeatureHistogram and on CUDA
         const data_size_t lc = bin_count(sum_lh_units);
         for (int k = 0; k < K; ++k) {
           left_g[k] += row[1 + k];
