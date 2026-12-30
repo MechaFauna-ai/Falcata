@@ -238,7 +238,7 @@ booster = flc.train(params, dtrain, num_boost_round=200)
 - **Built-in LU solver (1.3.0+)**: Falcata uses an internal LU solver (Eigen dependency removed).
 - **Important caveats**:
   - Works with `cpu` and `cuda` (`tree_learner="serial"` only).
-  - `regression_l1` and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
+  - The `regression_l1`, `quantile`, `mape` and `multi_quantile` objectives and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.

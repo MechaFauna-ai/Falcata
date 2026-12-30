@@ -4558,6 +4558,62 @@ def test_trees_to_dataframe_linear_single_leaf(boost_from_average):
     assert df["weight"].isna().all()
 
 
+@pytest.mark.parametrize(
+    "objective",
+    ["regression_l1", "mae", "quantile", "mape", "mean_absolute_percentage_error", "multi_quantile"],
+)
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_linear_tree_refuses_leaf_renewing_objectives(objective, device_type):
+    # the refusal comes before anything is built on the device, so a build without CUDA gives it too
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": objective, "linear_tree": True, "device_type": device_type, "verbose": -1}
+    if objective == "multi_quantile":
+        params["quantile_alpha"] = [0.2, 0.8]
+    match = "objective when fitting linear trees"
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=1)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.cv(params, lgb.Dataset(X, label=y), num_boost_round=1, nfold=2, stratified=False)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.FalcataRegressor(n_estimators=1, **params).fit(X, y)
+
+
+def test_linear_tree_refuses_reset_to_leaf_renewing_objective():
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": "regression", "linear_tree": True, "verbose": -1}
+    bst = lgb.Booster(params, lgb.Dataset(X, label=y, params=params))
+    bst.update()
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        bst.reset_parameter({"objective": "quantile"})
+    bst.update()
+    assert bst.num_trees() == 2
+
+
+def test_linear_tree_refuses_quantile_in_ensemble_members():
+    X, y = make_synthetic_regression(n_samples=200)
+    ensemble = lgb.DiverseEnsemble(
+        task="regression",
+        preset="fast",
+        nfold=2,
+        include_linear_trees=True,
+        num_boost_round=2,
+        base_params={"objective": "quantile", "num_threads": 2},
+        device_type="cpu",
+    )
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        ensemble.fit(X, y)
+
+
+@pytest.mark.parametrize("objective", ["huber", "fair", "custom"])
+def test_linear_tree_keeps_objectives_without_leaf_renewal(objective):
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": objective, "linear_tree": True, "verbose": -1}
+    if objective == "custom":
+        params["objective"] = lambda preds, data: (preds - data.get_label(), np.ones_like(preds))
+    bst = lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=2)
+    assert bst.num_trees() == 2
+
+
 def test_linear_raises_informative_errors_on_unsupported_params():
     X, y = make_synthetic_regression()
     with pytest.raises(lgb.basic.FalcataError, match="Cannot use regression_l1 objective when fitting linear trees"):

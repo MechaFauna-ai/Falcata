@@ -1189,7 +1189,7 @@ Dataset Parameters
 
    -  **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
 
-   -  **Note**: ``regression_l1`` objective is not supported with linear tree boosting
+   -  **Note**: the ``regression_l1``, ``quantile``, ``mape`` and ``multi_quantile`` objectives are not supported with linear tree boosting
 
    -  **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
 
