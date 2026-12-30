@@ -749,12 +749,16 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
     try {
       BornAgainStats bst;
       auto born_again_gbdt = CompressBornAgain(*gbdt, bcfg, &bst);
+      if (!bst.lossless) {
+        throw std::runtime_error("Born-Again stopped at max_leaves");
+      }
       born_again_booster_.reset(new Booster(std::move(born_again_gbdt)));
       compressed_size_bytes_ = static_cast<int64_t>(
           born_again_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
       return;
     } catch (...) {
-      // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits.
+      // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits, and its tree is wrong
+      // once it reaches max_leaves.
       // Fall back cleanly to sign-mode ADD (when applicable) or native CPU.
       born_again_booster_.reset();
       if (sign_only_ && prof.is_binary) {

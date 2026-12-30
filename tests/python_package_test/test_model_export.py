@@ -949,3 +949,62 @@ def test_export_cuda_trained_model_parity():
         gtil = treelite.gtil.predict(bst.to_treelite(), X.astype(np.float64)).reshape(ref.shape)
         np.testing.assert_allclose(gtil, ref, atol=1e-5, rtol=1e-5)
     assert ET.fromstring(bst.export_pmml()).tag.endswith("PMML")
+
+
+def _pmml_predicate(el, row):
+    tag = el.tag.split("}")[-1]
+    if tag in ("True", "False"):
+        return tag == "True"
+    if tag == "CompoundPredicate":
+        parts = [_pmml_predicate(c, row) for c in el]
+        if el.get("booleanOperator") == "or":
+            return True if True in parts else (None if None in parts else False)
+        return False if False in parts else (None if None in parts else True)
+    x, op = row[el.get("field")], el.get("operator")
+    if op in ("isMissing", "isNotMissing"):
+        return np.isnan(x) == (op == "isMissing")
+    if np.isnan(x):
+        return None
+    v = float(el.get("value"))
+    return {"lessOrEqual": x <= v, "greaterThan": x > v, "lessThan": x < v, "greaterOrEqual": x >= v}[op]
+
+
+def _pmml_tree_score(node, row):
+    kids = [c for c in node if c.tag.endswith("}Node")]
+    if not kids:
+        return float(node.get("score"))
+    predicates = [
+        next(c for c in k if c.tag.endswith("Predicate") or c.tag.endswith(("}True", "}False"))) for k in kids
+    ]
+    return _pmml_tree_score(next(k for k, p in zip(kids, predicates, strict=True) if _pmml_predicate(p, row)), row)
+
+
+@pytest.mark.parametrize("default_left", [False, True])
+def test_export_split_that_only_separates_missing_values(default_left):
+    # decision_type 8: missing values are NaN; 2 more: they go left
+    model = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=regression\nfeature_names=f0\nfeature_infos=none\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\n"
+        f"split_gain=1\nthreshold=inf\ndecision_type={8 + 2 * default_left}\nleft_child=-1\nright_child=-2\n"
+        "leaf_value=1 2\nleaf_weight=1 1\nleaf_count=1 1\ninternal_value=0\ninternal_weight=2\n"
+        "internal_count=2\nshrinkage=1\n\nend of trees\n"
+    )
+    bst = flc.Booster(model_str=model)
+    X = np.array([[-np.inf], [-3.0], [0.0], [1e300], [np.inf], [np.nan]])
+    want = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0 if default_left else 2.0])
+    np.testing.assert_array_equal(bst.predict(X), want)
+
+    # JSON has no infinity, so only an input of +inf may differ there
+    finite = ~np.isposinf(X[:, 0])
+    treelite_json = bst.export_treelite_json()
+    json.loads(treelite_json, parse_constant=lambda c: pytest.fail(f"{c} is not valid JSON"))
+    np.testing.assert_array_equal(_eval_treelite_json(treelite_json, X[finite]).ravel(), want[finite])
+    if _HAS_TREELITE:
+        np.testing.assert_array_equal(treelite.gtil.predict(bst.to_treelite(), X).ravel(), want)
+
+    root = ET.fromstring(bst.export_pmml())
+    tree = next(e for e in root.iter() if e.tag.endswith("}TreeModel"))
+    top = next(c for c in tree if c.tag.endswith("}Node"))
+    names = {e.get("field") for e in top.iter() if e.get("field")}
+    got = [_pmml_tree_score(top, dict.fromkeys(names, x)) for x in X[:, 0]]
+    np.testing.assert_array_equal(got, want)

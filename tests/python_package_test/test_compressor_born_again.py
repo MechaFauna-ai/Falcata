@@ -1,6 +1,7 @@
 # coding: utf-8
 """Tests for Born-Again Tree Ensembles lossless compression (Vidal & Schiffer, ICML 2020)."""
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -254,3 +255,19 @@ def test_unknown_compression_method_raises() -> None:
     bst = flc.train({"objective": "regression", "verbosity": -1}, flc.Dataset(X, label=y), num_boost_round=2)
     with pytest.raises(flc.basic.FalcataError, match="Unknown compression method"):
         bst.compress("not-a-real-compressor")
+
+
+def test_born_again_warns_when_max_leaves_makes_the_tree_wrong() -> None:
+    X = np.random.default_rng(3).normal(size=(1000, 4))
+    y = X[:, 0] + np.sin(3 * X[:, 1]) + X[:, 2] * X[:, 3]
+    bst = flc.train({"objective": "regression", "num_leaves": 7, "verbosity": -1}, flc.Dataset(X, y), 5)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        exact = bst.compress("born-again")
+    assert exact.stats.extra["lossless"] is True
+    np.testing.assert_allclose(exact.predict(X), bst.predict(X), atol=1e-6)
+
+    with pytest.warns(UserWarning, match="does NOT predict what the original model does"):
+        capped = bst.compress("born-again", max_leaves=8)
+    assert capped.stats.extra["lossless"] is False

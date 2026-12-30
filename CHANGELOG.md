@@ -24,6 +24,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
   With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
   from run to run; `deterministic=true` prevents it.
+- Fixed: `to_treelite()`, `export_treelite_json()` and `export_pmml()` refused models with a split that only separates
+  missing values ("cannot serialize non-finite floating-point value"), which is common for data with NaN. In the JSON
+  such a threshold is the largest double, so only an input of `+inf` can go another way there.
+- Fixed: `compress("born-again")` returned a tree with wrong predictions without a word when it reached `max_leaves`
+  (1,000,000 by default). It now warns, and `compress("auto")` falls back to another method.
+- Fixed: models with sparse oblique splits saved as text now load exactly; weights could be off by the last bit. Binary
+  `.falb` files were always exact.
+- Fixed: `Falcata/c_api_compat.h` (the old `LGBM_*` names) did not link from C code built without optimization.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.

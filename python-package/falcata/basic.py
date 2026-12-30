@@ -7819,7 +7819,7 @@ class Booster:
                 else:
                     builder.numerical_test(
                         feature_id=int(node["split_feature_id"]),
-                        threshold=float(node["threshold"]),
+                        threshold=float(node["threshold"]) if node["threshold"] < np.finfo(np.float64).max else np.inf,
                         default_left=bool(node["default_left"]),
                         opname=str(node["comparison_op"]),
                         left_child_key=int(node["left_child"]),
