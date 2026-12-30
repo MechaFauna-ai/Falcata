@@ -21,8 +21,8 @@
    "metric_name": "rmse"
   },
   "categorical-mc/quant-bagged": {
-   "md5": "c89e0b96614d56690d56e5a9e9f299ba",
-   "metric": 0.263751,
+   "md5": "4f4ee18c1a553a9e1e899a10ab3ad9fd",
+   "metric": 0.268611,
    "metric_name": "mlogloss"
   },
   "categorical/nonquant": {
@@ -183,13 +183,13 @@
    "metric_name": "mlogloss"
   },
   "graph/nonquant": {
-   "md5": "69bdc16fd0e2c827be57e9395fb7426d",
-   "metric": 0.608904,
+   "md5": "25cd06f533c8fd3c7687ec1f576cab2a",
+   "metric": 0.600458,
    "metric_name": "mlogloss"
   },
   "graph/nonquant-det": {
-   "md5": "69bdc16fd0e2c827be57e9395fb7426d",
-   "metric": 0.608904,
+   "md5": "25cd06f533c8fd3c7687ec1f576cab2a",
+   "metric": 0.600458,
    "metric_name": "mlogloss"
   },
   "graph/quant": {
@@ -237,8 +237,8 @@
    "metric_name": "auc"
   },
   "imbalanced/nonquant-det": {
-   "md5": "9efad1e004f19bcd611e2d603b0a924b",
-   "metric": 0.987982,
+   "md5": "fd83f11b3eba258a50fe321d447b6040",
+   "metric": 0.987483,
    "metric_name": "auc"
   },
   "imbalanced/posweight": {
@@ -407,8 +407,8 @@
    "metric_name": "rmse"
   },
   "route/r06b-cat-mc": {
-   "md5": "ce19ee920ff27670f0d0707cb11805cb",
-   "metric": 0.340239,
+   "md5": "453be6077c69e43920b602ecb345b657",
+   "metric": 0.348253,
    "metric_name": "mlogloss"
   },
   "route/r06c-cat-unbounded": {
@@ -472,8 +472,8 @@
    "metric_name": "rmse"
   },
   "route/r14a-sparse": {
-   "md5": "f2e82cc34bf4e6a00bf7ca81409064aa",
-   "metric": 0.130565,
+   "md5": "74c0ebe9a4e4a7027906624265afb338",
+   "metric": 0.130896,
    "metric_name": "mlogloss"
   },
   "route/r14b-gt256-nonquant": {
@@ -542,8 +542,8 @@
    "metric_name": "rmse"
   },
   "route/r20h-linear-goss": {
-   "md5": "d081b66f3838263b4403969811148ec0",
-   "metric": 1.529266,
+   "md5": "edefa8f80eef15b376dc2740893443e1",
+   "metric": 1.51788,
    "metric_name": "rmse"
   },
   "route/r21-stump": {
