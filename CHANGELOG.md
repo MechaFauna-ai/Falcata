@@ -76,6 +76,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   higher value is better, such as `auc`. It now follows the direction of the
   metric; results for losses do not change. `FalcataIsolationForest.fit` now
   warns that it ignores `sample_weight`, like `IsolationForest` (#1522).
+- Fixed: text models of LightGBM 2.1, which have no `end of trees` line, load again.
 - Fixed: `read_plink_bed` and `read_plink_pgen` dropped the last part of a file prefix
   with a dot, so `study.v1` loaded the files of `study` (#1537). `read_plink_pgen`
   named every variant `0` with a `.bim` file, and refused files whose first family ID

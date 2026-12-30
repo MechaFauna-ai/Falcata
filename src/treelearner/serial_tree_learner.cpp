@@ -2280,8 +2280,9 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
   const std::vector<int8_t>& node_used_features =
       col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
   const int8_t* node_used_ptr = node_used_features.data();
+  // the same rule as in FindBestSplits: a feature it skipped has no histogram of this leaf
   const bool allow_relax =
-      !share_state_->is_constant_hessian ||
+      has_varying_hessian_ ||
       config_->monotone_constraints_method == std::string("advanced");
   if (cegb_ != nullptr) {
     cegb_->MarkLeafFullCache(leaf);
