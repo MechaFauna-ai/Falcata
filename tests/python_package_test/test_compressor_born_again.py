@@ -271,3 +271,13 @@ def test_born_again_warns_when_max_leaves_makes_the_tree_wrong() -> None:
     with pytest.warns(UserWarning, match="does NOT predict what the original model does"):
         capped = bst.compress("born-again", max_leaves=8)
     assert capped.stats.extra["lossless"] is False
+
+
+def test_auto_compression_does_not_use_an_inexact_born_again_tree() -> None:
+    """The auto compressor returned the wrong tree without a word when born-again reached its limit of leaves."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(3000, 12))
+    y = X @ rng.normal(size=12) + np.sin(3 * X[:, 0]) * X[:, 1]
+    bst = flc.train({"num_leaves": 31, "max_depth": 6, "verbosity": -1}, flc.Dataset(X, y), 10)
+    compressed = flc.compress(bst, "auto", goal="interpretability")
+    np.testing.assert_allclose(compressed.predict(X), bst.predict(X), atol=1e-6)
