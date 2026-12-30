@@ -24,16 +24,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
   With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
   from run to run; `deterministic=true` prevents it.
-- Fixed: `to_treelite()`, `export_treelite_json()` and `export_pmml()` refused models with a split that only separates
-  missing values ("cannot serialize non-finite floating-point value"), which is common for data with NaN. For
-  Treelite such a threshold is the largest double, so only an input of `+inf` can go another way there.
-- Fixed: PMML files of models with an embedded `FeaturePool` treated a missing interaction feature as a very large
-  value, and ONNX files sent an input of `+inf` left at splits with a very large finite threshold.
-- Fixed: `compress("born-again")` returned a tree with wrong predictions without a word when it reached `max_leaves`
-  (1,000,000 by default). It now warns, and `compress("auto")` falls back to another method.
-- Fixed: models with sparse oblique splits saved as text now load exactly; weights could be off by the last bit. Binary
-  `.falb` files were always exact.
-- Fixed: `Falcata/c_api_compat.h` (the old `LGBM_*` names) did not link from C code built without optimization.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.
@@ -90,6 +80,16 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   with a dot, so `study.v1` loaded the files of `study` (#1537). `read_plink_pgen`
   named every variant `0` with a `.bim` file, and refused files whose first family ID
   starts with `FID` or `IID` or whose first chromosome starts with `CHROM`.
+- Fixed: `to_treelite()`, `export_treelite_json()` and `export_pmml()` refused models with a split that only separates
+  missing values ("cannot serialize non-finite floating-point value"), which is common for data with NaN. For
+  Treelite such a threshold is the largest double, so only an input of `+inf` can go another way there.
+- Fixed: PMML files of models with an embedded `FeaturePool` treated a missing interaction feature as a very large
+  value, and ONNX files sent an input of `+inf` left at splits with a very large finite threshold.
+- Fixed: `compress("born-again")` returned a tree with wrong predictions without a word when it reached `max_leaves`
+  (1,000,000 by default). It now warns, and `compress("auto")` falls back to another method.
+- Fixed: models with sparse oblique splits saved as text now load exactly; weights could be off by the last bit. Binary
+  `.falb` files were always exact.
+- Fixed: `Falcata/c_api_compat.h` (the old `LGBM_*` names) did not link from C code built without optimization.
 - Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
   `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
   and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted
