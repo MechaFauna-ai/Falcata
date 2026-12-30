@@ -54,6 +54,11 @@ __device__ __forceinline__ double CUDACountDenominator(const double padded_sum_h
                                                 : padded_sum_hessians;
 }
 
+// The same for the vector-leaf scans, whose CPU version has the parent Hessian without the padding.
+__device__ __forceinline__ double CUDAVectorCountDenominator(const double parent_hessian) {
+  return (parent_hessian > kEpsilon) ? parent_hessian : (parent_hessian + 2.0 * kEpsilon);
+}
+
 // Preconditions, each matching the CPU scan exactly:
 //  * `sum_left_hessian_prefix` holds `raw_prefix + kEpsilon` for each threshold,
 //    matching CPU's `sum_left_hessian = sum_left_hessian_raw + kEpsilon`.
