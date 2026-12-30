@@ -26,6 +26,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from run to run; `deterministic=true` prevents it.
 - Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
   `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
+  The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or
+  `feature_group_weights`; these now use the `basic` method, as `feature_fraction_bynode` does.
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.

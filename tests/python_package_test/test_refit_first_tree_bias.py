@@ -105,3 +105,7 @@ def test_refit_of_a_linear_split_gain_model_without_splits():
     }
     model = flc.train(params, flc.Dataset(X, y), 5)
     np.testing.assert_allclose(model.refit(X, y).predict(X), model.predict(X), atol=1e-12)
+    # the parameters of a copy must be usable for training
+    copy = flc.Booster(model_str=model.model_to_string())
+    flc.train({**copy.params, "verbosity": -1}, flc.Dataset(X, y), 1)
+    flc.train({**model.__copy__().params, "verbosity": -1}, flc.Dataset(X, y), 1)

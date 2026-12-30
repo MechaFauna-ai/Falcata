@@ -1913,6 +1913,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints with feature fraction different from 1, auto set monotone constraints to \"basic\" method.");
     monotone_constraints_method = "basic";
   }
+  if (HasMonotoneConstraint() && monotone_constraints_method != std::string("basic") &&
+      (!split_select_weights.empty() || !always_split_variables.empty() || !feature_groups.empty() ||
+       !feature_group_weights.empty())) {
+    // these sample the features of every node too, as feature_fraction_bynode does
+    Log::Warning("Cannot use \"%s\" monotone constraints with split_select_weights, always_split_variables, feature_groups "
+                 "or feature_group_weights, auto set to \"basic\" method.", monotone_constraints_method.c_str());
+    monotone_constraints_method = "basic";
+  }
   if (histogram_pool_size > 0 && HasMonotoneConstraint() && monotone_constraints_method != std::string("basic")) {
     // these methods revise the best split of older leaves, which needs the histograms of all leaves
     Log::Warning("histogram_pool_size=%g is ignored with monotone_constraints_method=%s, which needs the histograms of "

@@ -1993,6 +1993,14 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
       }
       cloned->loaded_parameter_ += want + "\n";
     }
+    if (!cloned_any_linear) {
+      // valid only together with linear_tree
+      const std::string split_gain = "[linear_split_gain: 1]";
+      const size_t split_gain_pos = cloned->loaded_parameter_.find(split_gain);
+      if (split_gain_pos != std::string::npos) {
+        cloned->loaded_parameter_.replace(split_gain_pos, split_gain.size(), "[linear_split_gain: 0]");
+      }
+    }
   }
 
   // Preserve source output layout even when the cloned iteration range is empty
@@ -2554,6 +2562,14 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         merged->loaded_parameter_ += '\n';
       }
       merged->loaded_parameter_ += want + "\n";
+    }
+    if (!any_linear_kept) {
+      // valid only together with linear_tree
+      const std::string split_gain = "[linear_split_gain: 1]";
+      const size_t split_gain_pos = merged->loaded_parameter_.find(split_gain);
+      if (split_gain_pos != std::string::npos) {
+        merged->loaded_parameter_.replace(split_gain_pos, split_gain.size(), "[linear_split_gain: 0]");
+      }
     }
   }
 

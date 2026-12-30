@@ -11330,7 +11330,7 @@ class Booster:
         new_params.update(dataset_params or {})
         # refit grows no trees that could stop; dropped before the Dataset checks it against the other parameters
         new_params.pop("oob_early_stopping_window", None)
-        if not new_params["linear_tree"]:
+        if not out_is_linear.value:
             # a linear_split_gain model without any split has no linear leaves
             new_params.pop("linear_split_gain", None)
 
