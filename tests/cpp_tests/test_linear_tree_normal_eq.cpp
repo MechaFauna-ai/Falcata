@@ -45,10 +45,11 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
                               const Falcata::score_t* gradients,
                               const Falcata::score_t* hessians,
                               double linear_lambda,
-                              bool is_refit,
+                              const Falcata::Tree* old_tree,
                               double decay_rate,
                               bool deterministic,
                               int num_threads) {
+  const bool is_refit = old_tree != nullptr;
   tree->SetIsLinear(true);
   const int num_leaves = tree->num_leaves();
   const int num_data = dataset->num_data();
@@ -152,13 +153,14 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
   }
   const double tree_mean_h = (cnt_all > 0) ? (sum_h_all / static_cast<double>(cnt_all)) : 0.0;
 
+  const bool plain_leaves_constant = Falcata::LinearLeafSolver::PlainLeavesKeepConstant(old_tree);
   for (int l = 0; l < num_leaves; ++l) {
     const int nf = static_cast<int>(leaf_features[l].size());
     const int total_nz = leaf_nz[l];
-    if (total_nz < nf + 1) {
+    if (Falcata::LinearLeafSolver::KeepsConstant(nf, total_nz, 1, old_tree, l, plain_leaves_constant)) {
       if (is_refit) {
-        Falcata::LinearLeafSolver::StoreRefitConstant(
-            tree, l, leaf_features[l], dataset, decay_rate, tree->shrinkage());
+        Falcata::LinearLeafSolver::StoreRefitConstant(tree, *old_tree, l, leaf_features[l], leaf_old_coeff_idx[l],
+                                                       dataset, decay_rate);
       } else {
         tree->SetLeafConst(l, tree->LeafOutput(l));
       }
@@ -170,6 +172,7 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
     solve_opts.leaf_count = total_nz;
     solve_opts.tree_mean_h = tree_mean_h;
     solve_opts.max_delta_step = 0.0;
+    solve_opts.old_tree = old_tree;
     Falcata::LinearLeafSolver::SolveAndStore(
         tree, l, nf, leaf_xthx[l].data(), leaf_xtg[l].data(),
         leaf_features[l], dataset, linear_lambda,
@@ -288,17 +291,18 @@ TEST(LinearTreeNormalEq, ParallelReductionAndStackOverflowScratchBitIdentical) {
         learner.SetLeafMapForTest(leaf_map, num_leaves);
 
         // Pass 1: HAS_NAN = true
-        learner.CalculateLinear<true>(actual_tree.get(), false, grads.data(), hess.data(), false);
+        learner.CalculateLinear<true>(actual_tree.get(), nullptr, grads.data(), hess.data(), false);
         ReferenceCalculateLinear<true>(
             ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-            config.linear_lambda, false, config.refit_decay_rate, deterministic, num_threads);
+            config.linear_lambda, nullptr, config.refit_decay_rate, deterministic, num_threads);
         AssertTreesBitIdentical(*actual_tree, *ref_tree);
 
-        // Pass 2: is_refit = true on the fitted tree
-        learner.CalculateLinear<true>(actual_tree.get(), true, grads.data(), hess.data(), false);
+        // Pass 2: refit of the fitted tree
+        const Falcata::Tree old_tree(*actual_tree);
+        learner.CalculateLinear<true>(actual_tree.get(), &old_tree, grads.data(), hess.data(), false);
         ReferenceCalculateLinear<true>(
             ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-            config.linear_lambda, true, config.refit_decay_rate, deterministic, num_threads);
+            config.linear_lambda, &old_tree, config.refit_decay_rate, deterministic, num_threads);
         AssertTreesBitIdentical(*actual_tree, *ref_tree);
       }
     }
@@ -351,9 +355,9 @@ TEST(LinearTreeNormalEq, NoNanMultiThreadMatchesReference) {
   }
   learner.SetLeafMapForTest(leaf_map, num_leaves);
 
-  learner.CalculateLinear<false>(actual_tree.get(), false, grads.data(), hess.data(), false);
+  learner.CalculateLinear<false>(actual_tree.get(), nullptr, grads.data(), hess.data(), false);
   ReferenceCalculateLinear<false>(
       ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-      config.linear_lambda, false, config.refit_decay_rate, false, 4);
+      config.linear_lambda, nullptr, config.refit_decay_rate, false, 4);
   AssertTreesBitIdentical(*actual_tree, *ref_tree);
 }

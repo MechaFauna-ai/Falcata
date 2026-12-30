@@ -2443,7 +2443,7 @@ void MetalAdvancedModes::InitLinearTree(const Dataset* train_data) {
 void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
                                          const Dataset* train_data,
                                          const Config* config,
-                                         bool is_refit,
+                                         const Tree* old_tree,
                                          const score_t* gradients,
                                          const score_t* hessians,
                                          bool is_first_tree,
@@ -2451,6 +2451,7 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
                                          const std::vector<data_size_t>& leaf_begin,
                                          const std::vector<data_size_t>& leaf_count,
                                          bool is_constant_hessian) const {
+  const bool is_refit = old_tree != nullptr;
   if (!impl_->linear_initialized) {
     const_cast<MetalAdvancedModes*>(this)->InitLinearTree(train_data);
   }
@@ -2600,8 +2601,9 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
   const double* const feature_scales_ptr =
       impl_->linear_feature_scales.empty() ? nullptr : impl_->linear_feature_scales.data();
   const int num_feature_scales = static_cast<int>(impl_->linear_feature_scales.size());
+  const int min_rows = config->min_data_in_leaf;
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree);
 
-  const int min_data_in_leaf = is_refit ? 0 : config->min_data_in_leaf;
   {
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_leaves > 1 && nthreads > 1)
@@ -2609,10 +2611,12 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
       OMP_LOOP_EX_BEGIN();
       const int num_feat = static_cast<int>(leaf_features[static_cast<size_t>(leaf_num)].size());
       const int total_nonzero = leaf_nonzero[static_cast<size_t>(leaf_num)];
-      if (total_nonzero < std::max(num_feat + 1, min_data_in_leaf)) {
+      if (LinearLeafSolver::KeepsConstant(num_feat, total_nonzero, min_rows, old_tree, leaf_num,
+                                          plain_leaves_constant)) {
         if (is_refit) {
           LinearLeafSolver::StoreRefitConstant(
-              tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)], train_data, decay_rate, shrinkage);
+              tree, *old_tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)],
+              leaf_old_coeff_idx[static_cast<size_t>(leaf_num)], train_data, decay_rate);
         } else {
           tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
         }
@@ -2627,6 +2631,7 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
         solve_opts.learning_rate = learning_rate;
         solve_opts.feature_scales = feature_scales_ptr;
         solve_opts.num_feature_scales = num_feature_scales;
+        solve_opts.old_tree = old_tree;
         LinearLeafSolver::SolveAndStore(
             tree, leaf_num, num_feat,
             leaf_xthx[static_cast<size_t>(leaf_num)].data(),

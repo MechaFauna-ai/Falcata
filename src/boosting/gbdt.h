@@ -1953,6 +1953,32 @@ class GBDT : public GBDTBase {
    */
   std::vector<double> KeptMeansOfLaterTrees(const std::vector<uint8_t>& rebuild_first_tree, int begin_iteration,
                                             int end_iteration, bool of_member) const;
+  /*!
+   * \brief How refit rebuilds the first tree of an output: 0 as any other tree; 1 the tree holds the starting score and
+   *        has unit shrinkage (Tree::AddBias), so its step needs the learning rate; 2 it holds the starting score times a
+   *        weight and keeps its shrinkage; kConstantFirstTree the tree has no split and training, which did not start from the
+   *        average, set it to the average after the gradients of the round
+   *
+   * \param tree_id Output of the tree
+   * \param averages Whether training started from the label average
+   * \param has_init_score Whether the refit starts from given scores instead, or from an offset
+   * \param init_score Set to the score that the refit starts from
+   */
+  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score, bool is_dart,
+                           double* init_score) const;
+  static constexpr uint8_t kConstantFirstTree = 3;
+
+  /*! \brief Learning rate of the first iteration. shrinkage_rate_ of DART is that of its last one, which dropped trees */
+  double FirstTreeLearningRate() const {
+    return config_->boosting == std::string("dart")
+               ? BatchedShrinkage(config_->learning_rate, config_->trees_per_gradient) : TreeShrinkage();
+  }
+
+  /*! \brief Finish the refit of such a first tree: the learner blended decay * old + (1 - decay) * step, training built
+   *         init_score + shrinkage * step */
+  static void RebuildFirstRefitTree(const Tree& old_tree, Tree* new_tree, double init_score, double decay,
+                                    double shrinkage);
+
   /*! \brief What to add to the scores of its output together with the refitted tree model_index */
   double KeptMeanChange(const std::vector<double>& kept_means, int model_index, bool is_first_iteration) const;
   /*! \brief Called before the trees are refitted, once the arguments are checked. */

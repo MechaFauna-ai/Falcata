@@ -4462,7 +4462,7 @@ def test_linear_trees(tmp_path, rng_fixed_seed):
     est2 = est.refit(x, label=y)
     p1 = est.predict(x)
     p2 = est2.predict(x)
-    assert np.mean(np.abs(p1 - p2)) < 2
+    assert np.mean(np.abs(p1 - p2)) < 0.1
 
     # test refit with save and load
     temp_model = str(tmp_path / "temp_model.txt")
@@ -4471,11 +4471,11 @@ def test_linear_trees(tmp_path, rng_fixed_seed):
     est2 = est2.refit(x, label=y)
     p1 = est.predict(x)
     p2 = est2.predict(x)
-    assert np.mean(np.abs(p1 - p2)) < 2
+    assert np.mean(np.abs(p1 - p2)) < 0.1
     # test refit: different results training on different data
     est3 = est.refit(x[:100, :], label=y[:100])
     p3 = est3.predict(x)
-    assert np.mean(np.abs(p2 - p1)) > np.abs(np.max(p3 - p1))
+    assert np.mean(np.abs(p3 - p1)) > 10 * np.mean(np.abs(p2 - p1))
     # test when num_leaves - 1 < num_features and when num_leaves - 1 > num_features
     X_train, _, y_train, _ = train_test_split(*load_breast_cancer(return_X_y=True), test_size=0.1, random_state=2)
     params = {"linear_tree": True, "verbose": -1, "metric": "mse", "seed": 0}

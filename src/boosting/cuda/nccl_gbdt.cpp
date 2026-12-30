@@ -679,7 +679,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
 
   const int num_iterations = static_cast<int>(this->models_.size() / static_cast<size_t>(this->num_tree_per_iteration_));
   const double d_decay = this->config_->refit_decay_rate;
-  const double shrinkage = this->TreeShrinkage();
+  const double shrinkage = this->FirstTreeLearningRate();
   const bool fp = feature_parallel_;
   const bool use_merged_refit = this->CanRefitMergedMembers() && d_decay < 1.0;
   std::vector<double> init_scores(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
@@ -687,24 +687,14 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
   const bool has_init_score = !ignore_dataset_init_score && (this->train_data_->metadata().init_score() != nullptr);
   const bool is_gbdt_or_dart_refit =
       (this->config_->boosting == std::string("gbdt") || this->config_->boosting == std::string("dart"));
-  if (!use_merged_refit && num_iterations > 0 && !this->linear_tree_ &&
-      is_gbdt_or_dart_refit &&
-      this->objective_function_ != nullptr && !has_init_score &&
-      (this->config_->boost_from_average || this->train_data_->num_features() == 0)) {
-    const bool is_dart = (this->config_->boosting == std::string("dart"));
+  if (!use_merged_refit && num_iterations > 0 && is_gbdt_or_dart_refit && this->objective_function_ != nullptr) {
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
-      const bool has_unit_shrinkage =
-          (std::fabs(this->models_[static_cast<size_t>(tree_id)]->shrinkage() - 1.0) <= kEpsilon);
-      if (is_dart && !has_unit_shrinkage) {
-        continue;
-      }
-      init_scores[static_cast<size_t>(tree_id)] = this->objective_function_->BoostFromScore(tree_id);
-      if (!has_unit_shrinkage && init_scores[static_cast<size_t>(tree_id)] == 0.0) {
-        continue;
-      }
-      rebuild_first_tree[static_cast<size_t>(tree_id)] = has_unit_shrinkage ? 1 : 2;
+      rebuild_first_tree[static_cast<size_t>(tree_id)] = this->FirstTreeRebuild(
+          *this->models_[static_cast<size_t>(tree_id)], tree_id, this->config_->boost_from_average, has_init_score,
+          this->config_->boosting == std::string("dart"),
+          &init_scores[static_cast<size_t>(tree_id)]);
       const double isc = init_scores[static_cast<size_t>(tree_id)];
-      if (isc != 0.0) {
+      if (isc != 0.0 && rebuild_first_tree[static_cast<size_t>(tree_id)] != GBDT::kConstantFirstTree) {
         nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
             nccl_gbdt_components_,
             [isc, tree_id](NCCLGBDTComponent* thread_data) {
@@ -913,28 +903,16 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
       } else {
         std::vector<double> m_init_scores(static_cast<size_t>(this->num_tree_per_iteration_), 0.0);
         std::vector<uint8_t> m_rebuild_first(static_cast<size_t>(this->num_tree_per_iteration_), 0);
-        const bool member_can_rebuild =
-            (kind == GBDT::MergedMemberKind::kGBDT || kind == GBDT::MergedMemberKind::kDART ||
-             (kind == GBDT::MergedMemberKind::kGBDTNoAvg && this->train_data_->num_features() == 0)) &&
-            this->objective_function_ != nullptr && !has_init_score;
-        if (member_can_rebuild) {
+        if (this->objective_function_ != nullptr) {
           for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
-            const int first_idx = span_start * this->num_tree_per_iteration_ + tree_id;
-            if (this->models_[static_cast<size_t>(first_idx)]->is_linear()) {
-              continue;
-            }
-            const std::unique_ptr<Tree> first_unscaled = this->UnscaleMergedMemberTree(first_idx);
-            const bool has_unit_shrinkage = (std::fabs(first_unscaled->shrinkage() - 1.0) <= kEpsilon);
-            if (kind == GBDT::MergedMemberKind::kDART && !has_unit_shrinkage) {
-              continue;
-            }
-            const double isc = this->objective_function_->BoostFromScore(tree_id);
-            if (!has_unit_shrinkage && isc == 0.0) {
-              continue;
-            }
-            m_rebuild_first[static_cast<size_t>(tree_id)] = has_unit_shrinkage ? 1 : 2;
-            m_init_scores[static_cast<size_t>(tree_id)] = isc;
-            if (isc != 0.0) {
+            const std::unique_ptr<Tree> first_unscaled =
+                this->UnscaleMergedMemberTree(span_start * this->num_tree_per_iteration_ + tree_id);
+            m_rebuild_first[static_cast<size_t>(tree_id)] = this->FirstTreeRebuild(
+                *first_unscaled, tree_id, kind != GBDT::MergedMemberKind::kGBDTNoAvg, has_init_score,
+                kind == GBDT::MergedMemberKind::kDART,
+                &m_init_scores[static_cast<size_t>(tree_id)]);
+            const double isc = m_init_scores[static_cast<size_t>(tree_id)];
+            if (isc != 0.0 && m_rebuild_first[static_cast<size_t>(tree_id)] != GBDT::kConstantFirstTree) {
               nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
                   nccl_gbdt_components_,
                   [isc, tree_id](NCCLGBDTComponent* thread_data) {
@@ -972,26 +950,11 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                       thread_data->gradients() + offset,
                       thread_data->hessians() + offset);
                   if (rb != 0) {
-                    const bool has_step = old_tree->num_leaves() > 1;
-                    const bool rescale_step = (rb == 1);
-                    for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
-                      const double old_output = old_tree->LeafOutput(leaf);
-                      const double blended = new_tree->LeafOutput(leaf);
-                      double output;
-                      if (!has_step) {
-                        output = d_decay * old_output + (1.0 - d_decay) * isc;
-                      } else if (rescale_step) {
-                        output = m_shrink * blended + d_decay * (1.0 - m_shrink) * old_output +
-                                 (1.0 - d_decay) * isc;
-                      } else {
-                        output = blended + (1.0 - d_decay) * isc;
-                      }
-                      new_tree->SetLeafOutput(leaf, output);
-                    }
+                    GBDT::RebuildFirstRefitTree(*old_tree, new_tree, isc, d_decay, rb == 1 ? m_shrink : 1.0);
                     if (new_tree->is_cuda_tree()) {
                       static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
                     }
-                    if (isc != 0.0) {
+                    if (isc != 0.0 && rb != GBDT::kConstantFirstTree) {
                       thread_data->train_score_updater()->AddScore(-isc, tree_id);
                     }
                   }
@@ -1074,25 +1037,12 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                 thread_data->gradients() + offset,
                 thread_data->hessians() + offset);
             if (rebuild_first != 0) {
-              const bool has_step = old_tree->num_leaves() > 1;
-              const bool rescale_step = (rebuild_first == 1);
-              for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
-                const double old_output = old_tree->LeafOutput(leaf);
-                const double blended = new_tree->LeafOutput(leaf);
-                double output;
-                if (!has_step) {
-                  output = d_decay * old_output + (1.0 - d_decay) * init_score;
-                } else if (rescale_step) {
-                  output = shrinkage * blended + d_decay * (1.0 - shrinkage) * old_output + (1.0 - d_decay) * init_score;
-                } else {
-                  output = blended + (1.0 - d_decay) * init_score;
-                }
-                new_tree->SetLeafOutput(leaf, output);
-              }
+              GBDT::RebuildFirstRefitTree(*old_tree, new_tree, init_score, d_decay,
+                                          rebuild_first == 1 ? shrinkage : 1.0);
               if (new_tree->is_cuda_tree()) {
                 static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
               }
-              if (init_score != 0.0) {
+              if (init_score != 0.0 && rebuild_first != GBDT::kConstantFirstTree) {
                 thread_data->train_score_updater()->AddScore(-init_score, tree_id);
               }
             }

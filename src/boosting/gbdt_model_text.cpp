@@ -1755,7 +1755,8 @@ bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
 
 double GBDT::MemberLearningRate() const {
   if (config_ != nullptr && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
-    return TreeShrinkage();
+    // DART's shrinkage_rate_ is that of its last iteration, lowered by the trees dropped there
+    return HasDartParameters() ? BatchedShrinkage(config_->learning_rate, config_->trees_per_gradient) : TreeShrinkage();
   }
   const std::string param_str = FormatLoadedParameter();
   auto parse_param = [&](const std::string& name, double* out) -> bool {
@@ -2420,7 +2421,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
                   cur_kind = member->HasBoostFromAverage() ? MergedMemberKind::kForest : MergedMemberKind::kForestNoAvg;
                   cur_member_lr = 0.0;
                 }
-              } else if (member->HasDartParameters()) {
+              } else if (member->HasDartParameters() && member->HasBoostFromAverage()) {
                 cur_kind = MergedMemberKind::kDART;
                 cur_member_lr = member->MemberLearningRate();
               } else {

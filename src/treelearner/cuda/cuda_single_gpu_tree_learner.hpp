@@ -742,8 +742,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void PrepareResetByLeafPred() const;
 
-  void RefitLinearCUDA(CUDATree* tree, const std::vector<int>& leaf_pred, const score_t* gradients,
-                       const score_t* hessians) const;
+  void RefitLinearCUDA(CUDATree* tree, const Tree& old_tree, const std::vector<int>& leaf_pred,
+                       const score_t* gradients, const score_t* hessians) const;
   // Leaf windows for the gram reduction in place of the data partition's: device row indices grouped by leaf,
   // and per leaf its first position and row count in them.
   struct LinearGramWindows {
