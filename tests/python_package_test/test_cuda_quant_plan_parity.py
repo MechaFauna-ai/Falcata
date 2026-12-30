@@ -16,9 +16,19 @@ from .utils import BuildInfo
 pytestmark = pytest.mark.skipif(not BuildInfo.has_cuda, reason="needs a CUDA build")
 
 
-# On 20000 multiclass rows the regular finder now and then gives a few other trees in an identical run while other
-# processes use the card, with or without this file's subject (finding f-2088), so it gets this many runs to agree.
-CLASSIC_RUNS = 3
+def _assert_same_200_trees(hybrid, classic):
+    """Compare two model strings tree by tree, and name the first differing trees and their first differing fields."""
+    hybrid, classic = (m.split("\nparameters:")[0].split("\nTree=")[1:] for m in (hybrid, classic))
+    assert len(hybrid) == len(classic) == 200
+    different = [i for i, (a, b) in enumerate(zip(hybrid, classic, strict=True)) if a != b]
+    first = {
+        i: next(
+            (a.split("=")[0] for a, b in zip(hybrid[i].split("\n"), classic[i].split("\n"), strict=False) if a != b),
+            "length",
+        )
+        for i in different[:5]
+    }
+    assert not different, f"{len(different)} of 200 trees differ, first tree and field: {first}"
 
 
 @pytest.mark.parametrize(
@@ -29,7 +39,7 @@ def test_multiclass_trees_do_not_depend_on_the_plan(quant):
     X = rng.standard_normal((20000, 12)).astype(np.float32)
     y = np.argmax(X[:, :5] + rng.gumbel(size=(len(X), 5)), axis=1)
 
-    def trees_of(plan):
+    def model_of(plan):
         params = {
             "objective": "multiclass",
             "num_class": 5,
@@ -43,17 +53,9 @@ def test_multiclass_trees_do_not_depend_on_the_plan(quant):
             "verbosity": -1,
             **quant,
         }
-        model = flc.train(params, flc.Dataset(X, y, params=params), 40).model_to_string()
-        return model.split("\nparameters:")[0].split("\nTree=")[1:]
+        return flc.train(params, flc.Dataset(X, y, params=params), 40).model_to_string()
 
-    expected = trees_of("auto")
-    assert len(expected) == 200
-    for _ in range(CLASSIC_RUNS):
-        trees = trees_of("auto,hybrid:off")
-        different = [i for i, (a, b) in enumerate(zip(expected, trees, strict=True)) if a != b]
-        if not different:
-            break
-    assert not different, f"{len(different)} of 200 trees differ, first {different[:5]}"
+    _assert_same_200_trees(model_of("auto"), model_of("auto,hybrid:off"))
 
 
 @pytest.mark.parametrize("weight_scale", [1, 5])
@@ -122,11 +124,10 @@ def test_weights_cleared_after_a_weighted_tree_no_longer_count_as_weights():
         data.set_weight(None)
         for _ in range(39):
             booster.update()
-        return booster.model_to_string().split("\nparameters:")[0]
+        return booster.model_to_string()
 
     # Once the weights are gone the plans must agree again, which needs the regular finder to leave integer quanta.
-    expected = model_of("auto")
-    assert any(model_of("auto,hybrid:off") == expected for _ in range(CLASSIC_RUNS))
+    _assert_same_200_trees(model_of("auto"), model_of("auto,hybrid:off"))
 
 
 def test_weights_set_between_updates_reach_concurrently_trained_classes():
