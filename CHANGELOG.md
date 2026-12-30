@@ -538,11 +538,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   robust-scale histograms, multi-GPU quantized scaling, `honest=true,
   deterministic=true` ordered leaf reduction, and `boost_from_average=false`
   constant-first-tree bias changed (#957). Of 148 committed CUDA golden MD5
-  fingerprints (152 lattice cells total; 4 metric-only), 130 are unchanged. Of
-  the other 18, 15 are models that changed (10 quantized with categorical
-  features or `path_smooth`, #1379; 2 with GOSS, #1145; 1 with forced splits,
-  #1167; 2 above 256 bins with missing values, #972), and 3 predict the same
-  (`route/r14a-sparse`, #926; 2 stored in level-wise order, #972).
+  fingerprints (152 lattice cells total; 4 metric-only), 108 are unchanged. The
+  release notes list the other 40 by cause.
   Non-quantized CUDA training above 256 bins with missing
   values can choose another split among equal-gain ones (threshold, missing
   direction, occasionally the feature) and so predict unseen rows differently; depth-limited non-quantized
