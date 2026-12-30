@@ -606,6 +606,16 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
   // would produce. (Passing num_iteration = 0 instead would embed the WHOLE
   // model -- <= 0 is "to the end", not "none".)
   std::string meta = SaveModelToString(total_iteration, 0, feature_importance_type);
+  if (objective_function_ != nullptr) {
+    // The text may name an objective that stock LightGBM refuses. LightGBM cannot read this format, and earlier Falcata
+    // versions can, so the metadata keeps the objective's own string.
+    const std::string key = "\nobjective=";
+    const size_t pos = meta.find(key);
+    if (pos != std::string::npos) {
+      const size_t start = pos + key.size();
+      meta.replace(start, meta.find('\n', start) - start, objective_function_->ToString());
+    }
+  }
   if (start_model > 0) {
     const std::string iv_key = "\npgbm_init_var=";
     const size_t pos = meta.find(iv_key);

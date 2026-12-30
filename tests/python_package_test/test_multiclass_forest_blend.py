@@ -420,7 +420,7 @@ def test_saved_models_keep_the_formula_they_were_saved_with():
     # what DiverseEnsemble made of forests before 1.5.0: weights and intercepts of a softmax, but normalized
     old = flc.merge_boosters(forests, weights=[4.0, 2.0], class_intercepts=[0.1, -0.2, 0.1])
     text = old.model_to_string()
-    assert "objective=multiclass num_class:3 class_share\n" in text
+    assert "objective=multiclass_class_share num_class:3 class_share\n" in text
     loaded = flc.Booster(model_str=text)
     np.testing.assert_allclose(loaded.predict(X), _normalize(loaded.predict(X, raw_score=True)), rtol=1e-9)
     np.testing.assert_allclose(loaded.predict(X), old.predict(X), rtol=1e-9)

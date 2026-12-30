@@ -71,7 +71,7 @@ TEST(CliRFMulticlass, RejectsIncompatibleInputModelContinuation) {
     std::stringstream ss;
     ss << in.rdbuf();
     std::string text = ss.str();
-    const std::string needle = "objective=multiclass num_class:3 class_share";
+    const std::string needle = "objective=multiclass_class_share num_class:3 class_share";
     const size_t pos = text.find(needle);
     ASSERT_NE(pos, std::string::npos);
     text.replace(pos, needle.size(), "objective=multiclass num_class:3");
