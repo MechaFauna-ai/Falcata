@@ -1,0 +1,7 @@
+[codespell]
+# Match .typos.toml exclusions for frozen historical notes/audits, lockfiles, and binary fixtures.
+skip = .typos.toml,pixi.lock,*.falb,docs/blog/falcata-1.1/lineage-data.json,docs/blog/falcata-1.1/lineage-explorer.html,docs/release-notes/*-pr-audit.csv
+# Case-sensitive ignores for base64 notebook images, MSVC /Ot flag, Numerai URL, and C++ template/acronym tokens.
+ignore-regex = "image/png":\s*"[^"]+"|/Ot\b|\bdocs\.numer\.ai\b|\b(?:kInf|dOut|ElemT|UseFull|SATE|CNA)\b
+# Legitimate ML/math/code terms and legacy identifiers (keep aligned with .typos.toml).
+ignore-words-list = ans,coo,datas,disjointness,fpr,interprete,mape,re-use,re-used,re-uses,splitted,statics,te,thess,unparseable,wit

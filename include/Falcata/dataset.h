@@ -541,7 +541,7 @@ class Metadata {
   #endif  // USE_CUDA
 
  private:
-  /*! \brief Load wights from file */
+  /*! \brief Load weights from file */
   void LoadWeights();
   /*! \brief Load positions from file */
   void LoadPositions();
