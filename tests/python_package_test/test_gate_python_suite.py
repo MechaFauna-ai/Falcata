@@ -5,6 +5,7 @@ import collections
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -640,6 +641,56 @@ def test_record_times_parent_interval_and_ignores_report_duration(tmp_path, monk
 
     records = runner.read(record_path)
     assert runner.file_times(records, tmp_path.resolve()) == {"test_a.py": 3}
+
+
+def test_retry_group_thread_timeout_marks_completed_retry_incomplete(tmp_path):
+    pytest.importorskip("pytest_timeout")
+    shutil.copy(Path(__file__).resolve().parents[1] / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "test_a.py").write_text(
+        "import os\nimport time\n\nimport pytest\n\n\n"
+        "def test_retried_pass():\n"
+        "    if os.environ.get('PYTHON_SUITE_BESIDE'):\n"
+        "        pytest.skip('no room')\n"
+        "    time.sleep(1.7)\n"
+    )
+    (tmp_path / "test_b.py").write_text(
+        "import os\nimport time\n\nimport pytest\n\n\n"
+        "def test_retried_timeout():\n"
+        "    if os.environ.get('PYTHON_SUITE_BESIDE'):\n"
+        "        pytest.skip('no room')\n"
+        "    time.sleep(5)\n"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(_RUNNER),
+            "--processes",
+            "1",
+            ".",
+            "--",
+            "-q",
+            "--forked",
+            "--timeout=3",
+            "--timeout-method=thread",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    json_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times json: ")), None)
+    printed = json.loads(json_line.removeprefix("file times json: ")) if json_line else {}
+    assert "test_a.py" not in printed, output
+    assert "test_b.py" not in printed, output
+    inc_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times incomplete: ")), None)
+    assert inc_line is not None, output
+    assert json.loads(inc_line.removeprefix("file times incomplete: ")) == ["test_a.py", "test_b.py"], output
 
 
 def test_file_times_helper_merges_records_and_rounds(tmp_path):

@@ -174,7 +174,7 @@ def file_times(records, cwd):
     return {path: max(1, round(seconds)) for path, seconds in sorted(totals.items())}
 
 
-def incomplete_files(files, file_by_nodeid, ran, again, rerun, missing_nodes, groups, measured_files):
+def incomplete_files(file_by_nodeid, ran, again, rerun, missing_nodes, groups, cwd):
     """Files whose timing is incomplete because a test, retry, or group did not finish cleanly."""
     incomplete = set()
     for nodeid, path in file_by_nodeid.items():
@@ -183,9 +183,11 @@ def incomplete_files(files, file_by_nodeid, ran, again, rerun, missing_nodes, gr
     for g in groups:
         if not g.ended or g.process.returncode not in (0, 1, 5):
             incomplete.update(g.files)
-    for path in files:
-        if path not in measured_files:
-            incomplete.add(path)
+            continue
+        records = read(g.record)
+        recorded = {_display_path(r["file_seconds"], cwd) for r in records if "file_seconds" in r}
+        ran_files = {file_by_nodeid[r["ran"]] for r in records if "ran" in r and r["ran"] in file_by_nodeid}
+        incomplete.update(path for path in (set(g.files) | ran_files) if path not in recorded)
     return sorted(incomplete)
 
 
@@ -474,7 +476,7 @@ def main(argv):
         + ")"
     )
     measured = file_times(beside + retried, cwd)
-    incomplete = incomplete_files(files, file_by_nodeid, ran, again, rerun, missing_nodes, groups, measured)
+    incomplete = incomplete_files(file_by_nodeid, ran, again, rerun, missing_nodes, groups, cwd)
     for path in incomplete:
         measured.pop(path, None)
     if measured:
