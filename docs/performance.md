@@ -549,8 +549,9 @@ groups, 9.6 GB of 4-bit bins) took 5.6 s, with the GPU busy for 1.9 s of it (the
   `pin_bins:auto` (the default) page-locks the bins only when groups × rows ≤ 8 GB; larger ones are pageable and
   aligned to the kernel's transparent huge page. The store upload then reads pageable memory: about +0.35 s at the
   first `train()` on Numerai. `pin_bins:always` page-locks at every size, as before.
-  Huge pages are requested for these buffers only where the GPU shares the host's memory. On other GPUs the request
-  made every first touch compact memory once free memory was fragmented (Linux's default `defrag=madvise`).
+  Huge pages are requested for these buffers only on ARM, where a GPU that shares the host's memory can use them in
+  place. On x86 the request made every first touch compact memory once free memory was fragmented (Linux's default
+  `defrag=madvise`).
 - **A zero-filled buffer the GPU path never uses.** A 4-bit bin also allocated an odd-nibble buffer of its own size for
   the host binning path, and zero-filled it: another 9.6 GB of memset and page faults before the binner started. It is
   calloc'd now, so its zero pages arrive on first touch, and the GPU path touches none of them. The binary-file loader

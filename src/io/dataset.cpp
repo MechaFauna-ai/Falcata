@@ -1025,19 +1025,6 @@ inline bool ShouldPinHostBins(size_t num_groups, data_size_t num_data) {
           num_groups < 4 &&
           num_groups * static_cast<size_t>(num_data) <= kCUDAPerColumnMaxBytes);
 }
-
-// Whether pageable host bins should ask for huge pages: only for a GPU that shares the host's memory, where
-// CUDAColumnData can use huge-page columns in place. On any other GPU the request only costs: with Linux's default
-// defrag=madvise, every first touch stops to compact memory once free memory is fragmented, on all threads at once.
-// Decided once per Dataset for its own GPU, not in CHAllocator, whose threads may have another device selected.
-inline bool ShouldUseHugePageHostBins(bool pinned, const std::string& device_type, int gpu_device_id,
-                                      data_size_t num_data) {
-  constexpr size_t kMaxBinBytes = sizeof(uint32_t);
-  const size_t huge_page_bytes = HostHugePageBytes();
-  return !pinned && device_type == std::string("cuda") && huge_page_bytes > 0 &&
-         static_cast<size_t>(num_data) * kMaxBinBytes >= huge_page_bytes &&
-         GetCUDAHardware(gpu_device_id).shares_host_memory;
-}
 }  // namespace
 #endif  // USE_CUDA
 
@@ -1185,8 +1172,6 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   const int outer_num_threads = OMP_NUM_THREADS();
 #ifdef USE_CUDA
   const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
-  const bool huge_pages =
-      ShouldUseHugePageHostBins(should_pin, io_config.device_type, io_config.gpu_device_id, num_data_);
 #endif  // USE_CUDA
   OMP_INIT_EX();
   #pragma omp parallel num_threads(outer_num_threads)
@@ -1200,7 +1185,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
           group_is_multi_val[i] <= 0 && group_bin_mappers[i].size() > 1;
       // Temporary per-subfeature EFB staging bins are discarded in FinishLoad,
       // so skip cudaHostAlloc pinning for them and allow SparseBin storage.
-      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin && !stage_now, huge_pages);
+      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin && !stage_now);
 #endif  // USE_CUDA
       feature_groups_[i].reset(new FeatureGroup(
           static_cast<int>(group_bin_mappers[i].size()), group_is_multi_val[i],
@@ -1805,12 +1790,10 @@ void Dataset::FinishLoad() {
 #ifdef USE_CUDA
       const bool should_pin_verify =
           ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
-      const bool huge_pages_verify =
-          ShouldUseHugePageHostBins(should_pin_verify, device_type_, gpu_device_id_, num_data_);
 #endif  // USE_CUDA
       if (num_staged == 1) {
 #ifdef USE_CUDA
-        FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify, huge_pages_verify);
+        FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
 #endif  // USE_CUDA
         const int g = staged_groups[0];
         auto& res = staged_results[static_cast<size_t>(g)];
@@ -1822,7 +1805,7 @@ void Dataset::FinishLoad() {
         #pragma omp parallel num_threads(verify_threads)
         {
 #ifdef USE_CUDA
-          FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify, huge_pages_verify);
+          FLC_config_::ScopedPinHostAllocs pin_guard(should_pin_verify);
 #endif  // USE_CUDA
           #pragma omp for schedule(dynamic)
           for (int idx = 0; idx < num_staged; ++idx) {
@@ -2499,7 +2482,6 @@ void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
       }
     }
     const bool should_pin = ShouldPinHostBins(old_count, target_rows);
-    const bool huge_pages = ShouldUseHugePageHostBins(should_pin, device_type_, gpu_device_id_, target_rows);
     const bool use_parallel_alloc =
         !(FLC_config_::current_device == lgbm_device_cuda && should_pin);
     const int outer_num_threads = OMP_NUM_THREADS();
@@ -2507,7 +2489,7 @@ void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
     OMP_INIT_EX();
 #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
     {
-      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin, huge_pages);
+      FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #pragma omp for schedule(static)
       for (int g = 0; g < static_cast<int>(old_count); ++g) {
         OMP_LOOP_EX_BEGIN();
@@ -2568,8 +2550,6 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   [[maybe_unused]] bool use_parallel_alloc = true;
 #ifdef USE_CUDA
   const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_groups_), num_data_);
-  const bool huge_pages =
-      ShouldUseHugePageHostBins(should_pin, dataset->device_type_, dataset->gpu_device_id_, num_data_);
   // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
   if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
     use_parallel_alloc = false;
@@ -2579,7 +2559,7 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
   {
 #ifdef USE_CUDA
-    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin, huge_pages);
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #endif  // USE_CUDA
     #pragma omp for schedule(dynamic)
     for (int i = 0; i < num_groups_; ++i) {
@@ -2647,8 +2627,6 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense, int zerocopy
   [[maybe_unused]] bool use_parallel_alloc = true;
 #ifdef USE_CUDA
   const bool should_pin = ShouldPinHostBins(static_cast<size_t>(num_features_), num_data_);
-  const bool huge_pages =
-      ShouldUseHugePageHostBins(should_pin, dataset->device_type_, dataset->gpu_device_id_, num_data_);
   // cudaHostAlloc serializes inside the CUDA driver; avoid thread contention when pinning.
   if (FLC_config_::current_device == lgbm_device_cuda && should_pin) {
     use_parallel_alloc = false;
@@ -2659,7 +2637,7 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense, int zerocopy
   #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
   {
 #ifdef USE_CUDA
-    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin, huge_pages);
+    FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #endif  // USE_CUDA
     #pragma omp for schedule(dynamic)
     for (int i = 0; i < num_features_; ++i) {

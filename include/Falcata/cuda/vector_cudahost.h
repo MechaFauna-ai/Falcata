@@ -55,29 +55,20 @@ class FLC_config_ {
     return ov >= 0 ? (ov != 0) : pin_host_allocs;
   }
 
-  // Whether CHAllocator asks the kernel for huge pages behind the calling thread's large pageable buffers: only
-  // inside a ScopedPinHostAllocs that says so (ShouldUseHugePageHostBins), never by default.
-  static inline bool HugePageHostAllocs() {
-    return huge_page_host_allocs();
-  }
-
   class ScopedPinHostAllocs {
    public:
-    explicit ScopedPinHostAllocs(bool pin, bool huge_pages = false)
-        : prev_(pin_host_allocs_override()), prev_huge_pages_(huge_page_host_allocs()) {
+    explicit ScopedPinHostAllocs(bool pin)
+        : prev_(pin_host_allocs_override()) {
       pin_host_allocs_override() = pin ? 1 : 0;
-      huge_page_host_allocs() = huge_pages;
     }
     ~ScopedPinHostAllocs() {
       pin_host_allocs_override() = prev_;
-      huge_page_host_allocs() = prev_huge_pages_;
     }
     ScopedPinHostAllocs(const ScopedPinHostAllocs&) = delete;
     ScopedPinHostAllocs& operator=(const ScopedPinHostAllocs&) = delete;
 
    private:
     int8_t prev_;
-    bool prev_huge_pages_;
   };
 
  private:
@@ -85,18 +76,13 @@ class FLC_config_ {
     static thread_local int8_t override_val = -1;
     return override_val;
   }
-  static inline bool& huge_page_host_allocs() {
-    static thread_local bool huge_pages = false;
-    return huge_pages;
-  }
 };
 
 
 /*!
  * \brief The kernel's transparent huge page size (Linux: hpage_pmd_size, read
- * once; 2 MB on x86-64), or 0 where there is none. Alignment of the large
- * pageable host bin buffers, and their madvise granularity where the GPU
- * shares the host's memory.
+ * once; 2 MB on x86-64), or 0 where there is none. Alignment and madvise
+ * granularity of the large pageable host bin buffers.
  */
 inline size_t HostHugePageBytes() {
   static const size_t bytes = []() -> size_t {
@@ -140,10 +126,13 @@ struct CHAllocator {
         }
       } else if (FLC_config_::current_device == lgbm_device_cuda && HostHugePageBytes() > 0 &&
                  n*sizeof(T) >= HostHugePageBytes()) {
-        // pageable bins of a large matrix: huge-page aligned, and backed by huge pages if the caller asked for them
+        // pageable bins of a large matrix: huge-page aligned. ARM also asks the kernel to back them with huge pages,
+        // which CUDAColumnData uses in place on GPUs that share the host's memory (Jetson). x86 has no such GPU, and
+        // there the request made construction slower: with Linux's default defrag=madvise, every first touch stops
+        // to compact memory once free memory is fragmented, on all threads at once.
         ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), HostHugePageBytes()));
-        #if defined(__linux__)
-          if (ptr != NULL && FLC_config_::HugePageHostAllocs()) {
+        #if defined(__linux__) && defined(__aarch64__)
+          if (ptr != NULL) {
             madvise(ptr, n*sizeof(T), MADV_HUGEPAGE);  // a hint: its result does not matter
           }
         #endif
