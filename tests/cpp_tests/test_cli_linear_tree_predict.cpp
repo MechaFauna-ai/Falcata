@@ -63,5 +63,6 @@ TEST(CliLinearTree, PredictsWithSettingsThatTrainingRefuses) {
   EXPECT_EQ(ReadFile(clean), ReadFile(reused));
 
   EXPECT_ANY_THROW(RunCli({"task=refit", "data=" + data, "input_model=" + model, "objective=quantile", "verbose=-1",
-                           "output_model=" + dir + "cli_linear_refit.txt"}));
+                           "output_model=" + dir + "cli_linear_refit.txt",
+                           "output_result=" + dir + "cli_linear_refit_leaves.tsv"}));
 }
