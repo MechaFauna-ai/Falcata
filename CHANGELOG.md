@@ -26,6 +26,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from run to run; `deterministic=true` prevents it.
 - Fixed: CUDA training kept a histogram per leaf in host memory that nothing read, which took gigabytes on data with
   many features and leaves. They are no longer allocated.
+- Fixed: `Booster.update(train_set=...)` with data built without `reference=` could crash (a numeric column in one
+  dataset and categorical in the other) or take data that uses other columns; both are now refused with "different bin
+  mappers", as for validation data. On CPU, data it rightly takes whose columns have another most frequent bin could
+  overflow memory or silently train a different model.
 - Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
   `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
   The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or

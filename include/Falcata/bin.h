@@ -100,6 +100,10 @@ class BinMapper {
     if (missing_type_ != other.missing_type_) {
       return false;
     }
+    // each kind fills only its own table below
+    if (bin_type_ != other.bin_type_) {
+      return false;
+    }
     if (bin_type_ == BinType::NumericalBin) {
       for (int i = 0; i < num_bin_; ++i) {
         if (bin_upper_bound_[i] != other.bin_upper_bound_[i]) {
