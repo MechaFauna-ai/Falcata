@@ -199,6 +199,11 @@ bool HasSplit(const std::vector<std::unique_ptr<Tree>>& trees) {
                      [](const std::unique_ptr<Tree>& tree) { return tree->num_leaves() > 1; });
 }
 
+/*! \brief The caller's index of member `k` of a trainer that holds a shard of the members. */
+int OriginalMemberId(const std::vector<int>* shard_orig_member_ids, const int k) {
+  return shard_orig_member_ids == nullptr ? k : (*shard_orig_member_ids)[static_cast<size_t>(k)];
+}
+
 void WarnSplitlessMember(const int member) {
   Log::Warning("Ensemble member %d has no split. Fixed-point quantized training (quant_mode=fixedpoint, also "
                "chosen by deterministic=true) charges every split a safety term, which under very unequal class "
@@ -3951,10 +3956,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       // Reserve 15% of the wall-clock budget for Phase 2 oblivious members when both Phase 1 and Phase 2 exist.
       const bool reserve_phase2 = has_deadline && !oblivious_members.empty() &&
                                   (static_cast<int>(oblivious_members.size()) < K);
+      // an external deadline can leave less than the full limit (a shard, a second training of members)
+      const double budget_sec =
+          std::min(clamped_limit_sec, std::chrono::duration<double>(train_deadline - t_deadline_start).count());
       const auto phase1_deadline =
           reserve_phase2
               ? (t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                        std::chrono::duration<double>(clamped_limit_sec * 0.85)))
+                                        std::chrono::duration<double>(budget_sec * 0.85)))
               : train_deadline;
       auto is_phase1_deadline_hit = [&]() -> bool {
         if (!has_deadline) return false;
@@ -4785,6 +4793,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   result.stats.train_ms =
       std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
   result.stats.time_limit_reached = time_limit_hit.load(std::memory_order_relaxed);
+  result.deadline = train_deadline;
   result.stats.peak_vram_mb = static_cast<double>(total_vram > min_free_vram ? total_vram - min_free_vram : 0) /
                               (1024.0 * 1024.0);
 
@@ -4935,7 +4944,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           FalcataPlan::FromConfig(m.config).ridge_retries > 0) {
         result.splitless_retry_members.push_back(k);
       } else {
-        WarnSplitlessMember(k);
+        WarnSplitlessMember(OriginalMemberId(shard_orig_member_ids, k));
       }
     }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
@@ -5272,6 +5281,7 @@ void TakeRetriedMember(EnsembleTrainResult* out, EnsembleTrainResult* retry, con
                        const bool owns_oof_fold, const EnsembleMemberSpec& spec, const uint8_t* fold_ids,
                        const data_size_t num_data) {
   out->models[k] = std::move(retry->models[j]);
+  out->member_has_split[k] = true;
   out->best_iterations[k] = retry->best_iterations[j];
   if (!out->valid_metrics.empty() && !retry->valid_metrics.empty()) {
     const size_t num_members = out->models.size();
@@ -5317,29 +5327,30 @@ EnsembleTrainResult TrainRetryingSplitless(
     const std::vector<int>* shard_orig_member_ids, const bool has_external_deadline,
     const std::chrono::steady_clock::time_point external_deadline) {
   const auto train = [&](const std::vector<EnsembleMemberSpec>& specs, const bool shared_sampling,
-                         const bool ridge_off, const double limit_sec) {
+                         const bool ridge_off, const bool external,
+                         const std::chrono::steady_clock::time_point deadline) {
     CUDAEnsembleTrainer trainer(in.train_data, in.base_params, specs, in.fold_ids, in.base_row_mult,
                                 shared_sampling, in.base_exempt_fold, in.is_multigpu_shard,
                                 in.force_constant_hessian, in.is_shared_gpu_shard, ridge_off);
     return trainer.Train(num_iterations, early_stopping_rounds, es_mode, return_oof, oof_raw_score,
-                         valid_metric_kind, num_oof_groups, need_valid_metrics, limit_sec,
-                         mean_es_barrier, barrier_max_iters, shard_orig_member_ids,
-                         has_external_deadline, external_deadline);
+                         valid_metric_kind, num_oof_groups, need_valid_metrics, time_limit_sec,
+                         mean_es_barrier, barrier_max_iters, shard_orig_member_ids, external, deadline);
   };
-  const auto start = DeadlineNow();
-  EnsembleTrainResult out = train(members, shared_feature_sampling, /*ridge_off=*/false, time_limit_sec);
+  EnsembleTrainResult out =
+      train(members, shared_feature_sampling, /*ridge_off=*/false, has_external_deadline, external_deadline);
   const std::vector<int> splitless = std::move(out.splitless_retry_members);
   if (splitless.empty()) {
     return out;
   }
-  // what is left of the time limit (a shard's deadline is absolute and passed on as it is)
-  double remaining_sec = time_limit_sec;
-  if (!has_external_deadline && time_limit_sec > 0.0) {
-    remaining_sec -= std::chrono::duration<double>(DeadlineNow() - start).count();
-  }
-  if (out.stats.time_limit_reached || (time_limit_sec > 0.0 && remaining_sec <= 0.0)) {
+  const auto warn = [&](const size_t k) {
+    WarnSplitlessMember(OriginalMemberId(shard_orig_member_ids, static_cast<int>(k)));
+  };
+  // the second training ends where the first one's time limit ends
+  const bool has_deadline = has_external_deadline || time_limit_sec > 0.0;
+  if (out.stats.time_limit_reached || (has_deadline && DeadlineNow() >= out.deadline)) {
+    out.stats.time_limit_reached = true;
     for (const int k : splitless) {
-      WarnSplitlessMember(k);
+      warn(static_cast<size_t>(k));
     }
     return out;
   }
@@ -5349,7 +5360,7 @@ EnsembleTrainResult TrainRetryingSplitless(
     specs.push_back(members[static_cast<size_t>(k)]);
   }
   EnsembleTrainResult retry =
-      train(specs, out.stats.shared_feature_sampling, /*ridge_off=*/true, remaining_sec);
+      train(specs, out.stats.shared_feature_sampling, /*ridge_off=*/true, has_deadline, out.deadline);
 
   // the OOF rows of a (group, fold) are those of its last member with trees
   std::vector<bool> owns_oof_fold(members.size(), false);
@@ -5364,7 +5375,7 @@ EnsembleTrainResult TrainRetryingSplitless(
     const size_t k = static_cast<size_t>(splitless[j]);
     if (!retry.member_has_split[j]) {
       if (retry.stats.time_limit_reached) {
-        WarnSplitlessMember(static_cast<int>(k));
+        warn(k);
       }
       continue;
     }
@@ -5782,6 +5793,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   merged.models.resize(static_cast<size_t>(K));
   merged.best_iterations.assign(static_cast<size_t>(K), 0);
   merged.member_train_priors.assign(static_cast<size_t>(K), 0.0);
+  merged.member_has_split.assign(static_cast<size_t>(K), false);
   merged.global_best_iteration = use_mean_barrier ? mean_barrier->best_iter() : shard_results[0].global_best_iteration;
 
   int max_completed_iters = 0;
@@ -5837,6 +5849,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
     merged.models[static_cast<size_t>(orig_k)] = std::move(sr.models[static_cast<size_t>(j)]);
     merged.best_iterations[static_cast<size_t>(orig_k)] = sr.best_iterations[static_cast<size_t>(j)];
     merged.member_train_priors[static_cast<size_t>(orig_k)] = sr.member_train_priors[static_cast<size_t>(j)];
+    merged.member_has_split[static_cast<size_t>(orig_k)] = sr.member_has_split[static_cast<size_t>(j)];
 
     if (!merged.valid_metrics.empty() && !sr.valid_metrics.empty() && shard_iters > 0) {
       double last_val = 0.0;

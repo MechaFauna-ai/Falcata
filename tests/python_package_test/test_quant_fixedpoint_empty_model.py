@@ -401,6 +401,24 @@ def test_multiclass_ensemble_member_without_a_split_warns(quant_mode, zero_signa
     assert log.count("has no split") == (2 if zero_signal and quant_mode == "fixedpoint" else 0)
 
 
+@cuda_only
+def test_multiclass_warning_names_the_member_of_a_shard(capfd):
+    """Each of 2 shards holds 1 member, its own member 0: the warning names the caller's member 1."""
+    X, y, _, _ = _data(100)
+    labels = y + (X[:, 2] > 0)
+    params = _params(
+        "cuda", objective="multiclass", num_class=3, quant_mode="fixedpoint", num_gpu=2, gpu_device_id_list="0,0"
+    )
+    members = {"members": [{}, {"min_gain_to_split": UNREACHABLE}]}
+    ensemble, log = _fit_ensemble(params, X, labels, members)
+    assert _splits(ensemble.boosters_[0]) > 0
+    assert _splits(ensemble.boosters_[1]) == 0
+    captured = capfd.readouterr()
+    log += captured.out + captured.err
+    assert "Ensemble member 1 has no split" in log
+    assert "Ensemble member 0 has no split" not in log
+
+
 def _trees(booster):
     """The model's trees as text, without the parameters (which name the cuda_plan)."""
     return booster.model_to_string().split("\nparameters:")[0]
