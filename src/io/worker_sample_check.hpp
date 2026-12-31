@@ -26,9 +26,10 @@ namespace Falcata {
  * The test is a rule of thumb for strong differences, not a significance test with a stated error
  * rate: a machine's distribution of a feature must differ from the average of the others by at
  * least kMinDistance and by more than a Kolmogorov-Smirnov-type margin that grows with the number
- * of features and machines and shrinks with the evidence the samples give. The margin is
- * approximate (the samples are summaries, with weights); the measured false alarm rates are in
- * benchmarks/worker_sample_check_rates.py.
+ * of features and machines and shrinks with the evidence the samples give; for values it also
+ * allows for the rounding of the summaries to quantiles. The margin is approximate (the samples
+ * are summaries, with weights); benchmarks/worker_sample_check_rates.py measures the false alarm
+ * rate.
  */
 namespace worker_sample {
 

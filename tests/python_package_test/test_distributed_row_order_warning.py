@@ -81,15 +81,23 @@ def test_the_orderings_of_the_issue(num_machines):
     assert ORDERS[0] == SHUFFLED
 
 
-def test_long_warnings_keep_whole_names_and_count_the_rest():
+def test_long_warnings_keep_whole_names_and_count_the_rest(tmp_path):
+    """Names from a text header, where the 48th byte of a name falls inside a two-byte character."""
     X, y = issue_data(np.random.default_rng(12), 6000)
     X = np.column_stack([X[:, 0] + k for k in range(12)])
-    names = [f"température_of_sensor_number_{k:02d}_in_the_hall" for k in range(12)]
-    warnings = _warnings_for(X, y, np.argsort(X[:, 0]), 2, feature_name=names)
+    names = ["a" * 47 + f"é_{k:02d}" for k in range(12)]
+    paths = []
+    for rank, rows in enumerate(split_rows(np.argsort(X[:, 0]), 2)):
+        path = tmp_path / f"part{rank}.csv"
+        header = ",".join(["y", *names])
+        np.savetxt(path, np.column_stack([y[rows], X[rows]]), delimiter=",", header=header, comments="", encoding="utf-8")
+        paths.append(str(path))
+    params = {**PARAMS, "header": True, "label_column": "name:y", "pre_partition": True}
+    warnings = _construct([0, 1], lambda rank: flc.Dataset(paths[rank], params=params))
     assert len(warnings) == 2
     named = _named(warnings[0])
     assert named
-    assert all(len(name) <= 48 for name in named.values())
+    assert set(named.values()) == {"a" * 47 + "..."}
     assert f"and {12 - len(named)} more." in warnings[0]
 
 
@@ -111,6 +119,38 @@ def test_shuffled_rows_never_warn(num_machines):
         y = rng.standard_normal(4000)
         warnings = _warnings_for(X, y, rng.permutation(4000), num_machines, feature_name="auto")
         assert warnings == [], f"seed {seed}"
+
+
+@pytest.mark.parametrize("columns", [list(range(20)), [6]])
+def test_the_rounding_of_the_summaries_alone_does_not_warn(columns):
+    """Shuffled rows whose 16 quantiles differ by 0.25 in column 6, while the samples differ by 0.20 only.
+
+    With 20 columns the margin over all of them also covers this; with that column alone only the allowance
+    for the rounding does.
+    """
+    rng = np.random.default_rng(19)
+    X = rng.uniform(1, 2, (384, 20))
+    X = X[rng.permutation(384)][:, columns]
+    y = np.arange(384) % 192
+    assert _warnings_for(X, y, np.arange(384), 2, feature_name="auto") == []
+
+
+@pytest.mark.parametrize(("more_stretches", "warns"), [(54, False), (68, True)])
+def test_missing_shares_of_samples_larger_than_a_summary(more_stretches, warns):
+    """3,840 rows per machine, of which 192 are drawn: one from each stretch of 20 rows.
+
+    Whole stretches are missing, so the drawn share is exact only if every stretch gives one draw. With 1,000
+    features the shares of 2 machines must differ by 0.29: 54/192 (0.28) stays below, 68/192 (0.35) is above.
+    """
+    rng = np.random.default_rng(13)
+    X = rng.standard_normal((2 * 3840, 1000))
+    X[: 48 * 20] = np.nan
+    X[3840 : 3840 + (48 + more_stretches) * 20] = np.nan
+    warnings = _warnings_for(X, rng.standard_normal(len(X)), np.arange(len(X)), 2, feature_name="auto")
+    assert len(warnings) == (2 if warns else 0)
+    if warns:
+        assert "samples of 1000 feature(s)" in warnings[0]
+        assert ", missing)" in warnings[0]
 
 
 def test_small_samples_do_not_warn():

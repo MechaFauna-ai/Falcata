@@ -71,8 +71,13 @@ void SelectRanks(double* values, int lo, int hi, const int* ranks, int begin, in
   }
 }
 
-// ln(2 / level) of one contrast, at the level kFamilyLevel shared by all features, machines and both tests.
-double LogInverseLevel(double num_tests) { return std::log(4.0 * num_tests / kFamilyLevel); }
+// A distribution is described by kLevels quantiles, which puts its distribution function off by at most half a
+// level; the distance between two such descriptions can exceed that of the samples by one level.
+constexpr double kRounding = 1.0 / kLevels;
+
+// ln(2 / level) of one contrast, at the level kFamilyLevel shared by all features, machines, both tests (values,
+// missing) and both tries of a test (see Judged).
+double LogInverseLevel(double num_tests) { return std::log(8.0 * num_tests / kFamilyLevel); }
 
 // Margin of one machine's share or distribution against the average of the others': the Kolmogorov-Smirnov bound
 // sqrt(ln(2 / level) * sum_of_squared_ranges / 2), the machine's own observations weighing 1 / effective and
@@ -87,11 +92,12 @@ struct Contrast {
   int who = 0;
 };
 
-// Per record: the machine, and what the contrast needs. Machines with too little evidence are left out; if the
-// remaining ones differ much in evidence and none stands out, the weakest half is left out and it is tried again.
+// Per record: the machine, and what the contrast needs. Machines with too little evidence are left out. If none of
+// the others stands out and some have less than half the strongest effective count, it is tried once more with
+// only those that have at least half of it.
 template <typename Judge>
 bool Judged(const std::vector<std::pair<int, const double*>>& machines, int effective_slot, double log_inverse_level,
-            Judge judge, SkewedFeature* out) {
+            double rounding, Judge judge, SkewedFeature* out) {
   std::vector<std::pair<int, const double*>> kept;
   double strongest = 0.0;
   for (const auto& m : machines) {
@@ -111,7 +117,7 @@ bool Judged(const std::vector<std::pair<int, const double*>>& machines, int effe
     }
     const Contrast contrast = judge(kept);
     const double margin = Margin(weakest, static_cast<int>(kept.size()) - 1, log_inverse_level);
-    if (contrast.distance >= kMinDistance && contrast.distance > margin) {
+    if (contrast.distance >= kMinDistance && contrast.distance > margin + rounding) {
       out->distance = contrast.distance;
       out->machine = kept[contrast.who].first;
       return true;
@@ -278,8 +284,8 @@ void FindSkewed(const double* gathered, int num_machines, int num_features, int 
     };
     SkewedFeature by_values{first_feature + i, 0.0, 0, false};
     SkewedFeature by_missing{first_feature + i, 0.0, 0, true};
-    const bool values_differ = Judged(valued, 2, log_inverse_level, judge_values, &by_values);
-    const bool missing_differs = Judged(sampled, 1, log_inverse_level, judge_missing, &by_missing);
+    const bool values_differ = Judged(valued, 2, log_inverse_level, kRounding, judge_values, &by_values);
+    const bool missing_differs = Judged(sampled, 1, log_inverse_level, 0.0, judge_missing, &by_missing);
     if (values_differ || missing_differs) {
       found[i] = values_differ && (!missing_differs || by_values.distance >= by_missing.distance) ? by_values
                                                                                                    : by_missing;
