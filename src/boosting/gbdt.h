@@ -2201,6 +2201,9 @@ class GBDT : public GBDTBase {
   std::vector<int8_t> monotone_constraints_;
   Json forced_splits_json_;
   bool linear_tree_;
+  /*! \brief Init chose the linear tree learner. It stays after a ResetConfig with linear_tree=false, and unlike
+   *         linear_tree_ it does not describe the trees of a loaded model. */
+  bool linear_tree_learner_ = false;
   std::unique_ptr<EmbeddedCatCTRPool> cat_ctr_pool_;
   std::unique_ptr<EmbeddedFeaturePool> feature_pool_;
   std::unique_ptr<EmbeddedObliquePool> oblique_pool_;

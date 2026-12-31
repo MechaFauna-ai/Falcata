@@ -900,6 +900,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   if (config_->linear_tree) {
     linear_tree_ = true;
   }
+  linear_tree_learner_ = config_->linear_tree;
   ResetNesterovState();
   oob_early_stopping_.set_bag_version(train_data_ != nullptr ? train_data_->field_version() : 0);
   ResetOOBEarlyStopping();
@@ -2609,7 +2610,7 @@ void GBDT::CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_func
 }
 
 void GBDT::CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const {
-  if (config_->linear_tree) {
+  if (linear_tree_learner_ || config_->linear_tree) {
     CheckObjectiveFitsLinearTrees(objective_function);
   }
 }
