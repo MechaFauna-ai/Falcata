@@ -807,7 +807,8 @@ struct SplitlessRun {
   int64_t clock_calls = 0;
 };
 
-SplitlessRun TrainSplitlessMember(DatasetHandle ds, const std::vector<uint8_t>& fold_ids, const std::string& plan) {
+SplitlessRun TrainSplitlessMember(DatasetHandle ds, const std::vector<uint8_t>& fold_ids, const std::string& plan,
+                                  const std::string& weight) {
   const char* ovs[1] = {"seed=1"};
   int policies[1] = {static_cast<int>(Falcata::RowMultPolicy::kFoldMask)};
   int m_fids[1] = {0};
@@ -817,8 +818,8 @@ SplitlessRun TrainSplitlessMember(DatasetHandle ds, const std::vector<uint8_t>& 
   int miters[1] = {-1};
   int oof_grps[1] = {0};
   const std::string params =
-      "objective=binary device_type=cuda quant_mode=fixedpoint scale_pos_weight=0.001 tree_growth=leaf_wise "
-      "num_leaves=15 learning_rate=0.05 min_data_in_leaf=5 verbose=-1 cuda_plan=" + plan;
+      "objective=binary device_type=cuda quant_mode=fixedpoint tree_growth=leaf_wise num_leaves=15 "
+      "learning_rate=0.05 min_data_in_leaf=5 verbose=-1 scale_pos_weight=" + weight + " cuda_plan=" + plan;
   SplitlessRun run;
   BoosterHandle booster[1] = {};
   EXPECT_EQ(FLC_EnsembleTrainCUDAEx3(
@@ -842,11 +843,34 @@ SplitlessRun TrainSplitlessMember(DatasetHandle ds, const std::vector<uint8_t>& 
   return run;
 }
 
+/*! \brief Small integer features and a noisy linear label: no feature separates the classes on its own. */
+SyntheticData MakeNoisyData(int32_t rows) {
+  SyntheticData d;
+  d.rows = rows;
+  d.cols = 5;
+  uint32_t state = 1;
+  const auto draw = [&state]() {
+    state = (state * 1103515245U + 12345U) % (1U << 31);
+    return static_cast<int>(state >> 16);
+  };
+  const int weight[5] = {3, -2, 1, -1, 2};
+  for (int32_t i = 0; i < rows; ++i) {
+    int total = 0;
+    for (int j = 0; j < 5; ++j) {
+      const int value = draw() % 13 - 6;
+      d.X.push_back(static_cast<float>(value));
+      total += weight[j] * value;
+    }
+    d.y_bin.push_back(total + draw() % 41 - 20 > 0 ? 1.0f : 0.0f);
+  }
+  return d;
+}
+
 TEST(TimeLimitClock, EnsembleCUDASplitlessRetryEndsAtTheFirstDeadline) {
   if (!HasUsableCUDADeviceForTest()) {
     GTEST_SKIP() << "No CUDA device available";
   }
-  const auto d = MakeSyntheticData(9600, 8);
+  const auto d = MakeNoisyData(9600);
   DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cuda verbose=-1");
   ASSERT_NE(ds, nullptr);
   std::vector<uint8_t> fold_ids(static_cast<size_t>(d.rows));
@@ -855,24 +879,32 @@ TEST(TimeLimitClock, EnsembleCUDASplitlessRetryEndsAtTheFirstDeadline) {
   }
   Falcata::testing::ScopedDeadlineClock guard(&StepClockNow);
 
-  // how often the first training alone reads the clock
-  ResetStepClock(1000000);
-  const SplitlessRun first = TrainSplitlessMember(ds, fold_ids, "auto,ridge_retries:0");
+  // a weight of the rare class at which the safety term stops every split, and a training without it splits
+  std::string weight;
+  SplitlessRun first;
+  for (const char* candidate : {"0.001", "0.0003", "0.0001", "0.00003", "0.00001"}) {
+    // how often the first training alone reads the clock
+    ResetStepClock(1000000);
+    first = TrainSplitlessMember(ds, fold_ids, "auto,ridge_retries:0", candidate);
+    ResetStepClock(1000000);
+    if (!first.has_split && TrainSplitlessMember(ds, fold_ids, "auto", candidate).has_split) {
+      weight = candidate;
+      break;
+    }
+  }
+  ASSERT_FALSE(weight.empty()) << "no weight leaves the first training without a split and the second with one";
   EXPECT_EQ(first.tl_hit, 0);
-  EXPECT_FALSE(first.has_split);
-  ResetStepClock(1000000);
-  EXPECT_TRUE(TrainSplitlessMember(ds, fold_ids, "auto").has_split);
 
   // the limit ends between the two trainings: no second one, and it is reported
   ResetStepClock(first.clock_calls - 1);
-  const SplitlessRun between = TrainSplitlessMember(ds, fold_ids, "auto");
+  const SplitlessRun between = TrainSplitlessMember(ds, fold_ids, "auto", weight);
   EXPECT_EQ(between.tl_hit, 1);
   EXPECT_FALSE(between.has_split);
   EXPECT_EQ(between.clock_calls, first.clock_calls + 1);
 
   // 9 of 10 s are gone when the second training starts: it ends at the first one's deadline after 1 round
   ResetStepClock(first.clock_calls, 9.0, first.clock_calls + 3, 10.5);
-  const SplitlessRun second = TrainSplitlessMember(ds, fold_ids, "auto");
+  const SplitlessRun second = TrainSplitlessMember(ds, fold_ids, "auto", weight);
   EXPECT_EQ(second.tl_hit, 1);
   EXPECT_TRUE(second.has_split);
   EXPECT_EQ(second.iterations, 1);
@@ -907,7 +939,7 @@ TEST(TimeLimitClock, EnsembleCUDAShardSecondTrainingKeepsThePhaseReserveInsideTh
   ResetStepClock(-1, 8.0, 3, 9.8);
   Falcata::testing::ScopedDeadlineClock guard(&StepClockNow);
   const Falcata::EnsembleTrainResult result = trainer.Train(
-      5, 0, Falcata::EnsembleEarlyStoppingMode::kNone, false, false, Falcata::EnsembleValidMetricKind::kL2, 1,
+      5, 0, Falcata::EnsembleEarlyStoppingMode::kNone, false, false, Falcata::EnsembleValidMetricKind::kBinaryLogloss, 1,
       false, 10.0, nullptr, 0, nullptr, /*has_external_deadline=*/true, g_clock.base + std::chrono::seconds{10});
   EXPECT_TRUE(result.stats.time_limit_reached);
   EXPECT_EQ(result.models[0]->NumberOfTotalModel(), 2);
