@@ -7342,6 +7342,9 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     EnsureRootIndicesMaterialized();
     EnsureObliviousIndicesMaterialized(tree->num_leaves());

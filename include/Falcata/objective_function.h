@@ -10,6 +10,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/meta.h>
 #include <Falcata/pointwise_loss.h>
+#include <Falcata/utils/log.h>
 
 #include <string>
 #include <functional>
@@ -376,6 +377,13 @@ class ObjectiveFunction {
 
   #endif  // USE_CUDA
 };
+
+/*! \brief Refuses an objective that renews leaf outputs, which linear leaves do not predict with (#1555) */
+inline void CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_function) {
+  if (objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
+    Log::Fatal("Cannot use %s objective when fitting linear trees.", objective_function->GetName());
+  }
+}
 
 }  // namespace Falcata
 

@@ -1856,6 +1856,9 @@ void SerialTreeLearner::RenewTreeOutputForClass(int class_id, Tree* tree, const 
                                                 std::function<double(const label_t*, int)> residual_getter,
                                                 data_size_t total_num_data, const data_size_t* bag_indices,
                                                 data_size_t bag_cnt, const double* /*train_score*/) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     CHECK_LE(tree->num_leaves(), data_partition_->num_leaves());
     const data_size_t* bag_mapper = nullptr;
@@ -4811,6 +4814,9 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree, const EraGradientPlanes* plane
 
 void SerialTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                                               const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (obj == nullptr || !obj->IsRenewTreeOutput() || tree->leaf_value_dim() <= 1) {
     return;
   }

@@ -3774,6 +3774,9 @@ void MetalVectorTreeLearner::AddPredictionToScore(const Tree* tree, double* out_
 
 void MetalVectorTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                                                    const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (last_tree_used_cpu_fallback_) {
     SerialTreeLearner::RenewTreeOutputVector(tree, obj, train_score);
     return;
