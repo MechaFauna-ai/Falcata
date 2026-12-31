@@ -81,8 +81,9 @@ class FLC_config_ {
 
 /*!
  * \brief The kernel's transparent huge page size (Linux: hpage_pmd_size, read
- * once; 2 MB on x86-64), or 0 where there is none. Alignment and madvise
- * granularity of the large pageable host bin buffers.
+ * once; 2 MB on x86-64), or 0 where there is none. Alignment of the large
+ * pageable host bin buffers, and their madvise granularity where the GPU
+ * shares the host's memory.
  */
 inline size_t HostHugePageBytes() {
   static const size_t bytes = []() -> size_t {
@@ -126,11 +127,13 @@ struct CHAllocator {
         }
       } else if (FLC_config_::current_device == lgbm_device_cuda && HostHugePageBytes() > 0 &&
                  n*sizeof(T) >= HostHugePageBytes()) {
-        // pageable bins of a large matrix: huge-page aligned, and the kernel may back
-        // them with huge pages (far fewer first-touch faults and TLB misses)
+        // pageable bins of a large matrix: huge-page aligned. Huge pages are only asked for where the GPU reads
+        // these bins in place (CUDAColumnData aliases them). Elsewhere the request costs far more than the page
+        // faults it saves once free memory is fragmented: with the kernel's default defrag=madvise, every first
+        // touch then stops to compact memory, on all threads at once.
         ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), HostHugePageBytes()));
         #if defined(__linux__)
-          if (ptr != NULL) {
+          if (ptr != NULL && CUDADeviceSharesHostMemory()) {
             madvise(ptr, n*sizeof(T), MADV_HUGEPAGE);  // a hint: its result does not matter
           }
         #endif
