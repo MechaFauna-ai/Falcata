@@ -26,54 +26,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "python_package_test"))
 import fake_cluster  # noqa: E402
+from distributed_fixtures import NAMES, ORDERS, feature_mix, issue_data, issue_orders  # noqa: E402
 
 import falcata as flc  # noqa: E402
 
-NAMES = ["x0", "x1", "x2", "x3"]
 MARK = "Shuffle the rows"
-ORDERS = [
-    "shuffled",
-    "sorted by a noise feature",
-    "partly sorted by an informative feature",
-    "sorted by the target",
-    "sorted by an informative feature",
-]
-
-
-def issue_data(rng, num_rows):
-    X = rng.standard_normal((num_rows, 4))
-    y = np.sin(3 * X[:, 0]) + X[:, 1] + 0.5 * X[:, 0] * X[:, 2] + 0.3 * rng.standard_normal(num_rows)
-    return X, y
-
-
-def issue_orders(rng, X, y):
-    return {
-        ORDERS[0]: rng.permutation(len(y)),
-        ORDERS[1]: np.argsort(X[:, 3]),
-        ORDERS[2]: np.argsort(X[:, 0] + rng.standard_normal(len(y))),
-        ORDERS[3]: np.argsort(y),
-        ORDERS[4]: np.argsort(X[:, 0]),
-    }
-
-
-def feature_mix(rng, num_rows):
-    normal = rng.standard_normal(num_rows)
-    sparse = np.where(rng.random(num_rows) < 0.9, 0.0, rng.standard_normal(num_rows))
-    missing = np.where(rng.random(num_rows) < 0.1, np.nan, rng.standard_normal(num_rows))
-    return np.column_stack(
-        [
-            normal,
-            rng.random(num_rows),
-            rng.lognormal(0.0, 2.0, num_rows),
-            rng.standard_cauchy(num_rows),
-            rng.integers(0, 2, num_rows).astype(float),
-            rng.integers(0, 5, num_rows).astype(float),
-            np.round(normal, 1),
-            sparse,
-            missing,
-            np.full(num_rows, 3.0),
-        ]
-    )
 
 
 def construct(X, y, order, num_machines, feature_name, params=None):

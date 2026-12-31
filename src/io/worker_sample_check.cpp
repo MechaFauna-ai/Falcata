@@ -5,6 +5,7 @@
 #include "worker_sample_check.hpp"
 
 #include <Falcata/network.h>
+#include <Falcata/utils/feistel_permute.hpp>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -20,19 +21,13 @@ namespace worker_sample {
 
 namespace {
 
-// Features per exchange, so that a block of all machines stays far below the size limit of one message.
+// Features per exchange, so that the block of all machines stays far below the size limit of one message.
 constexpr int kFeaturesPerExchange = 32768;
-// Features named in the warning, and the limits of the names and of the whole text (the log writes 1024 bytes).
+// Features named in the warning, and the limits of the names and of the text: the Python logger passes on 511 bytes.
 constexpr size_t kMaxNamed = 8;
 constexpr size_t kMaxNameLength = 48;
-constexpr size_t kMaxTextLength = 900;
-
-uint64_t NextRandom(uint64_t* state) {
-  uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
+constexpr size_t kMaxTextLength = 470;
+constexpr uint64_t kGoldenGamma = 0x9E3779B97F4A7C15ULL;
 
 // Puts the values of the ascending ranks `ranks[begin, end)` at their places in sorted order within
 // values[lo, hi): quickselect with branch-free partitions (the values are random, so branches would mispredict
@@ -76,34 +71,80 @@ void SelectRanks(double* values, int lo, int hi, const int* ranks, int begin, in
   }
 }
 
-double CriticalDistance(double sample_size, double num_tests) {
-  // Two-sided Kolmogorov-Smirnov bound for two samples of `sample_size` each, at the level
-  // kFamilyFalseAlarm / num_tests: P(D > d) <= 2 exp(-d^2 * sample_size).
-  return std::sqrt(std::log(2.0 * num_tests / kFamilyFalseAlarm) / sample_size);
+// ln(2 / level) of one contrast, at the level kFamilyLevel shared by all features, machines and both tests.
+double LogInverseLevel(double num_tests) { return std::log(4.0 * num_tests / kFamilyLevel); }
+
+// Margin of one machine's share or distribution against the average of the others': the Kolmogorov-Smirnov bound
+// sqrt(ln(2 / level) * sum_of_squared_ranges / 2), the machine's own observations weighing 1 / effective and
+// those of each of the others 1 / ((others) * effective). `weakest` is the smallest effective number among them.
+double Margin(double weakest, int num_others, double log_inverse_level) {
+  const double squared_ranges = (1.0 + 1.0 / num_others) / weakest;
+  return std::sqrt(0.5 * log_inverse_level * squared_ranges);
+}
+
+struct Contrast {
+  double distance = 0.0;
+  int who = 0;
+};
+
+// Per record: the machine, and what the contrast needs. Machines with too little evidence are left out; if the
+// remaining ones differ much in evidence and none stands out, the weakest half is left out and it is tried again.
+template <typename Judge>
+bool Judged(const std::vector<std::pair<int, const double*>>& machines, int effective_slot, double log_inverse_level,
+            Judge judge, SkewedFeature* out) {
+  std::vector<std::pair<int, const double*>> kept;
+  double strongest = 0.0;
+  for (const auto& m : machines) {
+    strongest = std::max(strongest, m.second[effective_slot]);
+  }
+  for (double keep_from : {kMinEffective, std::max(kMinEffective, 0.5 * strongest)}) {
+    kept.clear();
+    double weakest = strongest;
+    for (const auto& m : machines) {
+      if (m.second[effective_slot] >= keep_from) {
+        kept.push_back(m);
+        weakest = std::min(weakest, m.second[effective_slot]);
+      }
+    }
+    if (kept.size() < 2) {
+      return false;
+    }
+    const Contrast contrast = judge(kept);
+    const double margin = Margin(weakest, static_cast<int>(kept.size()) - 1, log_inverse_level);
+    if (contrast.distance >= kMinDistance && contrast.distance > margin) {
+      out->distance = contrast.distance;
+      out->machine = kept[contrast.who].first;
+      return true;
+    }
+    if (weakest >= 0.5 * strongest) {
+      return false;
+    }
+  }
+  return false;
 }
 
 }  // namespace
 
-void Summarize(const double* values, int num_values, size_t total_sample_size, uint64_t seed, float* record) {
-  std::fill(record, record + kRecordFloats, 0.0f);
+void Summarize(const double* values, int num_values, size_t total_sample_size, uint64_t seed, double* record) {
+  std::fill(record, record + kRecordDoubles, 0.0);
   const double total = std::max(static_cast<double>(total_sample_size), static_cast<double>(num_values));
   if (total <= 0.0) {
     return;
   }
-  record[1] = static_cast<float>(total);
   thread_local std::vector<double> picked;
-  // up to kMaxPoints values, one random value from each of equal stretches of the sample, so that a sample
-  // sorted or periodic in row order is covered evenly; the share of missing values is estimated from them
-  if (num_values <= kMaxPoints) {
+  // Up to kMaxPoints different values, one from each of equal stretches of the sample, so that a sample sorted or
+  // periodic in row order is covered evenly; the share of missing values is estimated from them.
+  const bool exact = num_values <= kMaxPoints;
+  if (exact) {
     picked.assign(values, values + num_values);
   } else {
     picked.resize(kMaxPoints);
-    uint64_t state = seed;
-    const double stretch = static_cast<double>(num_values) / kMaxPoints;
     for (int j = 0; j < kMaxPoints; ++j) {
-      const double u = static_cast<double>(NextRandom(&state) >> 40) * (1.0 / 16777216.0);
-      const int at = std::min(static_cast<int>((j + u) * stretch), num_values - 1);
-      picked[j] = values[at];
+      const int64_t first = static_cast<int64_t>(j) * num_values / kMaxPoints;
+      const int64_t next = static_cast<int64_t>(j + 1) * num_values / kMaxPoints;
+      const uint64_t bits = SplitMix64Mix(seed + static_cast<uint64_t>(j) * kGoldenGamma) >> 11;
+      const double u = static_cast<double>(bits) * (1.0 / 9007199254740992.0);
+      picked[j] = values[first + static_cast<int64_t>(u * static_cast<double>(next - first))];
     }
   }
   const size_t num_drawn = picked.size();
@@ -111,7 +152,9 @@ void Summarize(const double* values, int num_values, size_t total_sample_size, u
   const int num_picked = static_cast<int>(picked.size());
   const double missing = num_drawn > 0 ? static_cast<double>(num_values) * (num_drawn - num_picked) / num_drawn : 0.0;
   const double explicit_values = num_values - missing;
-  record[0] = static_cast<float>(missing / total);
+  record[0] = missing / total;
+  // A share estimated from kMaxPoints draws of the n entries is as noisy as that many rows, times (rows / n)^2 less.
+  record[1] = exact || num_values == 0 ? total : kMaxPoints * (total / num_values) * (total / num_values);
   const double zeros = total - num_values;
   const double population = explicit_values + zeros;
   if (population <= 0.0) {
@@ -120,7 +163,7 @@ void Summarize(const double* values, int num_values, size_t total_sample_size, u
   // every picked value stands for `weight` values of the sample, every zero for itself
   const double weight = num_picked > 0 ? explicit_values / num_picked : 1.0;
   const double squared_weights = num_picked > 0 ? explicit_values * explicit_values / num_picked : 0.0;
-  record[2] = static_cast<float>(population * population / (zeros + squared_weights));
+  record[2] = population * population / (zeros + squared_weights);
   const int num_negative =
       static_cast<int>(std::count_if(picked.begin(), picked.end(), [](double v) { return v < 0.0; }));
   const double negative_mass = num_negative * weight;
@@ -144,84 +187,66 @@ void Summarize(const double* values, int num_values, size_t total_sample_size, u
   }
   SelectRanks(picked.data(), 0, num_picked, ranks, 0, num_ranks);
   for (int level = 0; level < kLevels; ++level) {
-    record[3 + level] = rank_of_level[level] >= 0 ? static_cast<float>(picked[rank_of_level[level]]) : 0.0f;
+    record[3 + level] = rank_of_level[level] >= 0 ? picked[rank_of_level[level]] : 0.0;
   }
 }
 
-void FindSkewed(const float* gathered, int num_machines, int num_features, int first_feature,
-                double num_tests, std::vector<SkewedFeature>* skewed) {
+void FindSkewed(const double* gathered, int num_machines, int num_features, int first_feature, double num_tests,
+                std::vector<SkewedFeature>* skewed) {
   std::vector<SkewedFeature> found(num_features);
   std::vector<char> is_skewed(num_features, 0);
-  const double quantization = 1.0 / kLevels;
+  const double log_inverse_level = LogInverseLevel(num_tests);
   #pragma omp parallel num_threads(OMP_NUM_THREADS())
   {
-  std::vector<const float*> sampled;
-  std::vector<const float*> valued;
-  std::vector<int> sampled_machine;
-  std::vector<int> valued_machine;
-  std::vector<std::pair<float, int>> events;
+  std::vector<std::pair<int, const double*>> sampled;
+  std::vector<std::pair<int, const double*>> valued;
+  std::vector<std::pair<double, int>> events;
   std::vector<int> reached;
   std::vector<int> machines_at;
   #pragma omp for schedule(static)
   for (int i = 0; i < num_features; ++i) {
     sampled.clear();
     valued.clear();
-    sampled_machine.clear();
-    valued_machine.clear();
     for (int r = 0; r < num_machines; ++r) {
-      const float* record = gathered + (static_cast<size_t>(r) * num_features + i) * kRecordFloats;
-      if (record[1] > 0.0f) {
-        sampled.push_back(record);
-        sampled_machine.push_back(r);
-        if (record[2] > 0.0f) {
-          valued.push_back(record);
-          valued_machine.push_back(r);
-        }
-      }
+      const double* record = gathered + (static_cast<size_t>(r) * num_features + i) * kRecordDoubles;
+      sampled.emplace_back(r, record);
+      valued.emplace_back(r, record);
     }
     // share of missing values: one machine against the average of the others
-    double miss_distance = 0.0;
-    int miss_machine = 0;
-    const int num_sampled = static_cast<int>(sampled.size());
-    double smallest_sample = 0.0;
-    if (num_sampled >= 2) {
+    auto judge_missing = [](const std::vector<std::pair<int, const double*>>& machines) {
+      const int count = static_cast<int>(machines.size());
       double sum = 0.0;
-      smallest_sample = sampled[0][1];
-      for (const float* record : sampled) {
-        sum += record[0];
-        smallest_sample = std::min<double>(smallest_sample, record[1]);
+      for (const auto& m : machines) {
+        sum += m.second[0];
       }
-      for (int k = 0; k < num_sampled; ++k) {
-        const double d = std::fabs(sampled[k][0] - sum / num_sampled) * num_sampled / (num_sampled - 1);
-        if (d > miss_distance) {
-          miss_distance = d;
-          miss_machine = sampled_machine[k];
+      Contrast best;
+      for (int k = 0; k < count; ++k) {
+        const double d = std::fabs(machines[k].second[0] - sum / count) * count / (count - 1);
+        if (d > best.distance) {
+          best = {d, k};
         }
       }
-    }
-    // values: the distance between the distribution functions the quantiles describe, one machine
-    // against the average of the others
-    double value_distance = 0.0;
-    int value_machine = 0;
-    double smallest_effective = 0.0;
-    const int num_valued = static_cast<int>(valued.size());
-    if (num_valued >= 2) {
+      return best;
+    };
+    // values: the distance between the distribution functions that the quantiles describe, one machine
+    // against the average of the others; swept over all quantiles in order
+    auto judge_values = [&](const std::vector<std::pair<int, const double*>>& machines) {
+      const int count = static_cast<int>(machines.size());
       events.clear();
-      smallest_effective = valued[0][2];
-      for (int k = 0; k < num_valued; ++k) {
-        smallest_effective = std::min<double>(smallest_effective, valued[k][2]);
+      for (int k = 0; k < count; ++k) {
         for (int level = 0; level < kLevels; ++level) {
-          events.emplace_back(valued[k][3 + level], k);
+          events.emplace_back(machines[k].second[3 + level], k);
         }
       }
       std::sort(events.begin(), events.end());
-      reached.assign(num_valued, 0);
+      reached.assign(count, 0);
       machines_at.assign(kLevels + 1, 0);
-      machines_at[0] = num_valued;
+      machines_at[0] = count;
       int highest = 0;
       int highest_k = 0;
       int lowest = 0;
       long total_reached = 0;
+      Contrast best;
       for (size_t e = 0; e < events.size(); ++e) {
         const int k = events[e].second;
         --machines_at[reached[k]];
@@ -238,29 +263,26 @@ void FindSkewed(const float* gathered, int num_machines, int num_features, int f
         if (e + 1 < events.size() && events[e + 1].first == events[e].first) {
           continue;
         }
-        const double mean = static_cast<double>(total_reached) / (static_cast<double>(num_valued) * kLevels);
+        const double mean = static_cast<double>(total_reached) / (static_cast<double>(count) * kLevels);
         const double above = static_cast<double>(highest) / kLevels - mean;
         const double below = mean - static_cast<double>(lowest) / kLevels;
-        const double d = std::max(above, below) * num_valued / (num_valued - 1);
-        if (d > value_distance) {
-          value_distance = d;
-          int who = highest_k;
-          if (below > above) {
-            who = static_cast<int>(std::find(reached.begin(), reached.end(), lowest) - reached.begin());
-          }
-          value_machine = valued_machine[who];
+        const double d = std::max(above, below) * count / (count - 1);
+        if (d > best.distance) {
+          best.distance = d;
+          best.who = below > above ? static_cast<int>(std::find(reached.begin(), reached.end(), lowest) -
+                                                      reached.begin())
+                                   : highest_k;
         }
       }
-    }
-    const bool values_differ = num_valued >= 2 && value_distance >= kMinDistance &&
-        value_distance > CriticalDistance(smallest_effective, num_tests) + quantization;
-    const bool missing_differs = num_sampled >= 2 && miss_distance >= kMinDistance &&
-        miss_distance > CriticalDistance(smallest_sample, num_tests);
-    if (values_differ) {
-      found[i] = {first_feature + i, value_distance, value_machine, false};
-      is_skewed[i] = 1;
-    } else if (missing_differs) {
-      found[i] = {first_feature + i, miss_distance, miss_machine, true};
+      return best;
+    };
+    SkewedFeature by_values{first_feature + i, 0.0, 0, false};
+    SkewedFeature by_missing{first_feature + i, 0.0, 0, true};
+    const bool values_differ = Judged(valued, 2, log_inverse_level, judge_values, &by_values);
+    const bool missing_differs = Judged(sampled, 1, log_inverse_level, judge_missing, &by_missing);
+    if (values_differ || missing_differs) {
+      found[i] = values_differ && (!missing_differs || by_values.distance >= by_missing.distance) ? by_values
+                                                                                                   : by_missing;
       is_skewed[i] = 1;
     }
   }
@@ -272,8 +294,7 @@ void FindSkewed(const float* gathered, int num_machines, int num_features, int f
   }
 }
 
-std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector<std::string>& feature_names,
-                     int num_machines) {
+std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector<std::string>& feature_names) {
   std::vector<SkewedFeature> order(skewed);
   std::stable_sort(order.begin(), order.end(),
                    [](const SkewedFeature& a, const SkewedFeature& b) { return a.distance > b.distance; });
@@ -281,24 +302,27 @@ std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector
     return static_cast<size_t>(feature) < feature_names.size() ? feature_names[feature]
                                                                  : "Column_" + std::to_string(feature);
   };
-  char buffer[160];
-  std::string text = "The rows are not distributed alike over the " + std::to_string(num_machines) +
-      " machines: the samples of " + std::to_string(order.size()) + " feature(s) differ strongly. " +
-      "In distributed training the bins of a feature come from the rows of one machine only, so the " +
-      "model can be much less accurate. Shuffle the rows before dividing them among the machines. " +
-      "Largest differences (0 = alike, 1 = no overlap; the machine that differs most): ";
+  char buffer[96];
+  std::string text = "The machines' samples of " + std::to_string(order.size()) +
+      " feature(s) differ strongly, as with rows sorted or grouped before the split; this can cost accuracy. "
+      "Shuffle the rows (for ranking, whole queries with their group sizes) unless the split is intended. "
+      "Difference (0 = alike, 1 = no overlap): ";
   size_t named = 0;
   for (; named < order.size() && named < kMaxNamed; ++named) {
     std::string name = name_of(order[named].feature);
     if (name.size() > kMaxNameLength) {
-      name = name.substr(0, kMaxNameLength) + "...";
+      size_t end = kMaxNameLength;
+      while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) {
+        --end;  // do not cut a UTF-8 character in two
+      }
+      name = name.substr(0, end) + "...";
     }
     std::snprintf(buffer, sizeof(buffer), "feature %d '", order[named].feature);
     std::string item = (named == 0 ? "" : ", ") + std::string(buffer) + name;
     std::snprintf(buffer, sizeof(buffer), "' (%.2f, machine %d%s)", order[named].distance, order[named].machine,
-                  order[named].missing ? ", missing values" : "");
+                  order[named].missing ? ", missing" : "");
     item += buffer;
-    if (text.size() + item.size() > kMaxTextLength) {
+    if (named > 0 && text.size() + item.size() > kMaxTextLength) {
       break;
     }
     text += item;
@@ -320,12 +344,12 @@ void WarnOnSkewedSamples(double* const* sample_values, const int* num_per_col, i
       static_cast<double>(std::max<int>(1, num_total_features - static_cast<int>(ignore_features.size()))) *
       num_machines;
   std::vector<SkewedFeature> skewed;
-  std::vector<float> mine;
-  std::vector<float> gathered;
+  std::vector<double> mine;
+  std::vector<double> gathered;
   std::chrono::duration<double> exchange{0.0};
   for (int first = 0; first < num_total_features; first += kFeaturesPerExchange) {
     const int count = std::min(kFeaturesPerExchange, num_total_features - first);
-    mine.assign(static_cast<size_t>(count) * kRecordFloats, 0.0f);
+    mine.assign(static_cast<size_t>(count) * kRecordDoubles, 0.0);
     gathered.resize(mine.size() * num_machines);
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(guided)
     for (int i = 0; i < count; ++i) {
@@ -335,17 +359,17 @@ void WarnOnSkewedSamples(double* const* sample_values, const int* num_per_col, i
       }
       const double* values = feature < num_col ? sample_values[feature] : nullptr;
       const int num_values = feature < num_col ? num_per_col[feature] : 0;
-      Summarize(values, num_values, total_sample_size, seed + static_cast<uint64_t>(feature) * 0x2545F4914F6CDD1DULL,
-                mine.data() + static_cast<size_t>(i) * kRecordFloats);
+      Summarize(values, num_values, total_sample_size, seed + static_cast<uint64_t>(feature) * kGoldenGamma,
+                mine.data() + static_cast<size_t>(i) * kRecordDoubles);
     }
     const auto exchange_start = std::chrono::high_resolution_clock::now();
-    Network::Allgather(reinterpret_cast<char*>(mine.data()), static_cast<comm_size_t>(mine.size() * sizeof(float)),
+    Network::Allgather(reinterpret_cast<char*>(mine.data()), static_cast<comm_size_t>(mine.size() * sizeof(double)),
                        reinterpret_cast<char*>(gathered.data()));
     exchange += std::chrono::high_resolution_clock::now() - exchange_start;
     FindSkewed(gathered.data(), num_machines, count, first, num_tests, &skewed);
   }
   if (!skewed.empty()) {
-    Log::Warning("%s", Describe(skewed, feature_names, num_machines).c_str());
+    Log::Warning("%s", Describe(skewed, feature_names).c_str());
   }
   const std::chrono::duration<double> total = std::chrono::high_resolution_clock::now() - start;
   Log::Debug("Compared the samples of %d features on %d machines (machine %d): %.4f s of computation, "

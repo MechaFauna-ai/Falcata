@@ -22,33 +22,43 @@ namespace Falcata {
  * Each machine sends a summary of its sample of every feature to all others; every machine
  * compares them and logs one warning naming the features that differ strongly. Bins and models
  * are not changed.
+ *
+ * The test is a rule of thumb for strong differences, not a significance test with a stated error
+ * rate: a machine's distribution of a feature must differ from the average of the others by at
+ * least kMinDistance and by more than a Kolmogorov-Smirnov-type margin that grows with the number
+ * of features and machines and shrinks with the evidence the samples give. The margin is
+ * approximate (the samples are summaries, with weights); the measured false alarm rates are in
+ * benchmarks/worker_sample_check_rates.py.
  */
 namespace worker_sample {
 
 /*! \brief Quantile levels in the summary of one sample: (j + 0.5) / kLevels. */
 constexpr int kLevels = 16;
 /*! \brief At most this many values of a sample enter its summary. */
-constexpr int kMaxPoints = 256;
-/*! \brief Floats of the summary of one sample of one feature, see Summarize. */
-constexpr int kRecordFloats = 3 + kLevels;
+constexpr int kMaxPoints = 192;
+/*! \brief Doubles of the summary of one sample of one feature, see Summarize. */
+constexpr int kRecordDoubles = 3 + kLevels;
 /*!
- * \brief Smallest difference reported: the share of a machine's rows that the other machines'
- *        distribution does not account for (the Kolmogorov-Smirnov distance).
+ * \brief Smallest difference reported: the Kolmogorov-Smirnov distance between one machine's
+ *        distribution and the average of the others', 0 for alike, 1 for no overlap.
  */
 constexpr double kMinDistance = 0.25;
-/*! \brief Chance of any warning at all on identically distributed data, over all features and machines. */
-constexpr double kFamilyFalseAlarm = 1e-3;
+/*! \brief Level of the margin, shared by all features, machines and both tests (values, missing). */
+constexpr double kFamilyLevel = 1e-3;
+/*! \brief A machine with fewer effective values than this is left out of the comparison of a feature. */
+constexpr double kMinEffective = 30.0;
 
 /*!
  * \brief Summary of one machine's sample of one feature.
  * \param values The sample values of the feature: the entries that are not zero, in sample order
  * \param num_values Number of values; the other `total_sample_size - num_values` sampled rows are zero
  * \param total_sample_size Number of rows in the sample
- * \param seed Seed of the random choice among more than kMaxPoints values
- * \param record Output of kRecordFloats floats: the share of missing values, the sample size, the
- *        effective number of non-missing values, then the kLevels quantiles of the non-missing values
+ * \param seed Seed of the choice of the values that enter the summary
+ * \param record Output of kRecordDoubles doubles: the share of missing values among the rows, the
+ *        effective number of rows behind it, the effective number of non-missing values, then the
+ *        kLevels quantiles of the non-missing values (zeros included)
  */
-void Summarize(const double* values, int num_values, size_t total_sample_size, uint64_t seed, float* record);
+void Summarize(const double* values, int num_values, size_t total_sample_size, uint64_t seed, double* record);
 
 /*! \brief A feature whose samples differ strongly between the machines. */
 struct SkewedFeature {
@@ -67,15 +77,14 @@ struct SkewedFeature {
  * \param num_machines Number of machines
  * \param num_features Number of features in `gathered`
  * \param first_feature Index of the first of them
- * \param num_tests Number of feature and machine pairs tested in the whole construction
+ * \param num_tests Number of features times machines in the whole construction
  * \param skewed Output: the features that differ strongly are appended
  */
-void FindSkewed(const float* gathered, int num_machines, int num_features, int first_feature,
-                double num_tests, std::vector<SkewedFeature>* skewed);
+void FindSkewed(const double* gathered, int num_machines, int num_features, int first_feature, double num_tests,
+                std::vector<SkewedFeature>* skewed);
 
 /*! \brief The text of the warning. */
-std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector<std::string>& feature_names,
-                     int num_machines);
+std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector<std::string>& feature_names);
 
 /*!
  * \brief Collective call of all machines before distributed bin finding: logs one warning when the
@@ -87,7 +96,7 @@ std::string Describe(const std::vector<SkewedFeature>& skewed, const std::vector
  * \param total_sample_size Number of rows in this machine's sample
  * \param ignore_features Features without bins
  * \param feature_names Names of the features, may hold fewer than `num_total_features`
- * \param seed Seed of the random choice among more than kMaxPoints values
+ * \param seed Seed of the choice of the values that enter the summaries
  */
 void WarnOnSkewedSamples(double* const* sample_values, const int* num_per_col, int num_col, int num_total_features,
                          size_t total_sample_size, const std::unordered_set<int>& ignore_features,

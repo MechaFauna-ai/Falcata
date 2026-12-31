@@ -16,11 +16,13 @@ import pytest
 
 import falcata as flc
 
+from .distributed_fixtures import NAMES, ORDERS, SHUFFLED, feature_mix, issue_data, issue_orders
 from .fake_cluster import run_machines, split_rows
 
-NAMES = ["x0", "x1", "x2", "x3"]
 PARAMS = {"verbose": 0, "num_threads": 1, "max_bin": 63}
 MARK = "Shuffle the rows"
+# the native log passes at most 511 bytes of a message on to Python (after the "[Falcata] [Warning] " prefix)
+MAX_BYTES = 511
 
 
 def _named(text):
@@ -28,107 +30,84 @@ def _named(text):
     return {int(index): name for index, name in re.findall(r"feature (\d+) '([^']*)'", text)}
 
 
-def _issue_data(seed, num_rows=6000):
-    """The target of the issue: sin(3 * x0) + x1 + 0.5 * x0 * x2 plus noise of 0.3, 4 standard normal features."""
-    rng = np.random.default_rng(seed)
-    X = rng.standard_normal((num_rows, 4))
-    y = np.sin(3 * X[:, 0]) + X[:, 1] + 0.5 * X[:, 0] * X[:, 2] + 0.3 * rng.standard_normal(num_rows)
-    return rng, X, y
-
-
-def _orderings(rng, X, y):
-    return {
-        "shuffled": rng.permutation(len(y)),
-        "sorted by a noise feature": np.argsort(X[:, 3]),
-        "partly sorted by an informative feature": np.argsort(X[:, 0] + rng.standard_normal(len(y))),
-        "sorted by the target": np.argsort(y),
-        "sorted by an informative feature": np.argsort(X[:, 0]),
-    }
-
-
-def _construct(parts_of, num_machines, make_dataset):
+def _construct(parts, make_dataset):
     """Warnings logged while `make_dataset(rows of the machine)` is constructed on every machine."""
 
     def work(rank):
-        make_dataset(parts_of[rank]).construct()
+        make_dataset(parts[rank]).construct()
 
-    _, messages = run_machines(num_machines, work)
-    return [message for message in messages if MARK in message]
+    _, messages = run_machines(len(parts), work)
+    warnings = [message for message in messages if MARK in message]
+    for message in warnings:
+        text = message.split("[Warning] ", 1)[1].rstrip()
+        assert len(text.encode()) < MAX_BYTES and text.endswith("."), "the warning was cut off"
+    return warnings
 
 
 def _warnings_for(X, y, order, num_machines, params=None, feature_name=NAMES):
-    parts = split_rows(order, num_machines)
     all_params = {**PARAMS, **(params or {})}
     return _construct(
-        parts,
-        num_machines,
+        split_rows(order, num_machines),
         lambda rows: flc.Dataset(X[rows], label=y[rows], feature_name=feature_name, params=all_params),
     )
 
 
 @pytest.mark.parametrize("num_machines", [2, 4])
 def test_sorted_by_an_informative_feature_names_it(num_machines):
-    rng, X, y = _issue_data(0)
+    X, y = issue_data(np.random.default_rng(0), 6000)
     warnings = _warnings_for(X, y, np.argsort(X[:, 0]), num_machines)
     assert len(warnings) == num_machines, "one warning on every machine"
     for text in warnings:
         assert _named(text) == {0: "Column_0"}
-        assert "Shuffle the rows before dividing them among the machines" in text
-        assert f"over the {num_machines} machines" in text
+        assert "Shuffle the rows (for ranking, whole queries with their group sizes) unless the split is intended" in text
 
 
 @pytest.mark.parametrize("num_machines", [2, 4])
 def test_sorted_by_a_noise_feature_names_only_that_feature(num_machines):
-    rng, X, y = _issue_data(1)
+    X, y = issue_data(np.random.default_rng(1), 6000)
     warnings = _warnings_for(X, y, np.argsort(X[:, 3]), num_machines)
     assert len(warnings) == num_machines
     assert set(_named(warnings[0])) == {3}
 
 
 @pytest.mark.parametrize("num_machines", [2, 4])
-def test_the_other_orderings_of_the_issue_are_detected(num_machines):
-    rng, X, y = _issue_data(2)
-    for name, order in _orderings(rng, X, y).items():
+def test_the_orderings_of_the_issue(num_machines):
+    """Shuffled rows do not warn; rows sorted by a feature do, also when only partly sorted or sorted by the target."""
+    rng = np.random.default_rng(2)
+    X, y = issue_data(rng, 6000)
+    for name, order in issue_orders(rng, X, y).items():
         warnings = _warnings_for(X, y, order, num_machines)
-        assert len(warnings) == (0 if name == "shuffled" else num_machines), name
+        assert len(warnings) == (0 if name == SHUFFLED else num_machines), name
+    assert ORDERS[0] == SHUFFLED
+
+
+def test_long_warnings_keep_whole_names_and_count_the_rest():
+    X, y = issue_data(np.random.default_rng(12), 6000)
+    X = np.column_stack([X[:, 0] + k for k in range(12)])
+    names = [f"température_of_sensor_number_{k:02d}_in_the_hall" for k in range(12)]
+    warnings = _warnings_for(X, y, np.argsort(X[:, 0]), 2, feature_name=names)
+    assert len(warnings) == 2
+    named = _named(warnings[0])
+    assert named
+    assert all(len(name) <= 48 for name in named.values())
+    assert f"and {12 - len(named)} more." in warnings[0]
 
 
 def test_one_warning_per_machine_however_many_features_differ():
-    rng, X, y = _issue_data(3)
+    rng = np.random.default_rng(3)
+    X, y = issue_data(rng, 6000)
     X = np.column_stack([X, X[:, 0] * 2.0 + 1.0, X[:, 1]])
-    names = NAMES + ["x4", "x5"]
-    warnings = _warnings_for(X, y, np.argsort(X[:, 0]), 2, feature_name=names)
+    warnings = _warnings_for(X, y, np.argsort(X[:, 0]), 2, feature_name=NAMES + ["x4", "x5"])
     assert len(warnings) == 2
     assert "samples of 2 feature(s)" in warnings[0]
     assert set(_named(warnings[0])) == {0, 4}
-
-
-def _feature_mix(rng, num_rows):
-    """Columns of every kind that a sample can show: continuous, heavy tails, ties, sparse, missing, constant."""
-    normal = rng.standard_normal(num_rows)
-    sparse = np.where(rng.random(num_rows) < 0.9, 0.0, rng.standard_normal(num_rows))
-    missing = np.where(rng.random(num_rows) < 0.1, np.nan, rng.standard_normal(num_rows))
-    return np.column_stack(
-        [
-            normal,
-            rng.random(num_rows),
-            rng.lognormal(0.0, 2.0, num_rows),
-            rng.standard_cauchy(num_rows),
-            rng.integers(0, 2, num_rows).astype(float),
-            rng.integers(0, 5, num_rows).astype(float),
-            np.round(normal, 1),
-            sparse,
-            missing,
-            np.full(num_rows, 3.0),
-        ]
-    )
 
 
 @pytest.mark.parametrize("num_machines", [2, 3, 8])
 def test_shuffled_rows_never_warn(num_machines):
     for seed in range(12):
         rng = np.random.default_rng(100 + seed)
-        X = _feature_mix(rng, 4000)
+        X = feature_mix(rng, 4000)
         y = rng.standard_normal(4000)
         warnings = _warnings_for(X, y, rng.permutation(4000), num_machines, feature_name="auto")
         assert warnings == [], f"seed {seed}"
@@ -141,24 +120,47 @@ def test_small_samples_do_not_warn():
     assert warnings == []
 
 
+def test_a_tiny_partition_does_not_silence_the_others():
+    """Sorted shards of 5,000, 4,995 and 5 rows: the two large ones differ, the tiny one has no evidence."""
+    rng = np.random.default_rng(9)
+    X, y = issue_data(rng, 10000)
+    order = np.argsort(X[:, 0])
+    parts = [order[:5000], order[5000:9995], order[9995:]]
+    warnings = _construct(
+        parts, lambda rows: flc.Dataset(X[rows], label=y[rows], feature_name=NAMES, params={**PARAMS, "min_data_in_leaf": 1})
+    )
+    assert len(warnings) == 3
+    assert set(_named(warnings[0])) == {0}
+
+
+def test_disjoint_timestamps_are_told_apart():
+    """Event times of 64-bit precision that a 32-bit float cannot tell apart (all of them round to one value)."""
+    rng = np.random.default_rng(11)
+    first = 1700000000.0 + 10.0 * rng.random(10000)
+    X = np.column_stack([np.concatenate([first, first + 10.0]), rng.standard_normal(20000)])
+    y = rng.standard_normal(20000)
+    assert len(np.unique(X[:, 0].astype(np.float32))) < 10
+    warnings = _warnings_for(X, y, np.arange(20000), 2, feature_name=["time", "noise"])
+    assert len(warnings) == 2
+    assert set(_named(warnings[0])) == {0}
+
+
 def test_missing_values_on_one_machine_only_are_named():
-    rng, X, y = _issue_data(4, num_rows=4000)
+    X, y = issue_data(np.random.default_rng(4), 4000)
     X[: len(y) // 2, 2] = np.nan  # the first half of the rows, which one of two machines holds, lacks x2
     warnings = _warnings_for(X, y, np.arange(len(y)), 2)
     assert len(warnings) == 2
     assert set(_named(warnings[0])) == {2}
-    assert re.search(r"feature 2 'Column_2' \(1\.00, machine [01], missing values\)", warnings[0])
+    assert re.search(r"feature 2 'Column_2' \(1\.00, machine [01], missing\)", warnings[0])
 
 
 def test_sparse_input_is_checked():
     sparse = pytest.importorskip("scipy.sparse")
-    rng, X, y = _issue_data(5)
+    rng = np.random.default_rng(5)
+    X, y = issue_data(rng, 6000)
     X = np.where(rng.random(X.shape) < 0.5, 0.0, X)
-    order = np.argsort(X[:, 0])
-    parts = split_rows(order, 2)
     warnings = _construct(
-        parts,
-        2,
+        split_rows(np.argsort(X[:, 0]), 2),
         lambda rows: flc.Dataset(sparse.csr_matrix(X[rows]), label=y[rows], feature_name=NAMES, params=PARAMS),
     )
     assert len(warnings) == 2
@@ -167,10 +169,9 @@ def test_sparse_input_is_checked():
 
 @pytest.mark.parametrize("two_round", [False, True])
 def test_text_files_are_checked(tmp_path, two_round):
-    rng, X, y = _issue_data(6, num_rows=4000)
-    parts = split_rows(np.argsort(X[:, 0]), 2)
+    X, y = issue_data(np.random.default_rng(6), 4000)
     paths = []
-    for rank, rows in enumerate(parts):
+    for rank, rows in enumerate(split_rows(np.argsort(X[:, 0]), 2)):
         path = tmp_path / f"part{rank}.csv"
         np.savetxt(path, np.column_stack([y[rows], X[rows]]), delimiter=",", header="y,x0,x1,x2,x3", comments="")
         paths.append(str(path))
@@ -186,7 +187,7 @@ def test_text_files_are_checked(tmp_path, two_round):
 
 
 def test_unnamed_columns_are_named_by_their_index():
-    rng, X, y = _issue_data(8)
+    X, y = issue_data(np.random.default_rng(8), 6000)
     warnings = _warnings_for(X, y, np.argsort(X[:, 1]), 2, feature_name="auto")
     assert len(warnings) == 2
     assert _named(warnings[0]) == {1: "Column_1"}
