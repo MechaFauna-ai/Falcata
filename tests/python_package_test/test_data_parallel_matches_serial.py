@@ -9,24 +9,13 @@ min_data_in_leaf decisions then differed from serial training after a few iterat
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
+from .utils import BuildInfo, find_free_ports
 
 
 def _data(objective):
@@ -77,7 +66,7 @@ def test_data_parallel_matches_serial(objective):
     expected = flc.train(_params(objective), flc.Dataset(X, label=y, params=_params(objective)), 10).predict(X)
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_worker, args=(r, ports, objective, queue)) for r in range(2)]
     for p in procs:
         p.start()

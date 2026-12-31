@@ -1,8 +1,13 @@
 # coding: utf-8
+import errno
+import itertools
 import os
 import pickle
+import random
+import socket
 from functools import lru_cache
 from inspect import getfullargspec
+from pathlib import Path
 
 import cloudpickle
 import joblib
@@ -33,6 +38,38 @@ def load_iris(**kwargs):
 @lru_cache(maxsize=None)
 def load_linnerud(**kwargs):
     return sklearn.datasets.load_linnerud(**kwargs)
+
+
+def find_free_ports(n):
+    """Find ``n`` distinct ports for the machines of a distributed test.
+
+    A machine binds its port on 0.0.0.0 only after this returns, so ports are probed on that address and,
+    where the kernel says which range it hands to outgoing connections, taken from outside it.
+    """
+    try:
+        low, high = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    except OSError:
+        candidates = []
+    else:
+        candidates = [port for port in range(1024, 65536) if not low <= port <= high]
+        random.Random().shuffle(candidates)  # unaffected by a test's seed
+    held = []
+    try:
+        for port in itertools.chain(candidates, itertools.repeat(0)):  # 0: any free port
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind(("0.0.0.0", port))
+            except OSError as err:
+                sock.close()
+                if err.errno not in (errno.EADDRINUSE, errno.EACCES):
+                    raise
+                continue
+            held.append(sock)
+            if len(held) == n:
+                return [s.getsockname()[1] for s in held]
+    finally:
+        for sock in held:
+            sock.close()
 
 
 def make_ranking(

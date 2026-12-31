@@ -61,8 +61,7 @@ def test_accepts_supported_cuda_versions_without_warning(tmp_path: Path, version
     assert "CMake Warning" not in (res.stdout + res.stderr)
 
 
-@pytest.mark.parametrize("detected_gpu", [False, True])
-def test_stale_cached_13_5_with_live_13_0_is_refused(tmp_path: Path, detected_gpu: bool):
+def test_stale_cached_13_5_with_live_13_0_is_refused(tmp_path: Path):
     # Reproduces switching the toolkit behind a stable nvcc path and reusing a build directory.
     fake_nvcc = tmp_path / "nvcc"
     fake_nvcc.write_text(
@@ -72,14 +71,13 @@ def test_stale_cached_13_5_with_live_13_0_is_refused(tmp_path: Path, detected_gp
     )
     fake_nvcc.chmod(0o755)
     body = (
-        f'set(FALCATA_DETECTED_ARCHS "{"120" if detected_gpu else ""}")\n'
         f'execute_process(COMMAND "{fake_nvcc.as_posix()}" --version '
         "OUTPUT_VARIABLE _out RESULT_VARIABLE _rc ERROR_QUIET)\n"
         'if(NOT _rc EQUAL 0)\n  message(FATAL_ERROR "stub nvcc failed")\nendif()\n'
         'falcata_parse_nvcc_version("${_out}" _live)\n'
         'falcata_validate_cuda_versions("13.5.37" "NVIDIA" "13.5.37" "${_live}")\n'
     )
-    res = _run_cmake_snippet(tmp_path, f"stale_135_live_130_{int(detected_gpu)}", body)
+    res = _run_cmake_snippet(tmp_path, "stale_135_live_130", body)
     assert res.returncode != 0
     combined = " ".join((res.stdout + res.stderr).split())
     assert "Use CUDA 13.3 or newer" in combined

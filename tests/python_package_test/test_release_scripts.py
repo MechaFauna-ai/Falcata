@@ -178,6 +178,14 @@ def test_preflight_fails_on_an_active_workflow_that_has_not_passed(tmp_path, rel
     assert message in proc.stdout
 
 
+def test_preflight_judges_each_workflow_by_its_newest_run(tmp_path, release_repo):
+    first, *rest = _runs(release_repo[1])
+    newer_failure = {**first, "conclusion": "failure", "createdAt": "2026-01-02T00:00:00Z"}
+    proc = _preflight(tmp_path, release_repo, runs=[newer_failure, first, *rest])
+    assert proc.returncode == 1
+    assert "5/6 green" in proc.stdout
+
+
 def _with_cuda_build_by_hand(sha, *, push=False, **change):
     """The push runs, plus a later ``CUDA Build`` started by hand; without ``push`` it is the only one."""
     runs = _runs(sha)

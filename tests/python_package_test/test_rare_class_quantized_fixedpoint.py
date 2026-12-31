@@ -3,12 +3,13 @@
 
 import multiprocessing as mp
 import os
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
+
+from .utils import find_free_ports
 
 _HAS_CUDA = os.environ.get("TASK", "") == "cuda"
 _REQUIRES_CUDA = pytest.mark.skipif(not _HAS_CUDA, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
@@ -313,16 +314,6 @@ def test_rare_binary_deterministic_cuda_matches_arm6():
     assert _model_trees(m_auto) == _model_trees(m_arm6)
 
 
-def _free_ports(n: int):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
-
-
 def _dp_split_worker(rank: int, ports, X_all, y_all, extra_params, queue):
     n_half = len(y_all) // 2
     sl = slice(0, n_half) if rank == 0 else slice(n_half, len(y_all))
@@ -368,7 +359,7 @@ def test_rare_binary_data_parallel_two_workers_disabled():
     def _run_pair(extra):
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
-        ports = _free_ports(2)
+        ports = find_free_ports(2)
         procs = [ctx.Process(target=_dp_split_worker, args=(r, ports, X, y, extra, queue)) for r in (0, 1)]
         for p in procs:
             p.start()

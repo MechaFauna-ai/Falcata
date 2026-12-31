@@ -10,24 +10,13 @@ max_cat_threshold >= 6 must give the same model.
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
+from .utils import BuildInfo, find_free_ports
 
 
 def _worker(rank, ports, tree_learner, max_cat_threshold, queue):
@@ -63,7 +52,7 @@ def _worker(rank, ports, tree_learner, max_cat_threshold, queue):
 def _train(tree_learner, max_cat_threshold):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_worker, args=(r, ports, tree_learner, max_cat_threshold, queue)) for r in range(2)]
     for p in procs:
         p.start()

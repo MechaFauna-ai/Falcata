@@ -111,7 +111,6 @@ struct DeviceForestView {
   const double* oblique_impute = nullptr;       // [total_oblique_terms]
   const double* oblique_threshold = nullptr;    // [num_oblique_nodes] exact FP64 split thresholds
   const double2* node_zero_frac = nullptr;       // [total_nodes]: {left, right} cover fractions (TreeSHAP)
-  const uint8_t* tree_has_zero_cover = nullptr;  // [num_trees]: 1 if any node or child in the tree has count <= 0
   const uint8_t* tree_quad_order = nullptr;      // [num_trees]: Gauss-Legendre order in {4, 8, 16, 32}
   const double* tree_expected = nullptr;         // [num_trees]: Tree::ExpectedValue (TreeSHAP)
   const CompactSlot<T>* slots = nullptr;      // the compact layout, or nullptr when the model does not fit it
