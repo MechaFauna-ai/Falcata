@@ -6352,46 +6352,47 @@ void GBDT::ResetConfig(const Config* config) {
       }
     }
 #ifdef USE_CUDA
-    // last: a failure above leaves the slots on the kept config
+    // last: a failure above leaves the slots on the kept config, so they need no way back
     ResetOwnGrowthSlots(new_config.get());
 #endif  // USE_CUDA
   } catch (...) {
     if (config_ != nullptr) {
-#ifdef USE_CUDA
-      // first: no slot may stay on new_config, whatever the rest of the way back does
       try {
-        ResetOwnGrowthSlots(config_.get());
-      } catch (...) {
-        AbandonOwnGrowthSlots();  // the first error is the one to report
-      }
-#endif  // USE_CUDA
-      early_stopping_round_ = config_->early_stopping_round;
-      shrinkage_rate_ = config_->learning_rate;
-      if (tree_learner_ != nullptr) {
-        tree_learner_->ResetConfig(config_.get());
-      }
-      for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
-        if (feature_view_learners_[i] != nullptr) {
-          const Config* old_vcfg =
-              (i < feature_view_configs_.size() && feature_view_configs_[i] != nullptr)
-                  ? feature_view_configs_[i].get()
-                  : config_.get();
-          feature_view_learners_[i]->ResetConfig(old_vcfg);
+        early_stopping_round_ = config_->early_stopping_round;
+        shrinkage_rate_ = config_->learning_rate;
+        if (tree_learner_ != nullptr) {
+          tree_learner_->ResetConfig(config_.get());
         }
-      }
-      ridge_free_configs_.clear();
+        for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
+          if (feature_view_learners_[i] != nullptr) {
+            const Config* old_vcfg =
+                (i < feature_view_configs_.size() && feature_view_configs_[i] != nullptr)
+                    ? feature_view_configs_[i].get()
+                    : config_.get();
+            feature_view_learners_[i]->ResetConfig(old_vcfg);
+          }
+        }
+        ridge_free_configs_.clear();
 #ifdef USE_CUDA
-      if (multiclass_trainer_ != nullptr) {
-        multiclass_trainer_->ResetConfig(config_.get());
-      }
+        if (multiclass_trainer_ != nullptr) {
+          multiclass_trainer_->ResetConfig(config_.get());
+        }
 #endif  // USE_CUDA
 #ifdef USE_METAL
-      if (metal_multiclass_trainer_ != nullptr) {
-        metal_multiclass_trainer_->ResetConfig(config_.get());
-      }
+        if (metal_multiclass_trainer_ != nullptr) {
+          metal_multiclass_trainer_->ResetConfig(config_.get());
+        }
 #endif  // USE_METAL
-      if (train_data_ != nullptr) {
-        data_sample_strategy_->ResetSampleConfig(config_.get(), false);
+        if (train_data_ != nullptr) {
+          data_sample_strategy_->ResetSampleConfig(config_.get(), false);
+        }
+      } catch (...) {
+        // the way back failed: the sample strategy or a learner may still point at a config of this reset
+        unrestored_configs_.push_back(std::move(new_config));
+        for (auto& view_config : new_view_configs) {
+          unrestored_configs_.push_back(std::move(view_config));
+        }
+        throw;
       }
     }
     throw;

@@ -293,8 +293,8 @@ class RF : public GBDT {
     CHECK_EQ(hessians, nullptr);
     CheckCanAddTrees();
     #ifdef USE_CUDA
-    if (forest_history_lost_) {
-      Log::Fatal("A failed parameter reset lost the rounding history of the random forest's classes; "
+    if (forest_reset_failed_) {
+      Log::Fatal("A parameter reset failed while the random forest's growth slots took it; "
                  "create a new Booster to continue training");
     }
     #endif  // USE_CUDA
@@ -870,7 +870,8 @@ class RF : public GBDT {
    *  (see TrainOneIterForest) */
   void ReleaseForestSlots() {
     #ifdef USE_CUDA
-    if (forest_trainer_ != nullptr && forest_rounds_.empty() && !ForestSlotsKeepHistory()) {
+    if (forest_trainer_ != nullptr && forest_rounds_.empty() &&
+        !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef)) {
       forest_trainer_.reset();
     }
     if (forest_rounds_.empty()) {
@@ -1231,8 +1232,8 @@ class RF : public GBDT {
   int forest_auto_size_groups_ = 0;
   double forest_auto_size_ms_ = 0.0;
   std::unique_ptr<CUDAForestTrainer> forest_trainer_;
-  /*! \brief AbandonOwnGrowthSlots dropped slots that kept history: no further trees */
-  bool forest_history_lost_ = false;
+  /*! \brief A slot failed to take a config (ResetOwnGrowthSlots): no further trees */
+  bool forest_reset_failed_ = false;
   /*! \brief see TrainOneIter */
   bool forest_left_ = false;
   /*! \brief rounds grown ahead, oldest first */
@@ -1617,20 +1618,18 @@ class RF : public GBDT {
 
   #ifdef USE_CUDA
   void ResetOwnGrowthSlots(const Config* config) override {
-    if (forest_trainer_ != nullptr) {
-      forest_trainer_->ResetConfig(config);
+    if (forest_trainer_ == nullptr) {
+      return;
     }
-  }
-
-  void AbandonOwnGrowthSlots() override {
-    forest_history_lost_ = forest_history_lost_ || (forest_trainer_ != nullptr && ForestSlotsKeepHistory());
-    forest_trainer_.reset();
-  }
-
-  /*! \brief Whether the forest slots hold what later trees depend on: under fixedpoint error feedback a class's
-   *  rounding residual lives in the slot that grows the class's trees */
-  bool ForestSlotsKeepHistory() const {
-    return config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef;
+    try {
+      forest_trainer_->ResetConfig(config);
+    } catch (...) {
+      // The way back cannot restore what some slots already redid (rounding residuals, sampler positions): the slots
+      // go, and no further tree is trained
+      forest_trainer_.reset();
+      forest_reset_failed_ = true;
+      throw;
+    }
   }
   #endif  // USE_CUDA
 
