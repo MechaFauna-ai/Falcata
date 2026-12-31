@@ -13238,6 +13238,9 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (cuda_wide_tree_learner_ != nullptr) return;
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
@@ -13431,6 +13434,9 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
 
 void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                                                      const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput() && cuda_tree->leaf_value_dim() > 1) {

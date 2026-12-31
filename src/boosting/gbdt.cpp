@@ -900,7 +900,6 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   if (config_->linear_tree) {
     linear_tree_ = true;
   }
-  linear_tree_learner_ = config_->linear_tree;
   ResetNesterovState();
   oob_early_stopping_.set_bag_version(train_data_ != nullptr ? train_data_->field_version() : 0);
   ResetOOBEarlyStopping();
@@ -2603,14 +2602,8 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
 double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
-void GBDT::CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_function) {
-  if (objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
-    Log::Fatal("Cannot use %s objective when fitting linear trees.", objective_function->GetName());
-  }
-}
-
 void GBDT::CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const {
-  if (linear_tree_learner_ || config_->linear_tree) {
+  if (config_->linear_tree) {
     CheckObjectiveFitsLinearTrees(objective_function);
   }
 }

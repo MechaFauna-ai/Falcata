@@ -685,7 +685,7 @@ void Booster::ResetConfig(const char* parameters) {
         } else {
           // before the reset reaches the booster, whose multi-GPU and rf variants check and change state their own way
           if (config_.linear_tree) {
-            GBDT::CheckObjectiveFitsLinearTrees(objective.get());
+            CheckObjectiveFitsLinearTrees(objective.get());
           }
           objective->Init(train_data_->metadata(), train_data_->num_data());
           if (objective_fun_ != nullptr) {
