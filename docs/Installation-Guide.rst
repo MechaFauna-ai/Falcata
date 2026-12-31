@@ -19,7 +19,10 @@ and needs an NVIDIA driver that supports CUDA 13 (R580 or newer). Older GPUs
 with CUDA 12.x for those.
 
 Everywhere else (and with ``pip install --no-binary falcata falcata``), pip
-builds the CUDA library from source, so it needs the CUDA toolkit (>= 11.0),
+builds the CUDA library from source, so it needs the CUDA toolkit (>= 11.0;
+for CUDA 13 builds **CUDA >= 13.3** is recommended, CMake refuses 13.0 due to
+a compiler fault that crashes training on ``sm_120``, and warns that 13.1 and
+13.2 are not tested),
 CMake >= 3.28, a C++17 compiler and Python >= 3.10. The source distribution
 vendors every dependency, so there is no ``git clone`` and no submodule step.
 

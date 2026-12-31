@@ -59,7 +59,7 @@ On platforms without a prebuilt wheel (or with `pip install --no-binary falcata 
 
 ### Prerequisites
 
-- **CUDA Toolkit** ≥ 11.0 (for CUDA builds; CUDA 12.x for Pascal/Volta, CUDA ≥ 12.8 for Blackwell `sm_120`)
+- **CUDA Toolkit** ≥ 11.0 (for CUDA builds; CUDA 12.x for Pascal/Volta, CUDA ≥ 12.8 for Blackwell `sm_120`, and for CUDA 13 builds **CUDA ≥ 13.3** recommended — CMake refuses 13.0 due to a compiler fault that crashes training on `sm_120`, and warns that 13.1 and 13.2 are not tested)
 - **CMake** ≥ 3.28
 - **C++17 compiler** (GCC, Clang, or MSVC; on macOS, an Apple Silicon Mac (M1 or newer) is required, and macOS 26+ for `std::to_chars`/`std::from_chars` floating-point support)
 - **Python** ≥ 3.10

@@ -285,6 +285,11 @@ endif()
 
 if(USE_CUDA)
     find_package(CUDAToolkit 11.0 REQUIRED)
+    include(cmake/CheckCudaToolkitVersion.cmake)
+    falcata_check_cuda_toolkit_version("CUDA Toolkit" "${CUDAToolkit_VERSION}")
+    if(CMAKE_CUDA_COMPILER_VERSION)
+        falcata_check_cuda_toolkit_version("CUDA compiler" "${CMAKE_CUDA_COMPILER_VERSION}")
+    endif()
     if(USE_NCCL)
         # nothing to find or link: vendored header for types, dlopen at runtime
         include_directories("${PROJECT_SOURCE_DIR}/external_libs/nccl")
