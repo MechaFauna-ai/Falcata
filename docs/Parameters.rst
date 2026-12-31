@@ -1127,7 +1127,7 @@ Learning Control Parameters
 
    -  the model file does not record that the term was left out: a loaded model starts with it, like other training state that is not saved, so continued training can add no tree (a warning says so). Rolling back to before the first tree grown without it switches it on again
 
-   -  multiclass training and the members of batched ensemble training on ``cuda`` (``Ensemble``, batched ``cv``) keep the term. If it leaves a multiclass model or a binary ensemble member without a split, a warning says so and ``quant_mode=none`` trains without it; multiclass ensemble members give no warning
+   -  in batched ensemble training on ``cuda`` (``Ensemble``, batched ``cv``), a ``binary`` member without a split is trained once more without the term, with the same rows, features and seeds; the other members are not touched. This is not done when mean early stopping is active, whose best round all members share. Multiclass training (also in ensembles) and ensemble members of other objectives keep the term. If it leaves such a multiclass model, a multiclass or ``binary``/``cross_entropy`` ensemble member without a split, a warning says so and ``quant_mode=none`` trains without it
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 

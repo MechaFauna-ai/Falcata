@@ -242,10 +242,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from the first tree on). With a constant label and `boost_from_average=false`, such a
   model returned the exact average before; it can now split and predict less exactly, as
   non-quantized training can.
-  Not repaired: multiclass, where a warning names the cause and `quant_mode=none`;
-  binary members of batched ensemble training on CUDA (`Ensemble`, batched `cv`),
-  which warn the same way; multiclass members of batched ensemble training, which
-  keep the term and give no warning. A model whose first three trees find no split
+  A `binary` member of batched ensemble training on CUDA (`Ensemble`, batched `cv`)
+  without a split is trained once more without the term, with the same rows,
+  features and seeds, except when mean early stopping is active.
+  Not repaired: multiclass, alone or in an ensemble, `cross_entropy` ensemble members
+  and binary ones when mean early stopping is active: a warning names the cause and
+  `quant_mode=none`. A model whose first three trees find no split
   without the term either is not tried again (a random forest warns once). A model
   loaded from a file starts with the term.
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
