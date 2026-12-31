@@ -704,6 +704,11 @@ class CUDABestSplitFinder {
   int num_tasks() const { return num_tasks_; }
 
   cudaStream_t find_stream() const { return cuda_streams_[0]; }
+
+  /*! \brief Holds the searches enqueued from now on until the work already on reader_stream has finished. A split's
+   *  tree kernel reads the chosen leaf's best-split record on the tree's stream without a host wait, and the search of
+   *  that leaf's left child overwrites the same record. */
+  void OrderSearchesAfter(cudaStream_t reader_stream);
   /*! \brief cuda_plan key device_level_graph: temporarily redirect find_stream (cuda_streams_[0]) to a
    *  non-blocking capture stream during CUDA graph recording; returns the replaced stream */
   cudaStream_t ExchangeFindStream(cudaStream_t stream) {
@@ -1603,6 +1608,8 @@ class CUDABestSplitFinder {
   size_t level_node_masks_capacity_ = 0;
   size_t level_node_masks_table_bytes_ = 0;
   cudaEvent_t level_node_masks_copied_ = nullptr;
+  /*! \brief recorded on the reader stream of OrderSearchesAfter */
+  cudaEvent_t split_record_read_ = nullptr;
   bool level_node_masks_copy_pending_ = false;
   // per-leaf task lists, host (pinned) and device alike: (offset, count) per leaf slot (num_leaves_ + 2 of them; the
   // offset counts ints from the buffer start), then the lists; the level finders launch max-count blocks per leaf
