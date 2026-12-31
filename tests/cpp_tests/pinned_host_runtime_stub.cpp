@@ -43,6 +43,10 @@ Falcata::FalcataPlan& Falcata::FalcataPlan::Mutable() {
   return plan;
 }
 
+bool Falcata::FalcataPlan::ReadUnifiedMemory() {
+  return Mutable().unified_memory;
+}
+
 extern "C" {
 int __real_madvise(void* addr, size_t len, int advice);
 int __wrap_madvise(void* addr, size_t len, int advice) {
