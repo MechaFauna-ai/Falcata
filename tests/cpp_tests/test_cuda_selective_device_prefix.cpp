@@ -18,11 +18,8 @@
 #include <Falcata/utils/json11.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <random>
@@ -42,6 +39,7 @@ namespace {
 
 using json11_internal_lightgbm::Json;
 using train_harness::Booster;
+using train_harness::TempFile;
 using train_harness::Data;
 using train_harness::Dataset;
 using train_harness::LogCapture;
@@ -299,22 +297,6 @@ std::vector<std::string> GraphPlans(const std::string& graph, bool include_level
   if (include_levels_off) plans.push_back("auto,device_levels:off,device_level_graph:" + graph);
   return plans;
 }
-
-struct TempFile {
-  std::string path;
-  explicit TempFile(const std::string& name, const std::string& contents) {
-    static std::atomic<uint64_t> counter{0};
-    std::random_device rd;
-    std::ostringstream fname;
-    fname << testing::TempDir() << "/" << rd() << "_" << counter.fetch_add(1) << "_" << name;
-    path = fname.str();
-    std::ofstream out(path);
-    out << contents;
-    out.flush();
-    EXPECT_TRUE(out.good()) << "failed to write temp fixture " << path;
-  }
-  ~TempFile() { std::remove(path.c_str()); }
-};
 
 TEST_F(SelectiveDevicePrefixOnCard, SameModelAcrossObjectivesAndShapes) {
   struct Shape { int leaves; int depth; const char* extra; };

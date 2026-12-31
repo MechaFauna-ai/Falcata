@@ -45,7 +45,6 @@
     "tests/python_package_test/test_cuda_device_bynode.py": 14,
     "tests/python_package_test/test_cuda_device_graph_indirect.py": 11,
     "tests/python_package_test/test_cuda_device_level_graph_update.py": 2,
-    "tests/python_package_test/test_cuda_device_levels.py": 33,
     "tests/python_package_test/test_cuda_device_tree_default.py": 17,
     "tests/python_package_test/test_cuda_device_tree_lean_end.py": 21,
     "tests/python_package_test/test_cuda_device_tree_root_tail.py": 4,
