@@ -3,6 +3,7 @@
 
 import collections
 import importlib.util
+import json
 import os
 import signal
 import subprocess
@@ -498,3 +499,52 @@ def test_stop_skips_cleanly_ended_groups(monkeypatch):
     assert recorded == {"names": ["running", "stuck"], "timeout": runner.STOP_SECONDS}
     assert shown == ["running", "stuck", "done", "zero"]
     assert {s: signal.getsignal(s) for s in sigs} == before
+
+
+def test_file_times_are_printed_and_written(tmp_path):
+    (tmp_path / "test_a.py").write_text("import time\n\n\ndef test_slow():\n    time.sleep(0.05)\n")
+    (tmp_path / "test_b.py").write_text("def test_fast():\n    pass\n")
+    times_out = tmp_path / "out" / "times.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(_RUNNER),
+            "--processes",
+            "2",
+            "--times-out",
+            str(times_out),
+            ".",
+            "--",
+            "-q",
+            "--forked",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times json: ")), None)
+    assert line is not None, output
+    printed = json.loads(line.removeprefix("file times json: "))
+    saved = json.loads(times_out.read_text())
+    assert printed == saved
+    assert set(saved) == {"test_a.py", "test_b.py"}
+    assert all(isinstance(v, int) and v >= 1 for v in saved.values())
+
+
+def test_file_times_helper_merges_records_and_rounds(tmp_path):
+    p_a = str(tmp_path / "test_a.py")
+    p_b = str(tmp_path / "test_b.py")
+    records = [
+        {"file_seconds": p_a, "seconds": 0.2},
+        {"file_seconds": p_a, "seconds": 0.4},
+        {"file_seconds": p_b, "seconds": 2.6},
+        {"test": "test_a.py::x", "outcome": "passed"},
+    ]
+    assert runner.file_times(records, tmp_path.resolve()) == {"test_a.py": 1, "test_b.py": 3}

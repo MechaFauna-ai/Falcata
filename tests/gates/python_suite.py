@@ -89,6 +89,8 @@ class Record:
     def __init__(self, path, only=None):
         self.path = path
         self.only = only
+        self._file_by_nodeid = {}
+        self._file_seconds = collections.defaultdict(float)
 
     def _write(self, **record):
         with open(self.path, "a") as out:
@@ -101,17 +103,26 @@ class Record:
     def pytest_collection_finish(self, session):
         self._write(rootdir=str(session.config.rootpath))
         for item in session.items:
-            self._write(collected=item.nodeid, file=str(item.path))
+            path = str(item.path)
+            self._file_by_nodeid[item.nodeid] = path
+            self._write(collected=item.nodeid, file=path)
 
     def pytest_runtest_logfinish(self, nodeid, location):
         self._write(ran=nodeid)
 
     def pytest_runtest_logreport(self, report):
+        path = self._file_by_nodeid.get(report.nodeid)
+        if path is not None:
+            self._file_seconds[path] += float(getattr(report, "duration", 0.0) or 0.0)
         outcome = report.outcome
         if hasattr(report, "wasxfail"):
             outcome = "xpassed" if report.passed else "xfailed"
         if outcome != "passed" or report.when == "call":
             self._write(test=report.nodeid, outcome=outcome)
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        for path, seconds in sorted(self._file_seconds.items()):
+            self._write(file_seconds=path, seconds=seconds)
 
 
 def run_pytest(record, only, args):
@@ -147,6 +158,15 @@ def missing_outcomes(records):
 
 def counted(worst):
     return ", ".join(f"{n} {o}" for o, n in sorted(collections.Counter(worst.values()).items()))
+
+
+def file_times(records, cwd):
+    """Per-file elapsed seconds rounded up to at least 1 s, matching python_suite_times.json."""
+    totals = collections.defaultdict(float)
+    for r in records:
+        if "file_seconds" in r:
+            totals[_display_path(r["file_seconds"], cwd)] += float(r["seconds"])
+    return {path: max(1, round(seconds)) for path, seconds in sorted(totals.items())}
 
 
 def coverage_errors(collected, ran):
@@ -334,6 +354,7 @@ def main(argv):
     parser.add_argument("paths", nargs="+")
     parser.add_argument("--processes", type=int, default=4)
     parser.add_argument("--threads", type=int, default=0, help="per process; 0: the CPUs divided among them")
+    parser.add_argument("--times-out", type=Path, default=None, help="optional path to write measured per-file JSON")
     args = parser.parse_args(argv[:split_at])
     options = argv[split_at + 1 :]
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -431,6 +452,14 @@ def main(argv):
         + ", ".join(f"group {g.name} {g.seconds:.0f}s" for g in groups)
         + ")"
     )
+    measured = file_times(beside + retried, cwd)
+    if measured:
+        print("file times json: " + json.dumps(measured, separators=(",", ":"), sort_keys=True))
+        if args.times_out is not None:
+            tmp_out = args.times_out.with_suffix(args.times_out.suffix + ".tmp")
+            args.times_out.parent.mkdir(parents=True, exist_ok=True)
+            tmp_out.write_text(json.dumps(measured, indent=4, sort_keys=True) + "\n")
+            tmp_out.replace(args.times_out)
     for test in sorted(t for t, o in worst.items() if o == "failed"):
         print(f"FAILED {test}")
     for error in errors:
