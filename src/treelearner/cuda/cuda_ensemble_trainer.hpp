@@ -133,6 +133,13 @@ struct EnsembleTrainResult {
   std::vector<double> oof_predictions;            // length num_data when CV + return_oof
   std::vector<double> member_train_priors;        // length K (effective positive rate for binary/focal; 0 otherwise)
   int global_best_iteration = 0;                  // 1-based when kMeanAcrossFolds
+  /*! \brief Binary fixed-point members without a split, to be trained once without the safety term */
+  std::vector<int> splitless_retry_members;
+  std::vector<bool> member_has_split;             // length K, of the returned models
+  /*! \brief Members without a split that the caller is to be warned about */
+  int splitless_warned = 0;
+  /*! \brief Where the time limit of this call ended (meaningful only with one) */
+  std::chrono::steady_clock::time_point deadline;
   EnsembleRunStats stats;
 };
 
@@ -177,7 +184,8 @@ class CUDAEnsembleTrainer {
                       const uint8_t* base_exempt_fold = nullptr,
                       bool is_multigpu_shard = false,
                       int force_constant_hessian = -1,
-                      bool is_shared_gpu_shard = false);
+                      bool is_shared_gpu_shard = false,
+                      bool quant_ridge_off = false);
   ~CUDAEnsembleTrainer();
 
   /*! \brief True only when a categorical feature exceeds the 256-bin SMEM split-finder limit
@@ -580,6 +588,8 @@ class MultiGPUValidMeanBarrier {
   int num_class_ = 1;
   bool is_constant_hessian_ = false;
   bool shared_feature_sampling_ = false;
+  /*! \brief grow every member without the safety term of fixed-point quantized training */
+  const bool quant_ridge_off_;
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_base_exempt_fold_ = false;
