@@ -1014,7 +1014,7 @@ struct Config {
   // desc = categorical features are used for splits as normal but are not used in the linear models
   // desc = missing values should not be encoded as ``0``. Use ``np.nan`` for Python, ``NA`` for the CLI, and ``NA``, ``NA_real_``, or ``NA_integer_`` for R
   // desc = it is recommended to rescale data before training so that features have similar mean and standard deviation
-  // desc = **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
+  // desc = **Note**: works with ``cpu``, ``cuda`` and ``metal`` device types and the ``serial`` tree learner, or with ``tree_learner=feature`` on ``device_type=cuda`` and ``num_gpu>1``
   // desc = **Note**: the ``regression_l1``, ``quantile``, ``mape`` and ``multi_quantile`` objectives are not supported with linear tree boosting
   // desc = **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
   // desc = **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``

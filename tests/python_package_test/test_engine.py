@@ -4604,6 +4604,35 @@ def test_linear_tree_refuses_quantile_in_ensemble_members():
         ensemble.fit(X, y)
 
 
+def test_linear_tree_refuses_leaf_renewing_objective_passed_as_a_prediction_task():
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"task": "predict", "objective": "quantile", "linear_tree": True, "verbose": -1}
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=1)
+
+
+def test_linear_tree_refuses_refit_of_linear_trees_with_leaf_renewing_objective():
+    X, y = make_synthetic_regression(n_samples=200)
+    linear = lgb.train({"objective": "regression", "linear_tree": True, "verbose": -1}, lgb.Dataset(X, label=y), 2)
+    # continued training may add constant trees of a renewing objective, but the linear ones cannot be refitted to it
+    continued = lgb.train(
+        {"objective": "quantile", "verbose": -1},
+        lgb.Dataset(X, label=y),
+        num_boost_round=2,
+        init_model=linear,
+        keep_training_booster=True,
+    )
+    model = continued.model_to_string()
+    match = "Cannot use quantile objective when fitting linear trees"
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit(X, y)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit_many(X, [y, y + 1])
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit(X, y, dataset_params={"linear_tree": False})
+    assert continued.model_to_string() == model
+
+
 @pytest.mark.parametrize("objective", ["huber", "fair", "custom"])
 def test_linear_tree_keeps_objectives_without_leaf_renewal(objective):
     X, y = make_synthetic_regression(n_samples=200)

@@ -54,7 +54,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `boosting=rf` with `row_mult` gave rows outside the previous bag the gradient of another row after `Dataset.set_label` during training, on all devices.
 - Changed: `linear_tree=true` with `objective=quantile`, `mape` or `multi_quantile` is now an error, as with
   `regression_l1`. Linear leaves did not use the leaf outputs these objectives renew, so the models predicted
-  clearly worse without saying so (#1555). `refit` of such a model is refused too; it still loads and predicts.
+  clearly worse without saying so (#1555). `refit` of linear trees with these objectives is refused too, also
+  after continued training; existing models still load and predict.
 - Fixed: `linear_tree=true` could diverge with row weights or other varying Hessians, mostly with quantized gradients: a
   leaf can hold fewer rows than `min_data_in_leaf`, because the split search only estimates the counts. A leaf with fewer
   complete rows than that now keeps its constant output, on the CPU, CUDA and Metal (#1548).

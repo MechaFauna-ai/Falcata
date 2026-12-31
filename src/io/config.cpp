@@ -1877,9 +1877,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (zero_as_missing) {
       Log::Fatal("zero_as_missing must be false when fitting linear trees.");
     }
-    // these replace leaf outputs by residual percentiles, which linear leaves do not predict with (#1555)
-    if (objective == std::string("regression_l1") || objective == std::string("quantile") ||
-        objective == std::string("mape") || objective == std::string("multi_quantile")) {
+    // these replace leaf outputs by residual percentiles, which linear leaves do not predict with (#1555). Only for
+    // fitting tasks, so a training config can be reused to predict; GBDT checks the objective it actually trains.
+    if ((task == TaskType::kTrain || task == TaskType::KRefitTree) &&
+        (objective == std::string("regression_l1") || objective == std::string("quantile") ||
+         objective == std::string("mape") || objective == std::string("multi_quantile"))) {
       Log::Fatal("Cannot use %s objective when fitting linear trees.", objective.c_str());
     }
   }
