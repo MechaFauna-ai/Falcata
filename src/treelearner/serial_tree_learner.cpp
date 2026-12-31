@@ -2494,7 +2494,13 @@ inline double ObliviousCalcLeafOutput(double sum_g, double sum_h, data_size_t cn
       sum_g, sum_h, l1, l2, max_delta, ps, cnt, parent_output);
 }
 
-inline double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
+// force-inlined: it runs for every threshold of every leaf, and a call costs constant-Hessian training
+#if defined(_MSC_VER)
+__forceinline
+#else
+__attribute__((always_inline)) inline
+#endif
+double ObliviousCalcLeafGain(double sum_g, double sum_h, data_size_t cnt,
                                     double parent_output, const Config* cfg,
                                     double extra_l2 = 0.0, bool use_smoothing = true) {
   if (cnt <= 0) {
@@ -3527,13 +3533,17 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
         const data_size_t row = l_idx[j];
         item.lg += static_cast<double>(gradients_[row]);
         item.lh += static_cast<double>(hessians_[row]);
-        item.lmin_h = std::min(item.lmin_h, static_cast<double>(hessians_[row]));
+        if (!uniform_positive_hess) {  // only the gain bound reads the minima
+          item.lmin_h = std::min(item.lmin_h, static_cast<double>(hessians_[row]));
+        }
       }
       for (data_size_t j = 0; j < item.rc; ++j) {
         const data_size_t row = r_idx[j];
         item.rg += static_cast<double>(gradients_[row]);
         item.rh += static_cast<double>(hessians_[row]);
-        item.rmin_h = std::min(item.rmin_h, static_cast<double>(hessians_[row]));
+        if (!uniform_positive_hess) {  // only the gain bound reads the minima
+          item.rmin_h = std::min(item.rmin_h, static_cast<double>(hessians_[row]));
+        }
       }
 
       const double pout = leaf_out[static_cast<size_t>(item.left_leaf)];
