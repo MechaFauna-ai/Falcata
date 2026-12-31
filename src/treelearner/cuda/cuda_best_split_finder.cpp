@@ -89,6 +89,10 @@ CUDABestSplitFinder::~CUDABestSplitFinder() {
     CUDA_CLEANUP_NOTHROW(FreePinnedHost(pinned_leaf_best_split_info_));
     pinned_leaf_best_split_info_ = nullptr;
   }
+  if (split_record_read_ != nullptr) {
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(split_record_read_));
+    split_record_read_ = nullptr;
+  }
   bool masks_drained = true;
   if (level_node_masks_copied_ != nullptr) {
     const cudaError_t sync_err = cudaEventSynchronize(level_node_masks_copied_);
@@ -1773,6 +1777,19 @@ void CUDABestSplitFinder::FindBestSplitsForLevel(
   if (FalcataDebug().dump) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
     Log::Warning("[stage] level-syncbest clean");
+  }
+}
+
+void CUDABestSplitFinder::OrderSearchesAfter(cudaStream_t reader_stream) {
+  if (split_record_read_ == nullptr) {
+    split_record_read_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(split_record_read_, reader_stream));
+  // the searches write the records from these streams (under SetExecStream every one is the exec stream) or, with no
+  // exec stream, from the default stream, which waits for the tree's stream because that one is then a blocking stream
+  // (the learner's cuda_tree_stream_; the non-blocking multiclass tree stream only comes with an exec stream)
+  for (cudaStream_t stream : cuda_streams_) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream, split_record_read_, 0));
   }
 }
 

@@ -10125,6 +10125,8 @@ int CUDASingleGPUTreeLearner::ApplySplit(CUDATree* tree, const CUDASplitInfo* be
     }
   }
   CHECK_EQ(right_leaf_index, expected_right_leaf_index);
+  // the tree kernels above read best_split_info asynchronously
+  cuda_best_split_finder_->OrderSearchesAfter(tree->tree_stream());
 
   BynodeKeySplit(leaf_index, right_leaf_index);
   if (vec_num_targets_ > 1) {
