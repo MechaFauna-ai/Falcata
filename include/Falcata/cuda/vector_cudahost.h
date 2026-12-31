@@ -55,26 +55,39 @@ class FLC_config_ {
     return ov >= 0 ? (ov != 0) : pin_host_allocs;
   }
 
+  // Whether CHAllocator asks the kernel for huge pages behind the calling thread's large pageable buffers: only
+  // inside a ScopedPinHostAllocs that says so (ShouldUseHugePageHostBins), never by default.
+  static inline bool HugePageHostAllocs() {
+    return huge_page_host_allocs();
+  }
+
   class ScopedPinHostAllocs {
    public:
-    explicit ScopedPinHostAllocs(bool pin)
-        : prev_(pin_host_allocs_override()) {
+    explicit ScopedPinHostAllocs(bool pin, bool huge_pages = false)
+        : prev_(pin_host_allocs_override()), prev_huge_pages_(huge_page_host_allocs()) {
       pin_host_allocs_override() = pin ? 1 : 0;
+      huge_page_host_allocs() = huge_pages;
     }
     ~ScopedPinHostAllocs() {
       pin_host_allocs_override() = prev_;
+      huge_page_host_allocs() = prev_huge_pages_;
     }
     ScopedPinHostAllocs(const ScopedPinHostAllocs&) = delete;
     ScopedPinHostAllocs& operator=(const ScopedPinHostAllocs&) = delete;
 
    private:
     int8_t prev_;
+    bool prev_huge_pages_;
   };
 
  private:
   static inline int8_t& pin_host_allocs_override() {
     static thread_local int8_t override_val = -1;
     return override_val;
+  }
+  static inline bool& huge_page_host_allocs() {
+    static thread_local bool huge_pages = false;
+    return huge_pages;
   }
 };
 
@@ -127,13 +140,10 @@ struct CHAllocator {
         }
       } else if (FLC_config_::current_device == lgbm_device_cuda && HostHugePageBytes() > 0 &&
                  n*sizeof(T) >= HostHugePageBytes()) {
-        // pageable bins of a large matrix: huge-page aligned. Huge pages are only asked for where the GPU reads
-        // these bins in place (CUDAColumnData aliases them). Elsewhere the request costs far more than the page
-        // faults it saves once free memory is fragmented: with the kernel's default defrag=madvise, every first
-        // touch then stops to compact memory, on all threads at once.
+        // pageable bins of a large matrix: huge-page aligned, and backed by huge pages if the caller asked for them
         ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), HostHugePageBytes()));
         #if defined(__linux__)
-          if (ptr != NULL && CUDADeviceSharesHostMemory()) {
+          if (ptr != NULL && FLC_config_::HugePageHostAllocs()) {
             madvise(ptr, n*sizeof(T), MADV_HUGEPAGE);  // a hint: its result does not matter
           }
         #endif
