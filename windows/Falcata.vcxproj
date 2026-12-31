@@ -284,6 +284,7 @@
     <ClInclude Include="..\src\io\multi_val_sparse_bin.hpp" />
     <ClInclude Include="..\src\io\parser.hpp" />
     <ClInclude Include="..\src\io\sparse_bin.hpp" />
+    <ClInclude Include="..\src\io\worker_sample_check.hpp" />
     <ClInclude Include="..\src\metric\binary_metric.hpp" />
     <ClInclude Include="..\src\metric\map_metric.hpp" />
     <ClInclude Include="..\src\metric\rank_metric.hpp" />
@@ -374,6 +375,7 @@
     <ClCompile Include="..\src\io\multi_val_sparse_bin.cpp" />
     <ClCompile Include="..\src\io\parser.cpp" />
     <ClCompile Include="..\src\io\sparse_bin.cpp" />
+    <ClCompile Include="..\src\io\worker_sample_check.cpp" />
     <ClCompile Include="..\src\io\train_share_states.cpp" />
     <ClCompile Include="..\src\io\tree.cpp" />
     <ClCompile Include="..\src\io\zlib_codec.cpp" />

@@ -41,6 +41,7 @@
 
 #include "init_score_layout.hpp"
 #include "parser.hpp"
+#include "worker_sample_check.hpp"
 
 namespace Falcata {
 
@@ -1460,6 +1461,9 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
   } else {
     // if have multi-machines, need to find bin distributed
     // different machines will find bin for different features
+    worker_sample::WarnOnSkewedSamples(sample_values, num_per_col, num_col, num_total_features, total_sample_size,
+                                       ignore_features_, feature_names_,
+                                       static_cast<uint64_t>(config_.data_random_seed));
     int num_machines = Network::num_machines();
     int rank = Network::rank();
     // start and len will store the process feature indices for different machines
@@ -2091,6 +2095,13 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
     }
     OMP_THROW_EX();
   } else {
+    {
+      const std::vector<int> num_per_col = Common::VectorSize<double>(sample_values);
+      worker_sample::WarnOnSkewedSamples(Common::Vector2Ptr<double>(&sample_values).data(), num_per_col.data(),
+                                         static_cast<int>(sample_values.size()), dataset->num_total_features_,
+                                         sample_data.size(), ignore_features_, feature_names_,
+                                         static_cast<uint64_t>(config_.data_random_seed));
+    }
     // start and len will store the process feature indices for different machines
     // machine i will find bins for features in [ start[i], start[i] + len[i] )
     std::vector<int> start(num_machines);

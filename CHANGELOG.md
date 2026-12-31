@@ -594,6 +594,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: a parameter reset of a CUDA random forest that grows several trees at once no longer reads the freed old
   configuration. If such a reset fails part-way, the booster still predicts and saves but refuses further
   training and model changes.
+- Added: distributed training (several machines, with Dask, the C API or the command line) logs one warning when the
+  machines' samples of a feature differ strongly, as with rows sorted or grouped by a feature. It names the features
+  and asks for shuffled rows: the bins of a feature come from the rows of one machine only, so sorted data can cost
+  much accuracy (RMSE 0.52 instead of 0.13 in a test, GitHub issue 1441). Bins and models do not change. The check
+  runs once per dataset. In socket tests on a loaded machine, the time spent in it was 0.6 to 44 ms (median time of its
+  computation plus median time of its exchange): 0.2% to 1.3% of the construction of the dataset with 2 machines, and
+  0.4% to 11.5% with 3 machines, the most with 20,000 rows per machine.
 
 ## [1.4.0] - 2026-12-19
 

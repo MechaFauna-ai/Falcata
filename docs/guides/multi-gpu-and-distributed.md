@@ -107,6 +107,12 @@ booster.free_network()
 
 For MPI clusters, build Falcata with `-DUSE_MPI=ON` and launch CPU workers via `mpirun`.
 
+### Row Order and Bin Finding
+
+Every machine finds the bins of a block of the features, from its own rows only, and sends them to the others. If the rows were sorted or grouped before they were divided among the machines (by a feature, by the label, by date or by customer), the bins of a feature cover only the range that one machine holds, and the model can be much less accurate. In a test with 20,000 rows on 2 workers, sorting the rows by an informative feature raised the root mean square error from 0.13 to 0.52.
+
+Falcata compares the machines' samples of every feature while it builds the dataset. When they differ strongly, **every machine logs one warning** that names the features by index and name (largest difference first, as many as fit into one log line and at most 8, then the number of the others, with the machine that differs most; arrays and data frames show the default name `Column_<index>`, text files with a header their column names) and asks you to shuffle the rows before dividing them. This happens in every way into distributed training: Python and Dask, the C API and the command line, with data in memory or in text files. Bins and models are not changed. The warning is shown at `verbosity >= 0`. It is a rule of thumb for strong differences, not a statistical test: a mild order can stay unnoticed. A difference can be intended, for example one region per machine; then the warning can be ignored. Shuffle by `df.sample(frac=1, random_state=0)` before the split, and for ranking data shuffle whole queries together with their group sizes, never single rows.
+
 ---
 
 ## Dask Integration
@@ -155,4 +161,4 @@ local_model = model.to_local()
 local_model.booster_.save_model("dask_model.falb")
 ```
 
-`DaskFalcataClassifier` finds the classes over all workers before training, so a worker may lack rows of a class. Only the distinct labels and their counts are sent to the client, and `class_weight="balanced"` uses the counts of all workers. Shuffle data that is sorted by the label or by a feature: the bin boundaries of a feature come from the rows of one worker, so sorted partitions cost accuracy.
+`DaskFalcataClassifier` finds the classes over all workers before training, so a worker may lack rows of a class. Only the distinct labels and their counts are sent to the client, and `class_weight="balanced"` uses the counts of all workers. Shuffle data that is sorted by the label or by a feature: the bin boundaries of a feature come from the rows of one worker, so sorted partitions cost accuracy (see [Row Order and Bin Finding](#row-order-and-bin-finding); Falcata warns about it).
