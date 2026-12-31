@@ -126,10 +126,12 @@ struct CHAllocator {
         }
       } else if (FLC_config_::current_device == lgbm_device_cuda && HostHugePageBytes() > 0 &&
                  n*sizeof(T) >= HostHugePageBytes()) {
-        // pageable bins of a large matrix: huge-page aligned, and the kernel may back
-        // them with huge pages (far fewer first-touch faults and TLB misses)
+        // pageable bins of a large matrix: huge-page aligned. ARM also asks the kernel to back them with huge pages,
+        // which CUDAColumnData uses in place on GPUs that share the host's memory (Jetson). x86 has no such GPU, and
+        // there the request made construction slower: with Linux's default defrag=madvise, every first touch stops
+        // to compact memory once free memory is fragmented, on all threads at once.
         ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), HostHugePageBytes()));
-        #if defined(__linux__)
+        #if defined(__linux__) && defined(__aarch64__)
           if (ptr != NULL) {
             madvise(ptr, n*sizeof(T), MADV_HUGEPAGE);  // a hint: its result does not matter
           }
