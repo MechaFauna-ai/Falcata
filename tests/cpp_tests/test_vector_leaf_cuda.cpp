@@ -286,6 +286,7 @@ struct Model {
     EXPECT_TRUE(err.empty()) << err;
     std::vector<int> out;
     for (const Json& t : j["tree_info"].array_items()) out.push_back(t["num_leaves"].int_value());
+    EXPECT_FALSE(out.empty());
     return out;
   }
 
@@ -482,6 +483,7 @@ Matrix MakeMultiTargetLabels(int num_targets, uint32_t seed = 20260902) {
 void AssertSameLeafPartition(const std::vector<double>& a, const std::vector<double>& b, int32_t rows) {
   ASSERT_EQ(a.size(), b.size());
   const int trees = static_cast<int>(a.size() / rows);
+  ASSERT_GT(trees, 0);
   for (int t = 0; t < trees; ++t) {
     std::set<std::pair<int64_t, int64_t>> pairs;
     std::set<int64_t> left, right;
@@ -1257,7 +1259,9 @@ TEST_F(VectorLeafCudaOnCard, MaxBinMinGainPlateauExtremeAndMissing) {
         const auto vhp = vh.PredictCpu(m.x, 2500, 8);
         const auto vcp = vc.PredictCpu(m.x, 2500, 8);
         if (scalar_mg >= 1e8) {
-          for (int nl : vh.TreeNumLeaves()) EXPECT_EQ(nl, 1);
+          const std::vector<int> leaves = vh.TreeNumLeaves();
+          ASSERT_FALSE(leaves.empty());
+          for (int nl : leaves) EXPECT_EQ(nl, 1);
           EXPECT_EQ(vh.TreeInfoJson(), vc.TreeInfoJson());
           AssertBitEqual(vhp, vcp);
         } else {
