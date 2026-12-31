@@ -90,6 +90,7 @@ class Record:
         self.path = path
         self.only = only
         self._file_by_nodeid = {}
+        self._started = {}
         self._file_seconds = collections.defaultdict(float)
 
     def _write(self, **record):
@@ -107,13 +108,17 @@ class Record:
             self._file_by_nodeid[item.nodeid] = path
             self._write(collected=item.nodeid, file=path)
 
+    def pytest_runtest_logstart(self, nodeid, location):
+        self._started[nodeid] = time.monotonic()
+
     def pytest_runtest_logfinish(self, nodeid, location):
+        started = self._started.pop(nodeid, None)
+        path = self._file_by_nodeid.get(nodeid)
+        if started is not None and path is not None:
+            self._file_seconds[path] += max(0.0, time.monotonic() - started)
         self._write(ran=nodeid)
 
     def pytest_runtest_logreport(self, report):
-        path = self._file_by_nodeid.get(report.nodeid)
-        if path is not None:
-            self._file_seconds[path] += float(getattr(report, "duration", 0.0) or 0.0)
         outcome = report.outcome
         if hasattr(report, "wasxfail"):
             outcome = "xpassed" if report.passed else "xfailed"
@@ -161,12 +166,27 @@ def counted(worst):
 
 
 def file_times(records, cwd):
-    """Per-file elapsed seconds rounded up to at least 1 s, matching python_suite_times.json."""
+    """Per-file elapsed seconds rounded to at least 1 s, matching python_suite_times.json."""
     totals = collections.defaultdict(float)
     for r in records:
         if "file_seconds" in r:
             totals[_display_path(r["file_seconds"], cwd)] += float(r["seconds"])
     return {path: max(1, round(seconds)) for path, seconds in sorted(totals.items())}
+
+
+def incomplete_files(files, file_by_nodeid, ran, again, rerun, missing_nodes, groups, measured_files):
+    """Files whose timing is incomplete because a test, retry, or group did not finish cleanly."""
+    incomplete = set()
+    for nodeid, path in file_by_nodeid.items():
+        if ran[nodeid] != 1 or (nodeid in again and rerun[nodeid] != 1) or nodeid in missing_nodes:
+            incomplete.add(path)
+    for g in groups:
+        if not g.ended or g.process.returncode not in (0, 1, 5):
+            incomplete.update(g.files)
+    for path in files:
+        if path not in measured_files:
+            incomplete.add(path)
+    return sorted(incomplete)
 
 
 def coverage_errors(collected, ran):
@@ -354,7 +374,6 @@ def main(argv):
     parser.add_argument("paths", nargs="+")
     parser.add_argument("--processes", type=int, default=4)
     parser.add_argument("--threads", type=int, default=0, help="per process; 0: the CPUs divided among them")
-    parser.add_argument("--times-out", type=Path, default=None, help="optional path to write measured per-file JSON")
     args = parser.parse_args(argv[:split_at])
     options = argv[split_at + 1 :]
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -435,7 +454,9 @@ def main(argv):
     errors = coverage_errors(collected, ran)
     rerun = collections.Counter(r["ran"] for r in second if "ran" in r)
     errors += [f"skipped beside others and not run again exactly once: {t}" for t in sorted(again) if rerun[t] != 1]
-    errors += [e for g in groups for e in missing_outcomes(read(g.record))]
+    missing_list = [e for g in groups for e in missing_outcomes(read(g.record))]
+    missing_nodes = {e.removeprefix("finished without an outcome: ") for e in missing_list}
+    errors += missing_list
     # exit 5: a group of files whose tests are all skipped at import
     errors += [
         f"group {g.name} ended with exit {g.process.returncode}" for g in groups if g.process.returncode not in (0, 5)
@@ -453,13 +474,13 @@ def main(argv):
         + ")"
     )
     measured = file_times(beside + retried, cwd)
+    incomplete = incomplete_files(files, file_by_nodeid, ran, again, rerun, missing_nodes, groups, measured)
+    for path in incomplete:
+        measured.pop(path, None)
     if measured:
         print("file times json: " + json.dumps(measured, separators=(",", ":"), sort_keys=True))
-        if args.times_out is not None:
-            tmp_out = args.times_out.with_suffix(args.times_out.suffix + ".tmp")
-            args.times_out.parent.mkdir(parents=True, exist_ok=True)
-            tmp_out.write_text(json.dumps(measured, indent=4, sort_keys=True) + "\n")
-            tmp_out.replace(args.times_out)
+    if incomplete:
+        print("file times incomplete: " + json.dumps(incomplete, separators=(",", ":")))
     for test in sorted(t for t, o in worst.items() if o == "failed"):
         print(f"FAILED {test}")
     for error in errors:

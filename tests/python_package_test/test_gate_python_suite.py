@@ -501,18 +501,15 @@ def test_stop_skips_cleanly_ended_groups(monkeypatch):
     assert {s: signal.getsignal(s) for s in sigs} == before
 
 
-def test_file_times_are_printed_and_written(tmp_path):
+def test_file_times_are_printed_and_times_out_is_removed(tmp_path):
     (tmp_path / "test_a.py").write_text("import time\n\n\ndef test_slow():\n    time.sleep(0.05)\n")
     (tmp_path / "test_b.py").write_text("def test_fast():\n    pass\n")
-    times_out = tmp_path / "out" / "times.json"
     result = subprocess.run(
         [
             sys.executable,
             str(_RUNNER),
             "--processes",
             "2",
-            "--times-out",
-            str(times_out),
             ".",
             "--",
             "-q",
@@ -532,10 +529,117 @@ def test_file_times_are_printed_and_written(tmp_path):
     line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times json: ")), None)
     assert line is not None, output
     printed = json.loads(line.removeprefix("file times json: "))
-    saved = json.loads(times_out.read_text())
-    assert printed == saved
-    assert set(saved) == {"test_a.py", "test_b.py"}
-    assert all(isinstance(v, int) and v >= 1 for v in saved.values())
+    assert set(printed) == {"test_a.py", "test_b.py"}
+    assert all(isinstance(v, int) and v >= 1 for v in printed.values())
+    assert "file times incomplete:" not in result.stdout
+
+    rejected = subprocess.run(
+        [sys.executable, str(_RUNNER), "--times-out", str(tmp_path / "times.json"), ".", "--", "-q"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert rejected.returncode == 2
+    assert "unrecognized arguments: --times-out" in rejected.stderr
+
+
+def test_killed_fork_is_timed_by_parent_not_crash_report(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "test_slow_kill.py": (
+                "import os\nimport signal\nimport time\n\n\n"
+                "def test_dies():\n"
+                "    time.sleep(1.6)\n"
+                "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            ),
+        },
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "FAILED test_slow_kill.py::test_dies" in output, output
+    line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times json: ")), None)
+    assert line is not None, output
+    printed = json.loads(line.removeprefix("file times json: "))
+    assert printed["test_slow_kill.py"] >= 2, printed
+    assert "file times incomplete:" not in result.stdout, output
+
+
+def test_incomplete_file_is_not_printed_as_a_small_time(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "test_a.py": "def test_passes():\n    pass\n",
+            "conftest.py": "import os\n\n\ndef pytest_runtest_logstart(nodeid):\n"
+            "    if 'test_b.py' in nodeid:\n        os._exit(0)\n",
+            "test_b.py": "def test_first():\n    pass\n",
+        },
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "did not run: test_b.py::test_first" in output, output
+    json_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times json: ")), None)
+    printed = json.loads(json_line.removeprefix("file times json: ")) if json_line else {}
+    assert "test_b.py" not in printed, output
+    inc_line = next((ln for ln in result.stdout.splitlines() if ln.startswith("file times incomplete: ")), None)
+    assert inc_line is not None, output
+    incomplete = json.loads(inc_line.removeprefix("file times incomplete: "))
+    assert "test_b.py" in incomplete, output
+
+
+def test_stuck_group_exits_125_and_marks_file_incomplete(tmp_path):
+    patch = "end = runner.end_session\nrunner.end_session = lambda process: end(process) and False\n"
+    status, output = _run_patched(
+        tmp_path,
+        patch,
+        {
+            "test_a.py": "def test_passes():\n    pass\n",
+        },
+    )
+    assert status == 125, output
+    assert "group 1 left processes that did not end" in output, output
+    json_line = next((ln for ln in output.splitlines() if ln.startswith("file times json: ")), None)
+    printed = json.loads(json_line.removeprefix("file times json: ")) if json_line else {}
+    assert "test_a.py" not in printed, output
+    inc_line = next((ln for ln in output.splitlines() if ln.startswith("file times incomplete: ")), None)
+    assert inc_line is not None, output
+    assert json.loads(inc_line.removeprefix("file times incomplete: ")) == ["test_a.py"], output
+
+
+def test_record_times_parent_interval_and_ignores_report_duration(tmp_path, monkeypatch):
+    clock = iter([10.0, 12.4, 20.0, 20.6])
+    monkeypatch.setattr(runner.time, "monotonic", lambda: next(clock))
+    record_path = tmp_path / "record.jsonl"
+    rec = runner.Record(record_path)
+    p_a = str(tmp_path / "test_a.py")
+    rec._file_by_nodeid = {"test_a.py::t1": p_a, "test_a.py::t2": p_a}
+
+    class FakeReport:
+        def __init__(self, nodeid, when, outcome, duration):
+            self.nodeid = nodeid
+            self.when = when
+            self.outcome = outcome
+            self.duration = duration
+            self.passed = outcome == "passed"
+
+    rec.pytest_runtest_logstart("test_a.py::t1", (p_a, 1, "t1"))
+    rec.pytest_runtest_logreport(FakeReport("test_a.py::t1", "???", "failed", 0.00002))
+    rec.pytest_runtest_logfinish("test_a.py::t1", (p_a, 1, "t1"))
+    # Duplicate logfinish without a new logstart must not double count.
+    rec.pytest_runtest_logfinish("test_a.py::t1", (p_a, 1, "t1"))
+
+    rec.pytest_runtest_logstart("test_a.py::t2", (p_a, 2, "t2"))
+    rec.pytest_runtest_logreport(FakeReport("test_a.py::t2", "setup", "passed", 50.0))
+    rec.pytest_runtest_logreport(FakeReport("test_a.py::t2", "call", "passed", 50.0))
+    rec.pytest_runtest_logreport(FakeReport("test_a.py::t2", "teardown", "passed", 50.0))
+    rec.pytest_runtest_logfinish("test_a.py::t2", (p_a, 2, "t2"))
+    rec.pytest_sessionfinish(None, 0)
+
+    records = runner.read(record_path)
+    assert runner.file_times(records, tmp_path.resolve()) == {"test_a.py": 3}
 
 
 def test_file_times_helper_merges_records_and_rounds(tmp_path):
