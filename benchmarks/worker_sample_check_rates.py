@@ -110,7 +110,7 @@ def timing(machines, rows_per_machine, num_features, repeats):
         parts = fake_cluster.split_rows(rng.permutation(total_rows), machines)
         params = {"verbose": 2, "num_threads": 1, "max_bin": 255}
 
-        def work(rank):
+        def work(rank, parts=parts, X=X, y=y, params=params):
             rows = parts[rank]
             start = time.perf_counter()
             cpu_start = time.thread_time()

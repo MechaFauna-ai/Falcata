@@ -5,7 +5,6 @@
 #include "worker_sample_check.hpp"
 
 #include <Falcata/network.h>
-#include <Falcata/utils/feistel_permute.hpp>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -13,7 +12,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <string>
+#include <unordered_set>
 #include <utility>
+#include <vector>
+
+#include <Falcata/utils/feistel_permute.hpp>
 
 namespace Falcata {
 
@@ -251,7 +255,7 @@ void FindSkewed(const double* gathered, int num_machines, int num_features, int 
       int highest = 0;
       int highest_k = 0;
       int lowest = 0;
-      long total_reached = 0;
+      int64_t total_reached = 0;
       Contrast best;
       for (size_t e = 0; e < events.size(); ++e) {
         const int k = events[e].second;

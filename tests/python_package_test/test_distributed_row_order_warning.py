@@ -40,7 +40,8 @@ def _construct(parts, make_dataset):
     warnings = [message for message in messages if MARK in message]
     for message in warnings:
         text = message.split("[Warning] ", 1)[1].rstrip()
-        assert len(text.encode()) < MAX_BYTES and text.endswith("."), "the warning was cut off"
+        assert len(text.encode()) < MAX_BYTES
+        assert text.endswith("."), "the warning was cut off"
     return warnings
 
 
@@ -59,7 +60,9 @@ def test_sorted_by_an_informative_feature_names_it(num_machines):
     assert len(warnings) == num_machines, "one warning on every machine"
     for text in warnings:
         assert _named(text) == {0: "Column_0"}
-        assert "Shuffle the rows (for ranking, whole queries with their group sizes) unless the split is intended" in text
+        assert (
+            "Shuffle the rows (for ranking, whole queries with their group sizes) unless the split is intended" in text
+        )
 
 
 @pytest.mark.parametrize("num_machines", [2, 4])
@@ -90,7 +93,9 @@ def test_long_warnings_keep_whole_names_and_count_the_rest(tmp_path):
     for rank, rows in enumerate(split_rows(np.argsort(X[:, 0]), 2)):
         path = tmp_path / f"part{rank}.csv"
         header = ",".join(["y", *names])
-        np.savetxt(path, np.column_stack([y[rows], X[rows]]), delimiter=",", header=header, comments="", encoding="utf-8")
+        np.savetxt(
+            path, np.column_stack([y[rows], X[rows]]), delimiter=",", header=header, comments="", encoding="utf-8"
+        )
         paths.append(str(path))
     params = {**PARAMS, "header": True, "label_column": "name:y", "pre_partition": True}
     warnings = _construct([0, 1], lambda rank: flc.Dataset(paths[rank], params=params))
@@ -167,7 +172,8 @@ def test_a_tiny_partition_does_not_silence_the_others():
     order = np.argsort(X[:, 0])
     parts = [order[:5000], order[5000:9995], order[9995:]]
     warnings = _construct(
-        parts, lambda rows: flc.Dataset(X[rows], label=y[rows], feature_name=NAMES, params={**PARAMS, "min_data_in_leaf": 1})
+        parts,
+        lambda rows: flc.Dataset(X[rows], label=y[rows], feature_name=NAMES, params={**PARAMS, "min_data_in_leaf": 1}),
     )
     assert len(warnings) == 3
     assert set(_named(warnings[0])) == {0}
