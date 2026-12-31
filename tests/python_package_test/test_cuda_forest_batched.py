@@ -14,6 +14,7 @@ Quantized training is run-to-run deterministic, so every quantized case compares
 use shapes whose fp64 level loop is run-to-run stable here (the graph loop off: forest slots never take it).
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -269,6 +270,109 @@ def test_forest_batched_reset_and_rollback_cuda(objective, kind, quant_mode):
         assert model == results["off"][0], name
         np.testing.assert_array_equal(pred, results["off"][1], err_msg=name)
         np.testing.assert_array_equal(train, results["off"][2], err_msg=name)
+
+
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode"),
+    [
+        ("binary", "binary", "stochastic"),
+        ("multiclass", "multiclass", "fixedpoint"),
+    ],
+)
+def test_forest_batched_reset_num_leaves_cuda(objective, kind, quant_mode):
+    # every slot takes the new leaf budget, comparing it with the config it held (a sanitizer build checks that
+    # this config is still alive)
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective")
+    reset = flc.reset_parameter(num_leaves=[15] * 4 + [31] * 4 + [7] * 4)
+    want = _train(params, OFF, X, y, 12, callbacks=[reset])
+    got = _train(params, "auto,forest_group:4", X, y, 12, callbacks=[reset])
+    _assert_same(got, want, X, "forest_group:4")
+
+
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode", "extra", "failures"),
+    [
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot",)),
+        # the learners ahead of the failing slot have already redone their residuals and samplers
+        ("multiclass", "multiclass", "fixedpoint", {"quant_bins": 128}, ("slot",)),
+        ("multiclass", "multiclass", "fixedpoint", {"feature_fraction_seed": 11}, ("slot",)),
+        ("binary", "binary", "stochastic", {}, ("slot",)),
+        # the booster's learner cannot take the kept config back: it and the sampler may keep reading the rejected one
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot", "way_back")),
+    ],
+)
+def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mode, extra, failures):
+    # a parameter reset that fails in a booster with growth slots: it raises, the model stays, no further tree is trained
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective", feature_fraction=0.6)
+    # updated by hand, so that the slots are there at the reset (train() gives them back after its last round)
+    ds = flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}, free_raw_data=False)
+    booster = flc.Booster({**params, "cuda_plan": "auto,forest_group:4"}, ds)
+    for _ in range(6):
+        booster.update()
+
+    def state():
+        return booster.current_iteration(), booster.model_to_string(), booster.predict(X[:3000]).tobytes()
+
+    before = state()
+    monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", "63")
+    if "way_back" in failures:
+        monkeypatch.setenv("FALCATA_TEST_LEARNER_RESET_THROW", str(params["num_leaves"]))
+    # the error is the last one thrown: the way back's, when that fails too
+    error = "learner reset failure" if "way_back" in failures else "forest slot reset failure"
+    with pytest.raises(flc.basic.FalcataError, match=error):
+        booster.reset_parameter({"num_leaves": 63, **extra})
+    monkeypatch.delenv("FALCATA_TEST_FOREST_RESET_THROW")
+    monkeypatch.delenv("FALCATA_TEST_LEARNER_RESET_THROW", raising=False)
+    assert state() == before
+    # nothing trains or changes the model any more
+    leaves = np.ascontiguousarray(booster.predict(X, pred_leaf=True), dtype=np.int32).reshape(len(X), -1)
+
+    def refit_in_place():
+        flc.basic._safe_call(
+            flc.basic._LIB.FLC_BoosterRefit(
+                booster._handle,
+                leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(leaves.shape[0]),
+                ctypes.c_int32(leaves.shape[1]),
+            )
+        )
+
+    for change in (
+        booster.update,
+        refit_in_place,
+        booster.rollback_one_iter,
+        lambda: booster.rollback_to_iteration(3),
+        booster.shuffle_models,
+        lambda: booster.reset_parameter({"num_leaves": 31}),
+    ):
+        with pytest.raises(flc.basic.FalcataError, match="create a new Booster"):
+            change()
+    assert state() == before
+
+
+@pytest.mark.parametrize("extra", [{"bagging_freq": 2}, {"cegb_tradeoff": 0.5}])
+def test_forest_batched_reset_leaving_groups_cuda(monkeypatch, extra):
+    # a reset that the growth slots have no use for drops them without resizing them first: a slot that could not take
+    # it (injected) does not fail the reset
+    X, y = _data("binary")
+    params = _params("binary", "stochastic", "selective")
+    reset = {"num_leaves": 63, **extra}
+
+    def run(plan):
+        ds = flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}, free_raw_data=False)
+        booster = flc.Booster({**params, "cuda_plan": plan}, ds)
+        for _ in range(6):
+            booster.update()
+        booster.reset_parameter(reset)
+        for _ in range(6):
+            booster.update()
+        return booster, {}
+
+    want = run(OFF)
+    monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", "63")
+    _assert_same(run("auto,forest_group:4"), want, X, str(extra))
 
 
 _CHILD = r"""

@@ -11212,6 +11212,11 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 }
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
+  // test hook: FALCATA_TEST_LEARNER_RESET_THROW=n makes a learner fail to take a config of n leaves
+  const char* fail_leaves = std::getenv("FALCATA_TEST_LEARNER_RESET_THROW");
+  if (fail_leaves != nullptr && std::atoi(fail_leaves) == config->num_leaves) {
+    Log::Fatal("learner reset failure (injected for a test)");
+  }
   if (cuda_wide_tree_learner_ != nullptr) {
     if (!CUDAWideTreeLearner::CanUse(train_data_, config, col_sampler_)) {
       Log::Fatal("Cannot reset parameters on the wide CUDA learner to a configuration it does not support "

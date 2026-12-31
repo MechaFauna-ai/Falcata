@@ -113,6 +113,7 @@ class RF : public GBDT {
   }
 
   void ResetConfig(const Config* config) override {
+    CheckNoFailedReset();
     config->CheckMultiGPUBoostingSupport();
     if (train_data_ != nullptr && config_ != nullptr &&
         config->device_type == std::string("cuda") &&
@@ -131,17 +132,6 @@ class RF : public GBDT {
     metal_forest_trainer_.reset();
     #endif  // USE_METAL
     GBDT::ResetConfig(config);
-    #ifdef USE_CUDA
-    if (forest_trainer_ != nullptr) {
-      const bool allow_small =
-          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
-      if (ForestGrowthUsable() && forest_trainer_->allow_small_batch() == allow_small) {
-        forest_trainer_->ResetConfig(config_.get());
-      } else {
-        forest_trainer_.reset();
-      }
-    }
-    #endif  // USE_CUDA
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     breiman_stats_cached_ = false;
@@ -152,6 +142,7 @@ class RF : public GBDT {
   }
 
   void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
+    CheckNoFailedReset();
     // Rewind/drop any speculatively grown forest rounds before installing the new mask.
     ResetForest(true);
     GBDT::SetAllowedFeatures(allowed_raw_mask);
@@ -168,6 +159,7 @@ class RF : public GBDT {
   }
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    CheckNoFailedReset();
     if (!models_.empty()) {
       Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");
     }
@@ -178,6 +170,7 @@ class RF : public GBDT {
   }
 
   void SetFeatureViews(const std::vector<const Dataset*>& views) override {
+    CheckNoFailedReset();
     FlushDeferredTrainTrees();
     ResetForest(true);
     GBDT::SetFeatureViews(views);
@@ -189,6 +182,10 @@ class RF : public GBDT {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
     const bool train_data_changed = (train_data != train_data_);
+    // the same data stays allowed: Booster::ResetConfig puts the previous objective and metrics back this way
+    if (train_data_changed) {
+      CheckNoFailedReset();
+    }
     const bool objective_changed = (objective_function != objective_function_);
     const bool fields_changed =
         (train_data != nullptr && train_data->field_version() != last_boosting_field_version_);
@@ -294,6 +291,7 @@ class RF : public GBDT {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
     CheckCanAddTrees();
+    CheckNoFailedReset();
     last_tree_ridge_active_ = false;
     #ifdef USE_CUDA
     // the forest slots' learners keep the ridge and their own rounding residuals: once a model had to leave them
@@ -468,6 +466,7 @@ class RF : public GBDT {
   }
 
   void RollbackOneIter() override {
+    CheckNoFailedReset();
     if (iter_ <= 0) {
       return;
     }
@@ -509,6 +508,7 @@ class RF : public GBDT {
   }
 
   void RollbackToIteration(int target_iteration) override {
+    CheckNoFailedReset();
     ValidateRollbackPrerequisites(target_iteration);
     const int cur_total_iter = GetCurrentIteration();
     if (target_iteration >= cur_total_iter) {
@@ -627,6 +627,7 @@ class RF : public GBDT {
   }
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override {
+    CheckNoFailedReset();
     SyncTrainScore();
     ResetForest(true);
     breiman_stats_cached_ = false;
@@ -634,6 +635,7 @@ class RF : public GBDT {
   }
 
   void RefitTreeShared(RefitLeaves* leaves) override {
+    CheckNoFailedReset();
     SyncTrainScore();
     ResetForest(true);
     breiman_stats_cached_ = false;
@@ -643,6 +645,7 @@ class RF : public GBDT {
   // these replace the trees a deferred addition points to
 
   void MergeFrom(const Falcata::Boosting* other) override {
+    CheckNoFailedReset();
     FlushDeferredTrainTrees();
     ResetForest(true);
     const bool was_empty = models_.empty();
@@ -654,6 +657,7 @@ class RF : public GBDT {
   }
 
   void ShuffleModels(int start_iter, int end_iter) override {
+    CheckNoFailedReset();
     FlushDeferredTrainTrees();
     ResetForest(true);
     GBDT::ShuffleModels(start_iter, end_iter);
@@ -1042,10 +1046,8 @@ class RF : public GBDT {
     }
     rounds = std::max(1, std::min(rounds, config_->num_iterations - iter_));
     if (forest_trainer_ == nullptr) {
-      const bool allow_small =
-          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
       forest_trainer_.reset(new CUDAForestTrainer(config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_,
-                                                  tree_learner_.get(), allow_small));
+                                                  tree_learner_.get(), ForestAllowsSmallBatch(*config_)));
     }
     const bool using_small = forest_trainer_->using_small_batch();
     if (using_small && plan.forest_group == 0 && !error_feedback && per_round > 0) {
@@ -1228,6 +1230,8 @@ class RF : public GBDT {
   int forest_auto_size_groups_ = 0;
   double forest_auto_size_ms_ = 0.0;
   std::unique_ptr<CUDAForestTrainer> forest_trainer_;
+  /*! \brief see OnFailedReset */
+  bool forest_reset_failed_ = false;
   /*! \brief see TrainOneIter */
   bool forest_left_ = false;
   /*! \brief rounds grown ahead, oldest first */
@@ -1485,11 +1489,19 @@ class RF : public GBDT {
   std::vector<score_t> tmp_hess_;
 
  protected:
-  bool IsBreimanBinaryRF() const {
-    return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
-           (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
-           config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0 &&
-           config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
+  bool IsBreimanBinaryRF() const { return IsBreimanBinaryRF(*config_); }
+
+  bool IsBreimanBinaryRF(const Config& config) const {
+    return config.rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
+           (config.objective == std::string("binary") || config.objective == std::string("binary_logloss")) &&
+           config.focal_gamma <= 0.0 && config.focal_alpha < 0.0 &&
+           config.asl_gamma_neg <= 0.0 && config.binary_pos_margin <= 0.0;
+  }
+
+  /*! \brief whether CUDAForestTrainer may grow this forest's trees as one small batch */
+  bool ForestAllowsSmallBatch(const Config& config) const {
+    return !IsBreimanBinaryRF(config) &&
+           (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
   }
 
   void EnsureBreimanStats() const {
@@ -1610,6 +1622,29 @@ class RF : public GBDT {
     rf_const_class_valid_.clear();
   }
 
+  #ifdef USE_CUDA
+  void ResetOwnGrowthSlots(const Config* config) override {
+    if (forest_trainer_ == nullptr) {
+      return;
+    }
+    // slots that the new config has no use for are not resized first: that could fail a valid reset
+    if (!ForestGrowthUsable(config) || forest_trainer_->allow_small_batch() != ForestAllowsSmallBatch(*config)) {
+      forest_trainer_.reset();
+      return;
+    }
+    forest_trainer_->ResetConfig(config);
+  }
+
+  void OnFailedReset(const bool restored) override {
+    // Taking the kept config back does not restore what a learner redid for the new one (rounding residuals, sampler
+    // positions), and with forest slots later trees depend on those of several learners: no further tree is trained
+    if (!restored || forest_trainer_ != nullptr) {
+      forest_trainer_.reset();
+      forest_reset_failed_ = true;
+    }
+  }
+  #endif  // USE_CUDA
+
   void InvalidateConstClassCache() override {
     InvalidateRFConstClassCache();
     breiman_stats_cached_ = false;
@@ -1722,6 +1757,16 @@ class RF : public GBDT {
       #endif  // USE_CUDA
     }
     return true;
+  }
+
+  /*! \brief Refuse to train or change the model after a failed reset (see OnFailedReset) */
+  void CheckNoFailedReset() const {
+    #ifdef USE_CUDA
+    if (forest_reset_failed_) {
+      Log::Fatal("A failed parameter reset left the random forest unable to train or change its model; "
+                 "create a new Booster to continue");
+    }
+    #endif  // USE_CUDA
   }
 
   /*! \brief A forest of merged forests is a sum with weights of its own, to which no averaged tree can be added. */

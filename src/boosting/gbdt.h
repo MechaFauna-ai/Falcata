@@ -1606,8 +1606,9 @@ class GBDT : public GBDTBase {
   /*! \brief Whether this training's trees can be grown several at a time (CUDAForestTrainer): one CUDA device and the
    *  single-GPU learner, the device objective, bagging by round (or no row sampling), and nothing that couples a tree to
    *  the trees grown before it on the same learner or to a sampler's shared stream (CEGB, per-node draws from the shared
-   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched */
-  bool ForestGrowthUsable() const;
+   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched.
+   *  config: judged under this one instead of config_ (a reset that has not committed it yet) */
+  bool ForestGrowthUsable(const Config* config = nullptr) const;
 
   /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
   void RestoreTrainOriginalColumnView() const;
@@ -1721,6 +1722,8 @@ class GBDT : public GBDTBase {
   const Dataset* train_data_;
   /*! \brief Config of gbdt */
   std::unique_ptr<Config> config_;
+  /*! \brief The configs of failed resets, kept for whatever may still point at one */
+  std::vector<std::unique_ptr<Config>> failed_reset_configs_;
   /*! \brief Tree learner, will use this class to learn trees */
   std::unique_ptr<TreeLearner> tree_learner_;
   /*! \brief Set by ShareHistogramStore, handed to the tree learner */
@@ -2023,6 +2026,12 @@ class GBDT : public GBDTBase {
   double ComputeAutomaticInitialScore(int class_id) const;
   virtual double ConstantClassScore(int class_id) const { return ComputeAutomaticInitialScore(class_id); }
   virtual void InvalidateConstClassCache() {}
+  /*! \brief ResetConfig: growth slots that a subclass owns take the new config. The config they hold is still alive
+   *  (their learners read it to tell what changed) */
+  virtual void ResetOwnGrowthSlots(const Config* /*config*/) {}
+  /*! \brief A ResetConfig failed after the learners began to take the new config. restored: all of them took the kept
+   *  one back */
+  virtual void OnFailedReset(bool /*restored*/) {}
   static uint64_t NextRowMultVersion();
   void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
   uint64_t row_mult_version_ = 0;
