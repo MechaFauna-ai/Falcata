@@ -107,7 +107,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   small_node_search_.InvalidateColumns();
   oblivious_cat_bin_counts_.clear();
   small_node_bins_ok_ = -1;
-  int max_cache_size = MaxCachedHistograms(*train_data_, *config_);
+  int max_cache_size = HostHistogramCacheSize();
   // In wide p >> n col-wise bynode mode, histograms are built directly for only mtry features per node
   // (no parent subtraction), so 2 pool slots suffice and avoid multi-GB host allocations at p >= 100k.
   if (!IsCUDATreeLearner() && !config_->force_row_wise && !config_->use_quantized_grad &&
@@ -149,7 +149,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
     histogram_pool_.DynamicChangeSize(train_data_,
     share_state_->num_hist_total_bin(),
     share_state_->feature_hist_offsets(),
-    config_, max_cache_size, config_->num_leaves, SmallNodeSearchEligible());
+    config_, max_cache_size, config_->num_leaves, HostHistogramsOnDemand());
   }
   Log::Info("Number of data points in the train set: %d, number of used features: %d", num_data_, num_features_);
   if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
@@ -251,7 +251,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     if (share_state_->num_hist_total_bin() != old_num_hist_total_bin ||
         share_state_->feature_hist_offsets() != old_feature_hist_offsets) {
       histogram_pool_.ReLayout(train_data_, share_state_->num_hist_total_bin(), share_state_->feature_hist_offsets(),
-                               config_, SmallNodeSearchEligible());
+                               config_, HostHistogramsOnDemand());
     }
   }
 
@@ -303,12 +303,12 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   if (config_->num_leaves != config->num_leaves || config_->histogram_pool_size != config->histogram_pool_size ||
       pool_too_small) {
     config_ = config;
-    const int max_cache_size = MaxCachedHistograms(*train_data_, *config_);
+    const int max_cache_size = HostHistogramCacheSize();
     if (!HostGrowthStateUnused()) {
       histogram_pool_.DynamicChangeSize(train_data_,
       share_state_->num_hist_total_bin(),
       share_state_->feature_hist_offsets(),
-      config_, max_cache_size, config_->num_leaves, SmallNodeSearchEligible());
+      config_, max_cache_size, config_->num_leaves, HostHistogramsOnDemand());
     }
 
     // push split information for all leaves
@@ -910,6 +910,15 @@ bool SerialTreeLearner::UseByNodeOnlyHistograms() const {
          !config_->use_quantized_grad &&
          col_sampler_.use_node_feature_histograms(num_features_) &&
          (col_sampler_.fraction_bynode() < 0.5 || num_features_ >= 1024);
+}
+
+int SerialTreeLearner::HostHistogramCacheSize() const {
+  // entries of the CUDA learner take no memory until something asks for them, so a limit has nothing to save there
+  return IsCUDATreeLearner() ? config_->num_leaves : MaxCachedHistograms(*train_data_, *config_);
+}
+
+bool SerialTreeLearner::HostHistogramsOnDemand() {
+  return IsCUDATreeLearner() || SmallNodeSearchEligible();
 }
 
 bool SerialTreeLearner::SmallNodeSearchEligible() {
