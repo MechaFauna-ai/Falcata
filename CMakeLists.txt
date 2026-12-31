@@ -286,10 +286,30 @@ endif()
 if(USE_CUDA)
     find_package(CUDAToolkit 11.0 REQUIRED)
     include(cmake/CheckCudaToolkitVersion.cmake)
-    falcata_check_cuda_toolkit_version("CUDA Toolkit" "${CUDAToolkit_VERSION}")
-    if(CMAKE_CUDA_COMPILER_VERSION)
-        falcata_check_cuda_toolkit_version("CUDA compiler" "${CMAKE_CUDA_COMPILER_VERSION}")
+    set(_falcata_nvcc_out "")
+    set(_falcata_nvcc_rc 1)
+    set(_falcata_live_nvcc_version "")
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        set(_falcata_nvcc "${CMAKE_CUDA_COMPILER}")
+        if(NOT _falcata_nvcc)
+            set(_falcata_nvcc "nvcc")
+        endif()
+        execute_process(
+            COMMAND ${_falcata_nvcc} --version
+            OUTPUT_VARIABLE _falcata_nvcc_out
+            RESULT_VARIABLE _falcata_nvcc_rc
+            ERROR_QUIET
+        )
+        if(_falcata_nvcc_rc EQUAL 0)
+            falcata_parse_nvcc_version("${_falcata_nvcc_out}" _falcata_live_nvcc_version)
+        endif()
     endif()
+    falcata_validate_cuda_versions(
+        "${CUDAToolkit_VERSION}"
+        "${CMAKE_CUDA_COMPILER_ID}"
+        "${CMAKE_CUDA_COMPILER_VERSION}"
+        "${_falcata_live_nvcc_version}"
+    )
     if(USE_NCCL)
         # nothing to find or link: vendored header for types, dlopen at runtime
         include_directories("${PROJECT_SOURCE_DIR}/external_libs/nccl")
@@ -360,16 +380,6 @@ if(USE_CUDA)
     # compilation for everything below sm_75, so a detected Pascal/Volta GPU
     # must fail here with the remedy, not minutes later inside nvcc.
     if(NOT "${FALCATA_DETECTED_ARCHS}" STREQUAL "")
-        set(_falcata_nvcc "${CMAKE_CUDA_COMPILER}")
-        if(NOT _falcata_nvcc)
-            set(_falcata_nvcc "nvcc")
-        endif()
-        execute_process(
-            COMMAND ${_falcata_nvcc} --version
-            OUTPUT_VARIABLE _falcata_nvcc_out
-            RESULT_VARIABLE _falcata_nvcc_rc
-            ERROR_QUIET
-        )
         if(_falcata_nvcc_rc EQUAL 0 AND _falcata_nvcc_out MATCHES "release ([0-9]+)\\.")
             set(_falcata_nvcc_major "${CMAKE_MATCH_1}")
             if(_falcata_nvcc_major GREATER_EQUAL 13)

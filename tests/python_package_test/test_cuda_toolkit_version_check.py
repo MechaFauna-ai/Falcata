@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Tests for the CUDA 13.0 refusal and 13.1-13.2 warning in cmake/CheckCudaToolkitVersion.cmake."""
+"""Tests for the CUDA 13.0 refusal, 13.1-13.2 warning, and stale-cache live nvcc check."""
 
 import subprocess
 from pathlib import Path
@@ -11,16 +11,22 @@ CHECK_CMAKE = SOURCE_DIR / "cmake" / "CheckCudaToolkitVersion.cmake"
 CMAKELISTS = SOURCE_DIR / "CMakeLists.txt"
 
 
-def _run_check(tmp_path: Path, label: str, version: str) -> subprocess.CompletedProcess:
-    script = tmp_path / f"check_{label.replace(' ', '_')}_{version}.cmake"
-    script.write_text(
-        f'include("{CHECK_CMAKE.as_posix()}")\nfalcata_check_cuda_toolkit_version("{label}" "{version}")\n'
-    )
+def _run_cmake_snippet(tmp_path: Path, name: str, body: str) -> subprocess.CompletedProcess:
+    script = tmp_path / f"{name}.cmake"
+    script.write_text(f'include("{CHECK_CMAKE.as_posix()}")\n{body}\n')
     return subprocess.run(
         ["cmake", "-P", str(script)],
         capture_output=True,
         text=True,
         check=False,
+    )
+
+
+def _run_check(tmp_path: Path, label: str, version: str) -> subprocess.CompletedProcess:
+    return _run_cmake_snippet(
+        tmp_path,
+        f"check_{label.replace(' ', '_')}_{version}",
+        f'falcata_check_cuda_toolkit_version("{label}" "{version}")',
     )
 
 
@@ -43,7 +49,7 @@ def test_warns_cuda_13_1_and_13_2(tmp_path: Path, label: str, version: str):
     assert res.returncode == 0, res.stdout + res.stderr
     combined = " ".join((res.stdout + res.stderr).split())
     assert "CMake Warning" in combined
-    assert f"{label} {version} is not tested with Falcata" in combined
+    assert f"{label} {version} is not tested for this crash" in combined
     assert "CUDA 13.0 has a compiler fault that crashes training on sm_120" in combined
     assert "CUDA 13.3 or newer is recommended" in combined
 
@@ -55,8 +61,69 @@ def test_accepts_supported_cuda_versions_without_warning(tmp_path: Path, version
     assert "CMake Warning" not in (res.stdout + res.stderr)
 
 
-def test_cmakelists_wires_cuda_toolkit_version_check():
+@pytest.mark.parametrize("detected_gpu", [False, True])
+def test_stale_cached_13_5_with_live_13_0_is_refused(tmp_path: Path, detected_gpu: bool):
+    # Reproduces switching the toolkit behind a stable nvcc path and reusing a build directory.
+    fake_nvcc = tmp_path / "nvcc"
+    fake_nvcc.write_text(
+        "#!/bin/sh\n"
+        "printf 'nvcc: NVIDIA (R) Cuda compiler driver\\n"
+        "Cuda compilation tools, release 13.0, V13.0.88\\n'\n"
+    )
+    fake_nvcc.chmod(0o755)
+    body = (
+        f'set(FALCATA_DETECTED_ARCHS "{"120" if detected_gpu else ""}")\n'
+        f'execute_process(COMMAND "{fake_nvcc.as_posix()}" --version '
+        "OUTPUT_VARIABLE _out RESULT_VARIABLE _rc ERROR_QUIET)\n"
+        'if(NOT _rc EQUAL 0)\n  message(FATAL_ERROR "stub nvcc failed")\nendif()\n'
+        'falcata_parse_nvcc_version("${_out}" _live)\n'
+        'falcata_validate_cuda_versions("13.5.37" "NVIDIA" "13.5.37" "${_live}")\n'
+    )
+    res = _run_cmake_snippet(tmp_path, f"stale_135_live_130_{int(detected_gpu)}", body)
+    assert res.returncode != 0
+    combined = " ".join((res.stdout + res.stderr).split())
+    assert "Use CUDA 13.3 or newer" in combined
+    assert "CUDA compiler 13.0.88 has a compiler fault that crashes training on sm_120." in combined
+
+
+def test_stale_cached_13_0_with_live_13_3_requires_fresh(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "stale_130_live_133",
+        'falcata_validate_cuda_versions("13.0.1" "NVIDIA" "13.0.1" "13.3.73")',
+    )
+    assert res.returncode != 0
+    combined = " ".join((res.stdout + res.stderr).split())
+    assert "cmake --fresh" in combined
+    assert "13.3.73" in combined
+    assert "13.0.1" in combined
+
+
+def test_non_nvidia_cuda_compiler_is_not_flagged(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "clang_13_0_1",
+        'falcata_validate_cuda_versions("11.4.0" "Clang" "13.0.1" "")',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "CMake Warning" not in (res.stdout + res.stderr)
+
+
+def test_matching_13_2_versions_emit_single_warning(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "single_warn_13_2",
+        'falcata_validate_cuda_versions("13.2.0" "NVIDIA" "13.2.0" "13.2.0")',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    combined = res.stdout + res.stderr
+    assert combined.count("CMake Warning") == 1
+
+
+def test_cmakelists_wires_live_nvcc_probe_before_arch_probe():
     text = CMAKELISTS.read_text()
     assert "include(cmake/CheckCudaToolkitVersion.cmake)" in text
-    assert 'falcata_check_cuda_toolkit_version("CUDA Toolkit" "${CUDAToolkit_VERSION}")' in text
-    assert 'falcata_check_cuda_toolkit_version("CUDA compiler" "${CMAKE_CUDA_COMPILER_VERSION}")' in text
+    assert "falcata_parse_nvcc_version" in text
+    assert "falcata_validate_cuda_versions(" in text
+    assert text.index("falcata_validate_cuda_versions(") < text.index('if(NOT "${FALCATA_DETECTED_ARCHS}" STREQUAL "")')
+    assert text.count("COMMAND ${_falcata_nvcc} --version") == 1
