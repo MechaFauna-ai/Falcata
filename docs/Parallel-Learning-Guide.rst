@@ -127,6 +127,7 @@ When setting up data partitioning for Falcata training with Dask, try to follow 
 
 * ensure that each worker in the cluster has some of the training data
 * try to give each worker roughly the same amount of data, especially if your dataset is small
+* shuffle rows that are sorted or grouped, for example by a feature or by the label: the bins of a feature come from the rows of one worker only, and ``falcata`` logs a warning naming the features when the workers' samples of a feature differ strongly
 * if you plan to train multiple models (for example, to tune hyperparameters) on the same data, use ``client.persist()`` before training to materialize the data one time
 
 Using a Specific Dask Client
