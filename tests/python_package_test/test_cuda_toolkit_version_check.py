@@ -86,17 +86,36 @@ def test_stale_cached_13_5_with_live_13_0_is_refused(tmp_path: Path, detected_gp
     assert "CUDA compiler 13.0.88 has a compiler fault that crashes training on sm_120." in combined
 
 
-def test_stale_cached_13_0_with_live_13_3_requires_fresh(tmp_path: Path):
+def test_cached_13_3_with_live_13_5_is_accepted_without_error(tmp_path: Path):
     res = _run_cmake_snippet(
         tmp_path,
-        "stale_130_live_133",
+        "cached_133_live_135",
+        'falcata_validate_cuda_versions("13.3.73" "NVIDIA" "13.3.73" "13.5.37")',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "CMake Warning" not in (res.stdout + res.stderr)
+
+
+def test_cached_13_0_with_live_13_3_is_accepted_without_error(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "cached_130_live_133",
         'falcata_validate_cuda_versions("13.0.1" "NVIDIA" "13.0.1" "13.3.73")',
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "CMake Warning" not in (res.stdout + res.stderr)
+
+
+def test_nvidia_unreadable_nvcc_falls_back_to_compiler_version(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "nvidia_fallback_130",
+        'falcata_validate_cuda_versions("13.5.37" "NVIDIA" "13.0.88" "")',
     )
     assert res.returncode != 0
     combined = " ".join((res.stdout + res.stderr).split())
-    assert "cmake --fresh" in combined
-    assert "13.3.73" in combined
-    assert "13.0.1" in combined
+    assert "Use CUDA 13.3 or newer" in combined
+    assert "CUDA compiler 13.0.88" in combined
 
 
 def test_non_nvidia_cuda_compiler_is_not_flagged(tmp_path: Path):
@@ -107,6 +126,18 @@ def test_non_nvidia_cuda_compiler_is_not_flagged(tmp_path: Path):
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert "CMake Warning" not in (res.stdout + res.stderr)
+
+
+def test_non_nvidia_cuda_compiler_uses_toolkit_version(tmp_path: Path):
+    res = _run_cmake_snippet(
+        tmp_path,
+        "clang_toolkit_13_0_1",
+        'falcata_validate_cuda_versions("13.0.1" "Clang" "18.1.0" "")',
+    )
+    assert res.returncode != 0
+    combined = " ".join((res.stdout + res.stderr).split())
+    assert "Use CUDA 13.3 or newer" in combined
+    assert "CUDA Toolkit 13.0.1" in combined
 
 
 def test_matching_13_2_versions_emit_single_warning(tmp_path: Path):

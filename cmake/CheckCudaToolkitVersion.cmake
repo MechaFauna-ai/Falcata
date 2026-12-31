@@ -7,6 +7,11 @@
 # illegal memory access. ptxas 13.3.73 emits both ULEA and ULEA.HI.X and passes
 # all tested cases. NVIDIA's 13.1-13.3 release notes do not identify which
 # release fixed this codegen fault.
+#
+# Checks the single version whose ptxas actually runs: live `nvcc --version`
+# when readable for NVIDIA, falling back to CMAKE_CUDA_COMPILER_VERSION, and
+# CUDAToolkit_VERSION for other compilers such as Clang (which invokes
+# <cuda-path>/bin/ptxas from the selected CUDA toolkit).
 function(falcata_parse_nvcc_version nvcc_output out_var)
     set(_ver "")
     if(nvcc_output MATCHES "V([0-9]+\\.[0-9]+\\.[0-9]+)")
@@ -34,30 +39,13 @@ function(falcata_check_cuda_toolkit_version label version)
 endfunction()
 
 function(falcata_validate_cuda_versions toolkit_version compiler_id compiler_version live_nvcc_version)
-    set(_checked "")
-    if(compiler_id STREQUAL "NVIDIA" AND NOT "${live_nvcc_version}" STREQUAL "")
-        falcata_check_cuda_toolkit_version("CUDA compiler" "${live_nvcc_version}")
-        list(APPEND _checked "${live_nvcc_version}")
-        if(
-            NOT "${compiler_version}" STREQUAL ""
-            AND NOT "${live_nvcc_version}" VERSION_EQUAL "${compiler_version}"
-        )
-            message(
-                FATAL_ERROR
-                "Reconfigure with 'cmake --fresh'. The CUDA compiler at the selected path is now "
-                "${live_nvcc_version}, which disagrees with cached version ${compiler_version}."
-            )
+    if(compiler_id STREQUAL "NVIDIA")
+        if(NOT "${live_nvcc_version}" STREQUAL "")
+            falcata_check_cuda_toolkit_version("CUDA compiler" "${live_nvcc_version}")
+        elseif(NOT "${compiler_version}" STREQUAL "")
+            falcata_check_cuda_toolkit_version("CUDA compiler" "${compiler_version}")
         endif()
-    endif()
-    if(NOT "${toolkit_version}" STREQUAL "" AND NOT toolkit_version IN_LIST _checked)
+    elseif(NOT "${toolkit_version}" STREQUAL "")
         falcata_check_cuda_toolkit_version("CUDA Toolkit" "${toolkit_version}")
-        list(APPEND _checked "${toolkit_version}")
-    endif()
-    if(
-        compiler_id STREQUAL "NVIDIA"
-        AND NOT "${compiler_version}" STREQUAL ""
-        AND NOT compiler_version IN_LIST _checked
-    )
-        falcata_check_cuda_toolkit_version("CUDA compiler" "${compiler_version}")
     endif()
 endfunction()
