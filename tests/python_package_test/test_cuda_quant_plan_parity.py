@@ -167,6 +167,41 @@ def _large_leaf_splits_at_the_half(j, bins_per_side, plan):
     return at_the_half
 
 
+def test_fp32_finders_round_an_exact_half_alike_on_a_large_total():
+    """The right side holds 897 of 34,500,046 quanta of 750,001 rows, which is exactly 19.5 estimated rows.
+
+    The total has no fp32 representation, so the finders have to divide by it in fp64 before they round to fp32.
+    """
+    n = 750001
+    weight = np.full(n, 46.0)
+    weight[:2] = 64.0, 51.0
+    weight[-1] = 23.0
+    x = np.zeros((n, 1), dtype=np.float32)
+    x[-20:] = 1.0
+    params = {
+        "objective": "regression",
+        "use_quantized_grad": True,
+        "quant_mode": "fixedpoint",
+        "stochastic_rounding": False,
+        "num_grad_quant_bins": 64,
+        "num_leaves": 3,
+        "max_depth": 2,
+        "min_data_in_leaf": 20,
+        "min_data_in_bin": 1,
+        "bin_construct_sample_cnt": n,
+        "feature_pre_filter": False,
+        "device_type": "cuda",
+        "cuda_precision": "fp32",
+        "seed": 0,
+        "num_threads": 2,
+        "verbosity": -1,
+    }
+    data = flc.Dataset(x, 10.0 * x[:, 0], weight=weight * 3 / 64, params=params, free_raw_data=False).construct()
+    for plan in ("auto,quant_ef:off", "auto,quant_ef:off,hybrid:off"):
+        booster = flc.train({**params, "cuda_plan": plan}, data, 1)
+        assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2, plan
+
+
 @pytest.mark.parametrize("weight_scale", [1, 5])
 def test_weights_set_after_the_booster_was_created_count_as_weights(weight_scale):
     x, y, weight, params = _one_split_data(weight_scale)

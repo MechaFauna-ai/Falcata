@@ -168,8 +168,9 @@ __device__ __forceinline__ void WarpFindBest(
   // 4 * 2^-24 * X here (7 * 2^-24 * X in WarpFindWidePruneCoalesced), far inside their margins of 2^-20 (2^-19) to
   // accept and 1e-5 to reject
   const bool in_quanta = task->count_in_quanta;
+  // in quanta, divide in fp64 and round once, as the block kernel does: a total above 2^24 is not exact in fp32
   const GAIN_T prep_cnt_factor = !in_quanta ? cnt_factor :
-    static_cast<GAIN_T>(num_data) / static_cast<GAIN_T>(static_cast<uint32_t>(sum_gradients_hessians));
+    static_cast<GAIN_T>(num_data / static_cast<double>(static_cast<uint32_t>(sum_gradients_hessians)));
 
   const uint32_t fnb = task->num_bin - task->mfb_offset;
   const uint32_t na = static_cast<uint32_t>(task->na_as_missing);
