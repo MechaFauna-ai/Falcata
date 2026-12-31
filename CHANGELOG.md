@@ -584,6 +584,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `falcata.set_pickle_format("text")` for 1.4.0 readers); models with
   `feature_pool`, `CompositeBoosting` (`FLCC`), new FALB capability flags, or
   `cat_ctr_pool` v2/v3 / `oblique_pool` v2 require Falcata 1.5.0+.
+- Fixed: a parameter reset of a CUDA random forest that grows several trees at once no longer reads the freed old
+  configuration. If such a reset fails part-way, the booster still predicts and saves but refuses further
+  training and model changes.
 
 ## [1.4.0] - 2026-12-19
 

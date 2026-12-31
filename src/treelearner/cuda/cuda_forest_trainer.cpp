@@ -432,7 +432,12 @@ void CUDAForestTrainer::ResetConfig(const Config* config) {
     small_grower_.reset();
     slots_[0]->PresizeLevelBuffers();
   }
+  // test hook: FALCATA_TEST_FOREST_RESET_THROW=n makes the last secondary slot fail to take a config of n leaves
+  const char* fail_leaves = std::getenv("FALCATA_TEST_FOREST_RESET_THROW");
   for (int slot = 1; slot < num_slots(); ++slot) {
+    if (slot == num_slots() - 1 && fail_leaves != nullptr && std::atoi(fail_leaves) == config->num_leaves) {
+      Log::Fatal("forest slot reset failure (injected for a test)");
+    }
     slots_[slot]->ResetConfig(config);
   }
 }
