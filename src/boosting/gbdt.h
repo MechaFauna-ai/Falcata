@@ -1721,9 +1721,8 @@ class GBDT : public GBDTBase {
   const Dataset* train_data_;
   /*! \brief Config of gbdt */
   std::unique_ptr<Config> config_;
-  /*! \brief Configs of failed resets that could not put config_ back everywhere: what still points at one reads a
-   *  live object */
-  std::vector<std::unique_ptr<Config>> unrestored_configs_;
+  /*! \brief The configs of failed resets, kept for whatever may still point at one */
+  std::vector<std::unique_ptr<Config>> failed_reset_configs_;
   /*! \brief Tree learner, will use this class to learn trees */
   std::unique_ptr<TreeLearner> tree_learner_;
   /*! \brief Set by ShareHistogramStore, handed to the tree learner */
@@ -2027,8 +2026,11 @@ class GBDT : public GBDTBase {
   virtual double ConstantClassScore(int class_id) const { return ComputeAutomaticInitialScore(class_id); }
   virtual void InvalidateConstClassCache() {}
   /*! \brief ResetConfig: growth slots that a subclass owns take the new config. The config they hold is still alive
-   *  (their learners read it to tell what changed). A subclass that fails here keeps no slot */
+   *  (their learners read it to tell what changed) */
   virtual void ResetOwnGrowthSlots(const Config* /*config*/) {}
+  /*! \brief A ResetConfig failed after the learners began to take the new config. restored: all of them took the kept
+   *  one back */
+  virtual void OnFailedReset(bool /*restored*/) {}
   static uint64_t NextRowMultVersion();
   void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
   uint64_t row_mult_version_ = 0;

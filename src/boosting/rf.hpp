@@ -294,7 +294,7 @@ class RF : public GBDT {
     CheckCanAddTrees();
     #ifdef USE_CUDA
     if (forest_reset_failed_) {
-      Log::Fatal("A parameter reset failed while the random forest's growth slots took it; "
+      Log::Fatal("A failed parameter reset left the random forest unable to train on as before; "
                  "create a new Booster to continue training");
     }
     #endif  // USE_CUDA
@@ -1232,7 +1232,7 @@ class RF : public GBDT {
   int forest_auto_size_groups_ = 0;
   double forest_auto_size_ms_ = 0.0;
   std::unique_ptr<CUDAForestTrainer> forest_trainer_;
-  /*! \brief A slot failed to take a config (ResetOwnGrowthSlots): no further trees */
+  /*! \brief see OnFailedReset */
   bool forest_reset_failed_ = false;
   /*! \brief see TrainOneIter */
   bool forest_left_ = false;
@@ -1618,17 +1618,17 @@ class RF : public GBDT {
 
   #ifdef USE_CUDA
   void ResetOwnGrowthSlots(const Config* config) override {
-    if (forest_trainer_ == nullptr) {
-      return;
-    }
-    try {
+    if (forest_trainer_ != nullptr) {
       forest_trainer_->ResetConfig(config);
-    } catch (...) {
-      // The way back cannot restore what some slots already redid (rounding residuals, sampler positions): the slots
-      // go, and no further tree is trained
+    }
+  }
+
+  void OnFailedReset(const bool restored) override {
+    // Taking the kept config back does not restore what a learner redid for the new one (rounding residuals, sampler
+    // positions), and with forest slots later trees depend on those of several learners: no further tree is trained
+    if (!restored || forest_trainer_ != nullptr) {
       forest_trainer_.reset();
       forest_reset_failed_ = true;
-      throw;
     }
   }
   #endif  // USE_CUDA

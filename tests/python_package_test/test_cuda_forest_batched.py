@@ -290,19 +290,19 @@ def test_forest_batched_reset_num_leaves_cuda(objective, kind, quant_mode):
 
 
 @pytest.mark.parametrize(
-    ("objective", "kind", "quant_mode", "extra", "way_back_fails"),
+    ("objective", "kind", "quant_mode", "extra", "failures"),
     [
-        ("multiclass", "multiclass", "fixedpoint", {}, False),
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot",)),
         # the learners ahead of the failing slot have already redone their residuals and samplers
-        ("multiclass", "multiclass", "fixedpoint", {"quant_bins": 128}, False),
-        ("multiclass", "multiclass", "fixedpoint", {"feature_fraction_seed": 11}, False),
-        ("binary", "binary", "stochastic", {}, False),
-        # the booster's learner cannot take the kept config back: it and the sampler keep reading the rejected one
-        ("multiclass", "multiclass", "fixedpoint", {}, True),
+        ("multiclass", "multiclass", "fixedpoint", {"quant_bins": 128}, ("slot",)),
+        ("multiclass", "multiclass", "fixedpoint", {"feature_fraction_seed": 11}, ("slot",)),
+        ("binary", "binary", "stochastic", {}, ("slot",)),
+        # the booster's learner cannot take the kept config back: it and the sampler may keep reading the rejected one
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot", "way_back")),
     ],
 )
-def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mode, extra, way_back_fails):
-    # a slot fails to take a parameter reset: the reset raises, the model stays, and no further tree is trained
+def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mode, extra, failures):
+    # a parameter reset that fails in a booster with growth slots: it raises, the model stays, no further tree is trained
     X, y = _data(kind)
     params = _params(objective, quant_mode, "selective", feature_fraction=0.6)
     # updated by hand, so that the slots are there at the reset (train() gives them back after its last round)
@@ -316,7 +316,7 @@ def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mo
 
     before = state()
     monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", "63")
-    if way_back_fails:
+    if "way_back" in failures:
         monkeypatch.setenv("FALCATA_TEST_LEARNER_RESET_THROW", str(params["num_leaves"]))
     with pytest.raises(flc.basic.FalcataError, match="injected for a test"):
         booster.reset_parameter({"num_leaves": 63, **extra})

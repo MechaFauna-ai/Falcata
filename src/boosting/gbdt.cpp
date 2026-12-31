@@ -6352,10 +6352,14 @@ void GBDT::ResetConfig(const Config* config) {
       }
     }
 #ifdef USE_CUDA
-    // last: a failure above leaves the slots on the kept config, so they need no way back
     ResetOwnGrowthSlots(new_config.get());
 #endif  // USE_CUDA
   } catch (...) {
+    // whatever took a config of this reset may keep pointing at it: they stay alive with the booster
+    failed_reset_configs_.push_back(std::move(new_config));
+    for (auto& view_config : new_view_configs) {
+      failed_reset_configs_.push_back(std::move(view_config));
+    }
     if (config_ != nullptr) {
       try {
         early_stopping_round_ = config_->early_stopping_round;
@@ -6387,13 +6391,10 @@ void GBDT::ResetConfig(const Config* config) {
           data_sample_strategy_->ResetSampleConfig(config_.get(), false);
         }
       } catch (...) {
-        // the way back failed: the sample strategy or a learner may still point at a config of this reset
-        unrestored_configs_.push_back(std::move(new_config));
-        for (auto& view_config : new_view_configs) {
-          unrestored_configs_.push_back(std::move(view_config));
-        }
+        OnFailedReset(false);
         throw;
       }
+      OnFailedReset(true);
     }
     throw;
   }
