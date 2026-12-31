@@ -77,6 +77,11 @@ struct Exporter;
 
 class GBDT : public GBDTBase {
  public:
+  /*!
+  * \brief Refuses an objective that renews leaf outputs, which linear leaves do not predict with (#1555)
+  */
+  static void CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_function);
+
   /*! \brief trees_per_gradient > 1: refuse the settings that cannot reuse a batch's gradients or grow identical trees */
   static void CheckTreesPerGradient(const Config& config);
 
@@ -1776,6 +1781,12 @@ class GBDT : public GBDTBase {
   /*! \brief Mutex for exclusive models initialization */
   /*! \brief Checks and state resets before a refit from nrow x ncol leaf predictions */
   void PrepareRefit(size_t nrow, size_t ncol);
+
+  /*!
+  * \brief Refuses a refit of linear trees to an objective that renews leaf outputs. The model can hold linear trees
+  *        that linear_tree does not name (continued training). Every refit calls it before it changes anything.
+  */
+  void CheckRefitObjectiveFitsTrees() const;
 
   /*!
   * \brief Refit all trees in boosting order

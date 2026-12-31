@@ -628,6 +628,7 @@ class RF : public GBDT {
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override {
     CheckNoFailedReset();
+    CheckRefitObjectiveFitsTrees();
     SyncTrainScore();
     ResetForest(true);
     breiman_stats_cached_ = false;
@@ -636,6 +637,7 @@ class RF : public GBDT {
 
   void RefitTreeShared(RefitLeaves* leaves) override {
     CheckNoFailedReset();
+    CheckRefitObjectiveFitsTrees();
     SyncTrainScore();
     ResetForest(true);
     breiman_stats_cached_ = false;

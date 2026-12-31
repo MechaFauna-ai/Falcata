@@ -563,6 +563,7 @@ void NCCLGBDT<GBDT_T>::ShuffleModels(int start_iter, int end_iter) {
 
 template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) {
+  this->CheckRefitObjectiveFitsTrees();
   this->FlushLazyShrinkage();
   if (this->nesterov_initialized_) {
     this->ResetNesterovState();

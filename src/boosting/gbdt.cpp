@@ -62,13 +62,6 @@ namespace Falcata {
 
 namespace {
 
-/*! \brief Refuses an objective that renews leaf outputs: linear leaves do not predict with them (#1555) */
-void CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_function) {
-  if (objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
-    Log::Fatal("Cannot use %s objective when fitting linear trees.", objective_function->GetName());
-  }
-}
-
 // Metadata accepts any multiple of #data labels (column-major, for multi-target objectives), but every objective
 // other than multi_regression reads only the first #data of them: a 2-D y passed by mistake silently trained on its
 // first column. Custom objectives (nullptr) get the labels through their own code and are left alone.
@@ -2609,12 +2602,21 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
 double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
-void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
-  // the model can hold linear trees that this booster's linear_tree does not name (continued training)
+void GBDT::CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_function) {
+  if (objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
+    Log::Fatal("Cannot use %s objective when fitting linear trees.", objective_function->GetName());
+  }
+}
+
+void GBDT::CheckRefitObjectiveFitsTrees() const {
   if (std::any_of(models_.begin(), models_.end(),
                   [](const std::unique_ptr<Tree>& tree) { return tree != nullptr && tree->is_linear(); })) {
     CheckObjectiveFitsLinearTrees(objective_function_);
   }
+}
+
+void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
+  CheckRefitObjectiveFitsTrees();
   FlushLazyShrinkage();
   if (nesterov_initialized_) {
     ResetNesterovState();
@@ -5924,9 +5926,6 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   // caller still owns that one, and frees the rejected one while unwinding)
   if (objective_function != nullptr) {
     CHECK_EQ(NumOutputPerIteration(), objective_function->NumModelPerIteration());
-    if (config_->linear_tree) {
-      CheckObjectiveFitsLinearTrees(objective_function);
-    }
     if (objective_function->IsRenewTreeOutput() && config_->HasMonotoneConstraint()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
     }

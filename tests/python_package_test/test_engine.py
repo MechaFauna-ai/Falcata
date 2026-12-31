@@ -4630,7 +4630,39 @@ def test_linear_tree_refuses_refit_of_linear_trees_with_leaf_renewing_objective(
         continued.refit_many(X, [y, y + 1])
     with pytest.raises(lgb.basic.FalcataError, match=match):
         continued.refit(X, y, dataset_params={"linear_tree": False})
+    leaves = np.ascontiguousarray(continued.predict(X, pred_leaf=True), dtype=np.int32)
+    with pytest.raises(lgb.basic.FalcataError, match=match):  # the C call that refits in place
+        lgb.basic._safe_call(
+            lgb.basic._LIB.FLC_BoosterRefit(
+                continued._handle,
+                leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(leaves.shape[0]),
+                ctypes.c_int32(leaves.shape[1]),
+            )
+        )
     assert continued.model_to_string() == model
+
+
+@pytest.mark.parametrize("objective", ["regression_l1", "quantile"])
+def test_linear_tree_refused_objective_reset_leaves_training_unchanged(objective):
+    X, y = make_synthetic_regression(n_samples=240, n_features=4)
+    params = {
+        "objective": "regression",
+        "linear_tree": True,
+        "deterministic": True,
+        "num_threads": 1,
+        "feature_fraction": 0.75,
+        "trees_per_gradient": 4,  # a rejected reset must not drop the gradients the next trees share
+        "verbose": -1,
+    }
+    boosters = [lgb.Booster(params, lgb.Dataset(X, label=y, params=params)) for _ in range(2)]
+    for booster in boosters:
+        booster.update()
+    with pytest.raises(lgb.basic.FalcataError, match=f"Cannot use {objective} objective when fitting linear trees"):
+        boosters[0].reset_parameter({"task": "predict", "objective": objective})
+    for booster in boosters:
+        booster.update()
+    np.testing.assert_array_equal(boosters[0].predict(X), boosters[1].predict(X))
 
 
 @pytest.mark.parametrize("objective", ["huber", "fair", "custom"])
