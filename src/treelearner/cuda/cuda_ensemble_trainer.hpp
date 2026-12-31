@@ -136,6 +136,8 @@ struct EnsembleTrainResult {
   /*! \brief Binary fixed-point members without a split, to be trained once without the safety term */
   std::vector<int> splitless_retry_members;
   std::vector<bool> member_has_split;             // length K, of the returned models
+  /*! \brief Members without a split that the caller is to be warned about */
+  int splitless_warned = 0;
   /*! \brief Where the time limit of this call ended (meaningful only with one) */
   std::chrono::steady_clock::time_point deadline;
   EnsembleRunStats stats;

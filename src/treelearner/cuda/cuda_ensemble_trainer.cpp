@@ -199,16 +199,16 @@ bool HasSplit(const std::vector<std::unique_ptr<Tree>>& trees) {
                      [](const std::unique_ptr<Tree>& tree) { return tree->num_leaves() > 1; });
 }
 
-/*! \brief The caller's index of member `k` of a trainer that holds a shard of the members. */
-int OriginalMemberId(const std::vector<int>* shard_orig_member_ids, const int k) {
-  return shard_orig_member_ids == nullptr ? k : (*shard_orig_member_ids)[static_cast<size_t>(k)];
-}
-
-void WarnSplitlessMember(const int member) {
-  Log::Warning("Ensemble member %d has no split. Fixed-point quantized training (quant_mode=fixedpoint, also "
-               "chosen by deterministic=true) charges every split a safety term, which under very unequal class "
-               "weights can be more than any split gains. quant_mode=none trains without it",
-               member);
+/*! \brief One warning per training, without member numbers: the caller may have reordered the members. */
+void WarnSplitlessMembers(const EnsembleTrainResult& result) {
+  if (result.splitless_warned == 0) {
+    return;
+  }
+  Log::Warning("At least %d of %d ensemble members have no split. Fixed-point quantized training "
+               "(quant_mode=fixedpoint, also chosen by deterministic=true) charges every split a safety term, which "
+               "under very unequal class weights can be more than any split gains. In the returned models, the trees "
+               "of such a member have a single leaf. quant_mode=none trains without the term",
+               result.splitless_warned, static_cast<int>(result.models.size()));
 }
 
 /*!
@@ -4944,7 +4944,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           FalcataPlan::FromConfig(m.config).ridge_retries > 0) {
         result.splitless_retry_members.push_back(k);
       } else {
-        WarnSplitlessMember(OriginalMemberId(shard_orig_member_ids, k));
+        ++result.splitless_warned;
       }
     }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
@@ -5342,16 +5342,11 @@ EnsembleTrainResult TrainRetryingSplitless(
   if (splitless.empty()) {
     return out;
   }
-  const auto warn = [&](const size_t k) {
-    WarnSplitlessMember(OriginalMemberId(shard_orig_member_ids, static_cast<int>(k)));
-  };
   // the second training ends where the first one's time limit ends
   const bool has_deadline = has_external_deadline || time_limit_sec > 0.0;
   if (out.stats.time_limit_reached || (has_deadline && DeadlineNow() >= out.deadline)) {
     out.stats.time_limit_reached = true;
-    for (const int k : splitless) {
-      warn(static_cast<size_t>(k));
-    }
+    out.splitless_warned += static_cast<int>(splitless.size());
     return out;
   }
   std::vector<EnsembleMemberSpec> specs;
@@ -5375,7 +5370,7 @@ EnsembleTrainResult TrainRetryingSplitless(
     const size_t k = static_cast<size_t>(splitless[j]);
     if (!retry.member_has_split[j]) {
       if (retry.stats.time_limit_reached) {
-        warn(k);
+        ++out.splitless_warned;
       }
       continue;
     }
@@ -5477,11 +5472,13 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
   const EnsembleTrainerInputs inputs{target_ds, single_params, fold_ids, base_row_mult, base_exempt_fold,
                                      /*is_multigpu_shard=*/false, /*force_constant_hessian=*/-1,
                                      /*is_shared_gpu_shard=*/false};
-  return TrainRetryingSplitless(inputs, members, shared_feature_sampling, num_iterations, early_stopping_rounds,
-                                es_mode, return_oof, oof_raw_score, valid_metric_kind, num_oof_groups,
-                                need_valid_metrics, time_limit_sec, /*mean_es_barrier=*/nullptr,
-                                /*barrier_max_iters=*/0, /*shard_orig_member_ids=*/nullptr,
-                                /*has_external_deadline=*/false, std::chrono::steady_clock::time_point());
+  EnsembleTrainResult out = TrainRetryingSplitless(
+      inputs, members, shared_feature_sampling, num_iterations, early_stopping_rounds, es_mode, return_oof,
+      oof_raw_score, valid_metric_kind, num_oof_groups, need_valid_metrics, time_limit_sec,
+      /*mean_es_barrier=*/nullptr, /*barrier_max_iters=*/0, /*shard_orig_member_ids=*/nullptr,
+      /*has_external_deadline=*/false, std::chrono::steady_clock::time_point());
+  WarnSplitlessMembers(out);
+  return out;
 }
 
 }  // namespace
@@ -5911,6 +5908,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   merged.stats.slot_init_ms = max_slot_init_ms;
   merged.stats.train_ms = std::chrono::duration<double, std::milli>(t_wall_end - t_wall_start).count();
   merged.stats.time_limit_reached = any_timeout;
+  for (const EnsembleTrainResult& sr : shard_results) {
+    merged.splitless_warned += sr.splitless_warned;
+  }
+  WarnSplitlessMembers(merged);
   return merged;
 }
 

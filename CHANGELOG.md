@@ -239,9 +239,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   non-quantized training can.
   A `binary` member of batched ensemble training on CUDA (`Ensemble`, batched `cv`)
   without a split is trained once more without the term, with the same rows,
-  features and seeds, except with `early_stopping_mode="mean"`.
+  features and seeds, except when mean early stopping is active.
   Not repaired: multiclass, alone or in an ensemble, `cross_entropy` ensemble members
-  and binary ones under mean early stopping: a warning names the cause and
+  and binary ones when mean early stopping is active: a warning names the cause and
   `quant_mode=none`. A model whose first three trees find no split
   without the term either is not tried again (a random forest warns once). A model
   loaded from a file starts with the term.
