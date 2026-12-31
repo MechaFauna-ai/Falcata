@@ -49,6 +49,8 @@ TEST(LinearTree, ResetTrainingDataRefusesLeafRenewingObjective) {
         Falcata::ObjectiveFunction::CreateObjectiveFunction("regression", config));
     regression->Init(data->metadata(), data->num_data());
 
+    // declared before the boosters: a booster that wrongly accepts one keeps a pointer to it
+    std::vector<std::unique_ptr<Falcata::ObjectiveFunction>> others;
     std::vector<std::unique_ptr<Falcata::Boosting>> boosters;
     for (int i = 0; i < 2; ++i) {
       boosters.emplace_back(Falcata::Boosting::CreateBoosting(config.boosting, nullptr, config.device_type, 1));
@@ -58,10 +60,9 @@ TEST(LinearTree, ResetTrainingDataRefusesLeafRenewingObjective) {
     for (const std::string objective : {"regression_l1", "quantile", "mape"}) {
       Falcata::Config other_config;
       other_config.Set({{"objective", objective}, {"verbose", "-1"}});
-      std::unique_ptr<Falcata::ObjectiveFunction> other(
-          Falcata::ObjectiveFunction::CreateObjectiveFunction(objective, other_config));
-      other->Init(data->metadata(), data->num_data());
-      EXPECT_ANY_THROW(boosters[0]->ResetTrainingData(data, other.get(), {})) << boosting << " " << objective;
+      others.emplace_back(Falcata::ObjectiveFunction::CreateObjectiveFunction(objective, other_config));
+      others.back()->Init(data->metadata(), data->num_data());
+      EXPECT_ANY_THROW(boosters[0]->ResetTrainingData(data, others.back().get(), {})) << boosting << " " << objective;
     }
     for (auto& booster : boosters) {
       booster->TrainOneIter(nullptr, nullptr);
