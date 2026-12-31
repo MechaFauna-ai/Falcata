@@ -1606,8 +1606,9 @@ class GBDT : public GBDTBase {
   /*! \brief Whether this training's trees can be grown several at a time (CUDAForestTrainer): one CUDA device and the
    *  single-GPU learner, the device objective, bagging by round (or no row sampling), and nothing that couples a tree to
    *  the trees grown before it on the same learner or to a sampler's shared stream (CEGB, per-node draws from the shared
-   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched */
-  bool ForestGrowthUsable() const;
+   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched.
+   *  config: judged under this one instead of config_ (a reset that has not committed it yet) */
+  bool ForestGrowthUsable(const Config* config = nullptr) const;
 
   /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
   void RestoreTrainOriginalColumnView() const;

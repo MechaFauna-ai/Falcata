@@ -4133,26 +4133,27 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 }
 
 #ifdef USE_CUDA
-bool GBDT::ForestGrowthUsable() const {
+bool GBDT::ForestGrowthUsable(const Config* config) const {
   const FalcataPlan& plan = FalcataPlan::Get();
-  const bool cegb = !(config_->cegb_tradeoff >= 1.0f && config_->cegb_penalty_split <= 0.0f &&
-                      config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
-  const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
-      (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
+  const Config& judged = config != nullptr ? *config : *config_;
+  const bool cegb = !(judged.cegb_tradeoff >= 1.0f && judged.cegb_penalty_split <= 0.0f &&
+                      judged.cegb_penalty_feature_coupled.empty() && judged.cegb_penalty_feature_lazy.empty());
+  const bool shared_stream_bynode = judged.feature_fraction_bynode < 1.0 &&
+      (!plan.level_bynode_masks || !judged.interaction_constraints_vector.empty());
   // the batched forest trainer uses plain row bagging keyed by round (every round re-bags, or none does);
   // query bagging and balanced bagging use their own device samplers outside ForestGrowth
-  const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
-  const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
-      config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);
+  const bool bagging = judged.bagging_freq > 0 && judged.bagging_fraction < 1.0;
+  const bool keyed_bags = !judged.bagging_by_query && judged.pos_bagging_fraction >= 1.0 &&
+      judged.neg_bagging_fraction >= 1.0 && (!bagging || judged.bagging_freq == 1);
   // a round's out-of-bag rows are scored after the group is grown, against the original columns (see
   // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
-  const bool oob_view = config_->feature_fraction >= 1.0 ||
+  const bool oob_view = judged.feature_fraction >= 1.0 ||
       (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
   return plan.forest_batched && feature_view_datasets_.empty() &&
-         config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
-         boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
+         judged.device_type == std::string("cuda") && judged.num_gpu <= 1 && oob_view &&
+         boosting_on_gpu_ && judged.data_sample_strategy == std::string("bagging") && !judged.linear_tree &&
          !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
-         config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
+         judged.forcedsplits_filename.empty() && judged.tree_mode != std::string("vector_leaf") && !cegb &&
          !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
          CUDAForestTrainer::Supports(tree_learner_.get());
 }
