@@ -1473,6 +1473,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_reset_parameter_objectives.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_linear_tree_predict.cpp
+      tests/cpp_tests/test_linear_tree_reset_objective.cpp
       tests/cpp_tests/test_cli_ordinal_cdf_continuation.cpp
       tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp

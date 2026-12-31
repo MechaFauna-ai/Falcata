@@ -1187,9 +1187,9 @@ Dataset Parameters
 
    -  it is recommended to rescale data before training so that features have similar mean and standard deviation
 
-   -  **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
+   -  **Note**: works with ``cpu``, ``cuda`` and ``metal`` device types and the ``serial`` tree learner, or with ``tree_learner=feature`` on ``device_type=cuda`` and ``num_gpu>1``
 
-   -  **Note**: ``regression_l1`` objective is not supported with linear tree boosting
+   -  **Note**: the ``regression_l1``, ``quantile``, ``mape`` and ``multi_quantile`` objectives are not supported with linear tree boosting
 
    -  **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
 

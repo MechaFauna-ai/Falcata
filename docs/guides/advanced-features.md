@@ -237,8 +237,8 @@ booster = flc.train(params, dtrain, num_boost_round=200)
   - Controlled by the environment variable `FALCATA_LINEAR_GRAM_OZAKI2=auto|0|force` (default `auto`). Rows with non-finite values, wide exponent spans (>29 bits), or insufficient workspace fall back automatically to the FP64 kernel.
 - **Built-in LU solver (1.3.0+)**: Falcata uses an internal LU solver (Eigen dependency removed).
 - **Important caveats**:
-  - Works with `cpu` and `cuda` (`tree_learner="serial"` only).
-  - `regression_l1` and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
+  - Works with `cpu`, `cuda` and `metal` and `tree_learner="serial"`, or `tree_learner="feature"` with `device_type="cuda"` and `num_gpu > 1`.
+  - The `regression_l1`, `quantile`, `mape` and `multi_quantile` objectives and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.

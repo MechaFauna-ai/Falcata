@@ -729,6 +729,9 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   config->CheckMultiGPUBoostingSupport();
   CheckSingleTargetLabels(objective_function, train_data, "training");
   vector_leaf_cpu::CheckObliviousHessians(config, train_data->metadata());
+  if (config->linear_tree) {
+    CheckObjectiveFitsLinearTrees(objective_function);
+  }
   if (config->pgbm_leaf_variance && objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
     Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objective '%s' "
                "(leaf outputs replace Newton steps with residual quantiles).",
@@ -2599,7 +2602,21 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
 double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
+void GBDT::CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const {
+  if (config_->linear_tree) {
+    CheckObjectiveFitsLinearTrees(objective_function);
+  }
+}
+
+void GBDT::CheckRefitObjectiveFitsTrees() const {
+  if (std::any_of(models_.begin(), models_.end(),
+                  [](const std::unique_ptr<Tree>& tree) { return tree != nullptr && tree->is_linear(); })) {
+    CheckObjectiveFitsLinearTrees(objective_function_);
+  }
+}
+
 void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
+  CheckRefitObjectiveFitsTrees();
   FlushLazyShrinkage();
   if (nesterov_initialized_) {
     ResetNesterovState();
@@ -5867,6 +5884,7 @@ void GBDT::ValidateResetOutputTransformCompatibility(const ObjectiveFunction* ob
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
+  CheckResetObjectiveFitsTrees(objective_function);
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();
