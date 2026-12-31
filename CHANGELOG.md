@@ -121,8 +121,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   an error.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
   exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
-  The rows are counted only for the features that can still win a level, which keeps training close to the 1.4.0 speed
-  (#1520).
+  The rows are counted only for the features that can still win a level, which keeps training close to the 1.4.0 speed,
+  except with `path_smooth > 0`, where every feature is still counted (#1520).
 - Changed: multiclass training on CUDA grows up to 16 class trees at the same time, now also with default settings and
   with bagging. It is faster, with the same models, but
   uses 2 to 6 times the GPU memory if that is free. `cuda_plan="auto,multiclass_concurrent:off"` turns it off (#1087).
