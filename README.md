@@ -371,7 +371,7 @@ supported for CPU and CUDA (including Jetson Orin `sm_87` and Jetson Thor
 `sm_110`).
 
 Everywhere else (and with `pip install --no-binary falcata falcata`), pip
-builds from source, which needs the **CUDA toolkit (>= 11.0)**, CMake >= 3.28,
+builds from source, which needs the **CUDA toolkit (>= 11.0; for CUDA 13 builds CUDA >= 13.3 is recommended, 13.0 is refused, and 13.1 and 13.2 are not tested for this crash)**, CMake >= 3.28,
 a C++17 compiler and Python >= 3.10. Nothing else:
 the source distribution vendors every dependency, so no `git clone` and no
 submodule dance.
