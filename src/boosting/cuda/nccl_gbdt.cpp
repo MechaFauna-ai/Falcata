@@ -2184,6 +2184,7 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
                                          const std::vector<const Metric*>& training_metrics) {
   // Validate objective / row_mult / pgbm / feature_neutral preconditions before mutating state
   // (matching GBDT::ResetTrainingData).
+  this->CheckResetObjectiveFitsTrees(objective_function);
   if (std::is_same<GBDT_T, RF>::value && objective_function == nullptr) {
     Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
   }

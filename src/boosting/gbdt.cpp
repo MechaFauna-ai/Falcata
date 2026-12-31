@@ -2608,6 +2608,12 @@ void GBDT::CheckObjectiveFitsLinearTrees(const ObjectiveFunction* objective_func
   }
 }
 
+void GBDT::CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const {
+  if (config_->linear_tree) {
+    CheckObjectiveFitsLinearTrees(objective_function);
+  }
+}
+
 void GBDT::CheckRefitObjectiveFitsTrees() const {
   if (std::any_of(models_.begin(), models_.end(),
                   [](const std::unique_ptr<Tree>& tree) { return tree != nullptr && tree->is_linear(); })) {
@@ -5884,6 +5890,7 @@ void GBDT::ValidateResetOutputTransformCompatibility(const ObjectiveFunction* ob
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
+  CheckResetObjectiveFitsTrees(objective_function);
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();

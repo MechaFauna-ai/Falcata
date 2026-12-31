@@ -1789,6 +1789,12 @@ class GBDT : public GBDTBase {
   void CheckRefitObjectiveFitsTrees() const;
 
   /*!
+  * \brief Refuses a training data reset whose objective does not fit linear_tree. Every reset path calls it before
+  *        it changes anything.
+  */
+  void CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const;
+
+  /*!
   * \brief Refit all trees in boosting order
   * \param fit_by_existing_tree The refit of tree model_index: (old_tree, model_index, gradients, hessians) -> new tree
   */

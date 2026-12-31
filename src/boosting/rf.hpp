@@ -178,6 +178,7 @@ class RF : public GBDT {
 
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
+    CheckResetObjectiveFitsTrees(objective_function);
     if (objective_function == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
