@@ -118,6 +118,22 @@ def test_an_exact_half_on_a_large_leaf_passes_every_screen(j, bins_per_side):
 
     The warp finder screens candidates in single precision before it counts them; the classic finder does not.
     """
+    # The case has to be an exact half, so no dithering: quant_ef adds a phase to each row's Hessian units, which
+    # rounds a few whole numbers of units up by one and so moves the total of this many rows off its exact value.
+    for plan in ("auto,quant_ef:off", "auto,hybrid:off,quant_ef:off"):
+        assert _large_leaf_splits_at_the_half(j, bins_per_side, plan) == [True, False], plan
+
+
+@pytest.mark.parametrize("bins_per_side", [1, 8], ids=["narrow", "wide"])
+@pytest.mark.parametrize("j", [4001, 20001, 100001])
+def test_a_large_leaf_is_decided_alike_by_both_finders(j, bins_per_side):
+    """The same rows with the default dithering, which may put the estimate on either side of the half."""
+    warp = _large_leaf_splits_at_the_half(j, bins_per_side, "auto")
+    assert warp == _large_leaf_splits_at_the_half(j, bins_per_side, "auto,hybrid:off")
+
+
+def _large_leaf_splits_at_the_half(j, bins_per_side, plan):
+    """Whether the split with 2.5 * j estimated rows on the right is taken with min_data_in_leaf = k + 1 and k + 2."""
     m = 200000
     right = 3 * j
     weight = np.ones(5 * m)
@@ -137,18 +153,18 @@ def test_an_exact_half_on_a_large_leaf_passes_every_screen(j, bins_per_side):
         "min_data_in_bin": 1,
         "feature_pre_filter": False,
         "device_type": "cuda",
+        "cuda_plan": plan,
         "seed": 0,
         "num_threads": 2,
         "verbosity": -1,
     }
     data = flc.Dataset(x, 10.0 * side, weight=weight * 0.07, params=params, free_raw_data=False).construct()
-    for plan in ("auto", "auto,hybrid:off"):
-        at_the_half = []
-        for min_data in (k + 1, k + 2):
-            round_params = {**params, "cuda_plan": plan, "min_data_in_leaf": min_data}
-            root = flc.train(round_params, data, 1).dump_model()["tree_info"][0]["tree_structure"]
-            at_the_half.append(int(root.get("threshold", -1.0)) == bins_per_side - 1)
-        assert at_the_half == [True, False], plan
+    at_the_half = []
+    for min_data in (k + 1, k + 2):
+        booster = flc.train({**params, "min_data_in_leaf": min_data}, data, 1)
+        root = booster.dump_model()["tree_info"][0]["tree_structure"]
+        at_the_half.append(int(root.get("threshold", -1.0)) == bins_per_side - 1)
+    return at_the_half
 
 
 @pytest.mark.parametrize("weight_scale", [1, 5])
