@@ -261,6 +261,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   tree depth on CPU, CUDA, and Apple Silicon Metal. The samples nest as in XGBoost:
   by tree, by level, by node. The default of 1.0 leaves the trees of a model
   unchanged.
+- Fixed: `Ensemble` on CUDA with `trees_per_gradient` above 1 and a constant Hessian (for example unweighted
+  `regression`) could now and then give a member wrong trees on a busy card, also in 1.4.0. The first tree could read
+  the Hessians before they were written.
 - Fixed: `Ensemble` on CUDA with `time_limit` returned NaN for all out-of-fold rows of a fold when one of its members
   had not started yet, although others had trained. The rows are now those of the fold's last member with trees.
 - Fixed: two identical CUDA ensemble fits could give different models. The

@@ -2311,6 +2311,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
   }
+  // the slots' constant Hessians and the ranking objectives' uploads are written on the default stream, for which the
+  // slots' own streams do not wait
+  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
   const auto t_train_start = std::chrono::steady_clock::now();
 
   EnsembleTrainResult result;
@@ -2458,6 +2461,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     MemberState& m = *members_[k];
     CUDASingleGPUTreeLearner* const slot = slots_[w];
     cudaStream_t exec_stream = slot->multiclass_exec_stream();
+    MaybeStallCUDAStream(nullptr, &FalcataDebug().memberstall_us);  // FALCATA_DEBUG=memberstall=N
 
     if (need_dyn_bag) {
       slot->SetBaggingData(nullptr, m.dyn_bag_indices.RawDataReadOnly(), m.dyn_bag_cnt);
@@ -2486,8 +2490,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       m.batch_grads.Resize(static_cast<size_t>(num_data_));
       m.batch_hess.Resize(static_cast<size_t>(num_data_));
       if (is_constant_hessian_) {
-        CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
-                                                static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        // on the slot's stream: it does not wait for the default one, and a device copy returns before it is done
+        CopyFromCUDADeviceToCUDADeviceAsync<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                     static_cast<size_t>(num_data_), exec_stream, __FILE__, __LINE__);
       }
     }
     CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];

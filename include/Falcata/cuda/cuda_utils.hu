@@ -392,6 +392,12 @@ class ScopedCUDAGraphCaptureLock {
 
 void SynchronizeCUDAStream(cudaStream_t cuda_stream, const char* file, const int line);
 
+/*!
+ * \brief Test hook: queue a pause of *microseconds on a stream, or nothing when it is not positive. The pointer is
+ * read when the pause runs, so it must point at static storage.
+ */
+void MaybeStallCUDAStream(cudaStream_t cuda_stream, const int* microseconds);
+
 /*! \brief Fill device memory on the legacy default stream and synchronize stream 0 (which completes
  *  the memset and drains blocking streams without interfering with non-blocking capture streams). */
 template <typename T>

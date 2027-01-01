@@ -10,30 +10,12 @@
 #include <Falcata/falcata_plan.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <memory>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace Falcata {
-
-namespace {
-
-// FALCATA_DEBUG=treestall=N
-void CUDART_CB PauseStream(void* microseconds) {
-  std::this_thread::sleep_for(std::chrono::microseconds(*static_cast<const int*>(microseconds)));
-}
-
-void MaybeStallTreeStream(cudaStream_t stream) {
-  const int& microseconds = FalcataDebug().treestall_us;
-  if (microseconds > 0) {
-    CUDASUCCESS_OR_FATAL(cudaLaunchHostFunc(stream, &PauseStream, const_cast<int*>(&microseconds)));
-  }
-}
-
-}  // namespace
 
 CUDATree::CUDATree(int max_leaves, bool track_branch_features, bool is_linear,
   const int gpu_device_id, const bool has_categorical_feature,
@@ -229,7 +211,7 @@ int CUDATree::Split(const int leaf_index,
            const MissingType missing_type,
            const CUDASplitInfo* cuda_split_info) {
   EnsureRootInitializedOnDevice();
-  MaybeStallTreeStream(cuda_stream_);
+  MaybeStallCUDAStream(cuda_stream_, &FalcataDebug().treestall_us);  // FALCATA_DEBUG=treestall=N
   LaunchSplitKernel(leaf_index, real_feature_index, real_threshold, missing_type, cuda_split_info);
   RecordBranchFeatures(leaf_index, num_leaves_, real_feature_index);
   // mirror CPU Tree::Split: keep host-side leaf_depth_ in sync so leaf_depth(idx)
@@ -407,7 +389,7 @@ int CUDATree::SplitCategorical(const int leaf_index,
   // partial level, never through the leaf-wise tail. The device tree's only tail is the root tail, after no split.
   CHECK(!cat_record_on_device_);
   EnsureRootInitializedOnDevice();
-  MaybeStallTreeStream(cuda_stream_);
+  MaybeStallCUDAStream(cuda_stream_, &FalcataDebug().treestall_us);  // FALCATA_DEBUG=treestall=N
   LaunchSplitCategoricalKernel(leaf_index, real_feature_index,
     missing_type, cuda_split_info,
     cuda_bitset_len, cuda_bitset_inner_len);
