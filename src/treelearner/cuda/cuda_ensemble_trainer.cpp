@@ -44,6 +44,18 @@ namespace Falcata {
 
 namespace {
 
+// FALCATA_DEBUG=memberstall=N
+void CUDART_CB PauseDefaultStream(void* microseconds) {
+  std::this_thread::sleep_for(std::chrono::microseconds(*static_cast<const int*>(microseconds)));
+}
+
+void MaybeStallDefaultStream() {
+  const int& microseconds = FalcataDebug().memberstall_us;
+  if (microseconds > 0) {
+    CUDASUCCESS_OR_FATAL(cudaLaunchHostFunc(nullptr, &PauseDefaultStream, const_cast<int*>(&microseconds)));
+  }
+}
+
 // These quantities overlap on UMA. Never sum them or use them to estimate headroom.
 void LogMemorySnapshot(const char* phase, size_t cuda_free) {
 #if defined(__linux__)
@@ -2295,6 +2307,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
   }
   const int S = EnsureSlots(wanted_slots, effective_max_slots);
+  // the slots' constant Hessians are written on the default stream, for which the slots' own streams do not wait
+  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
   if (requested_ap_valid_cnt_ > 0) {
     for (int s = 0; s < S; ++s) {
       slot_binary_rank_ws_[static_cast<size_t>(s)]->Reserve(static_cast<data_size_t>(requested_ap_valid_cnt_));
@@ -2458,6 +2472,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     MemberState& m = *members_[k];
     CUDASingleGPUTreeLearner* const slot = slots_[w];
     cudaStream_t exec_stream = slot->multiclass_exec_stream();
+    MaybeStallDefaultStream();
 
     if (need_dyn_bag) {
       slot->SetBaggingData(nullptr, m.dyn_bag_indices.RawDataReadOnly(), m.dyn_bag_cnt);
@@ -2486,8 +2501,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       m.batch_grads.Resize(static_cast<size_t>(num_data_));
       m.batch_hess.Resize(static_cast<size_t>(num_data_));
       if (is_constant_hessian_) {
-        CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
-                                                static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        // on the slot's stream: it does not wait for the default one, and a device copy returns before it is done
+        CopyFromCUDADeviceToCUDADeviceAsync<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                     static_cast<size_t>(num_data_), exec_stream, __FILE__, __LINE__);
       }
     }
     CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
