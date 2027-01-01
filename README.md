@@ -93,11 +93,10 @@ What makes it fast
   vector-leaf, and rotating `feature_views`; see [MULTI_GPU.md](MULTI_GPU.md)
   for the remaining single-GPU-only exceptions; Windows CUDA builds are
   single-GPU only, and macOS uses single-GPU Apple Silicon Metal). On
-  200M × 64F (depth 8, quantized fixed-point), 8× RTX PRO 6000 PCIe scales
-  **8.21×** (`17.27 s → 2.10 s`, no NVLink required) and 8× H100 SXM NVLink
-  scales **6.76×** (`13.44 s → 1.99 s`), both with measured
-  `pred_head_max_diff = 0.0`. See [MULTI_GPU.md](MULTI_GPU.md) for full
-  benchmarks, wire-traffic measurements, and setup instructions.
+  200M × 64F (depth 8, quantized fixed-point), 8× H100 SXM NVLink scaled
+  **6.76×** (`13.44 s → 1.99 s`) in a first, provisional measurement. NVLink is
+  not required. See [MULTI_GPU.md](MULTI_GPU.md) for all provisional
+  measurements and setup instructions.
 - **Native Apple Silicon Metal backend.** On M1–M5+ Macs (`device_type="metal"`
   / `device="metal"`), Falcata executes single-command-buffer device trees,
   deterministic quantized and full-precision histograms, concurrent multiclass

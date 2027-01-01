@@ -28,6 +28,9 @@ See https://pixi.prefix.dev/latest/ for more details.
 
 ## Releasing
 
+A release is cut from `master`, or from a branch `release/X.Y` if `master` has changes that the release should not
+contain. CI and the preflight accept both; for a release branch, read `release/X.Y` wherever these steps say `master`.
+
 ### Step 1: Put up a Release PR
 
 Create a pull request into `master` which prepares the source code for release.
