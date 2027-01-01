@@ -221,6 +221,9 @@ void Application::InitTrain() {
   if (config_.boosting != std::string("rf") && boosting_->IsAverageOutput()) {
     boosting_->ConvertAveragedToSum();
   }
+  if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
+    config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+  }
   // load training data
   LoadData();
   if (config_.task == TaskType::kSaveBinary) {
@@ -304,6 +307,9 @@ void Application::Predict() {
     }
     train_metric_.clear();
     AdoptOrdinalThresholds(&config_, *boosting_);
+    if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
+      config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+    }
     ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
     objective_fun_.reset(ObjectiveFunction::CreateObjectiveFunction(config_.objective,
                                                                     config_));

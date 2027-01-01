@@ -4017,6 +4017,7 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
                     tree, meta.label(), meta.weights(), thread_data->host_effective_row_mult(),
                     breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos,
                     thread_data->num_data_in_gpu(), nullptr, thread_data->local_bag_cnt());
+                tree->RecomputeInternalValuesFromLeaves();
               }
             } else {
               if (grown && renew_leaf && thread_data->objective_function() != nullptr) {

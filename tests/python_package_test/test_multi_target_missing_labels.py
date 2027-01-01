@@ -955,6 +955,9 @@ def test_dart_and_forests_equal_training_of_the_only_weighted_target(device, obj
         extra = {"num_leaves": 5, **MODES[mode], **bagging}
         vector = _train(_params(device, objective, target_weights=target_weights, **extra), X, masked)
         params = _params(device, single, 1, tree_mode="scalar", **extra)
+        if single == "binary" and mode == "rf":
+            # multi_label vector-leaf forests use 1-step Newton leaves, not single-target Breiman leaves
+            params["rf_breiman_leaves"] = False
         scalar = _train(params, X, Y[:, t], weight=(~np.isnan(masked[:, t])).astype(np.float32))
         np.testing.assert_allclose(
             vector.predict(X, raw_score=True)[:, t], scalar.predict(X, raw_score=True), rtol=1e-4, atol=1e-4

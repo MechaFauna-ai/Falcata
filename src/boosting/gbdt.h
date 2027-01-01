@@ -1228,6 +1228,10 @@ class GBDT : public GBDTBase {
 
   bool IsAverageOutput() const override { return average_output_; }
 
+  bool IsForestModel() const override { return average_output_ || HasForestParameters(); }
+
+  bool UsesBreimanBinaryRF() const override { return HasBreimanForestParameters(); }
+
   void ConvertAveragedToSum() override;
 
   /*! \brief Objectives of the members of a strided merge, which drops them; kept in memory only, not saved */

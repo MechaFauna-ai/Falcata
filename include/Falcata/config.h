@@ -690,7 +690,7 @@ struct Config {
 
   // default = true (for plain boosting=rf, objective=binary)
   // desc = if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
-  // desc = enabled by default for plain ``boosting = rf`` with ``objective = binary`` (when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, and focal/ASL/margin terms are unset); pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves
+  // desc = enabled by default for plain ``boosting = rf`` with ``objective = binary`` and ``data_sample_strategy = bagging`` when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, focal/ASL/margin terms are unset, and leaf regularizers (``lambda_l1``, ``lambda_l2``, ``path_smooth``, positive ``max_delta_step``) are unset; pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves (or ``rf_leaf_smoothing`` to control Breiman leaf shrinkage)
   // desc = avoids both the ``+-2`` logit saturation of 1-step Newton binary RF leaves on balanced classes and severe probability saturation to ``1.0`` / ``0.0`` (which ties rows and loses ranking order) when classes are imbalanced
   bool rf_breiman_leaves = false;
 
@@ -1837,10 +1837,15 @@ struct Config {
         focal_gamma <= 0.0 && focal_alpha < 0.0 &&
         asl_gamma_neg <= 0.0 && binary_pos_margin <= 0.0;
     return boosting == std::string("rf") &&
+           data_sample_strategy == std::string("bagging") &&
            is_plain_binary &&
            !honest &&
            !linear_tree &&
-           !HasMonotoneConstraint();
+           !HasMonotoneConstraint() &&
+           UserMaxDeltaStep() <= 0.0 &&
+           lambda_l1 <= 0.0 &&
+           lambda_l2 <= 0.0 &&
+           path_smooth <= 0.0;
   }
   /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
    *         random_sample (the one rule for every device). labels_differ: targets miss their labels in different rows,

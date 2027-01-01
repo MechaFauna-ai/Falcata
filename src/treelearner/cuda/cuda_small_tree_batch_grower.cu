@@ -1113,12 +1113,16 @@ __global__ void GrowSmallTreesBatchKernel(
     CUDASmallTreeBatchGrower::SplitCand* __restrict__ d_leaf_best,
     CUDASmallTreeBatchGrower::RecordedSplit* __restrict__ d_out_splits,
     int32_t* __restrict__ d_out_num_splits,
-    double* __restrict__ d_out_root_val) {
+    double* __restrict__ d_out_root_val,
+    CUDASmallTreeBatchGrower::BreimanSpec breiman) {
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   if (b >= batch_size) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
+
+  const size_t leaf_off = static_cast<size_t>(b) * static_cast<size_t>(hp.max_leaves);
+  double* leaf_out = d_leaf_out + leaf_off;
 
   const CUDASmallTreeBatchGrower::Job job = d_jobs[b];
   const data_size_t n_root = job.bag_cnt;
@@ -1126,12 +1130,14 @@ __global__ void GrowSmallTreesBatchKernel(
     if (tid == 0) {
       d_out_num_splits[b] = 0;
       d_out_root_val[b] = 0.0;
+      if (breiman.enabled) {
+        leaf_out[0] = log(breiman.safe_prior / (1.0 - breiman.safe_prior)) * breiman.inv_sig;
+      }
     }
     return;
   }
 
   const size_t row_off = static_cast<size_t>(b) * static_cast<size_t>(num_data);
-  const size_t leaf_off = static_cast<size_t>(b) * static_cast<size_t>(hp.max_leaves);
   const size_t split_off = static_cast<size_t>(b) * static_cast<size_t>(hp.max_leaves - 1);
 
   data_size_t* rows_b = d_rows + row_off;
@@ -1141,7 +1147,6 @@ __global__ void GrowSmallTreesBatchKernel(
   int32_t* leaf_depth = d_leaf_depth + leaf_off;
   double* leaf_sum_g = d_leaf_sum_g + leaf_off;
   double* leaf_sum_h = d_leaf_sum_h + leaf_off;
-  double* leaf_out = d_leaf_out + leaf_off;
   uint64_t* leaf_key = d_leaf_key + leaf_off;
   double* leaf_best_gain = d_leaf_best_gain + leaf_off;
   CUDASmallTreeBatchGrower::SplitCand* leaf_best = d_leaf_best + leaf_off;
@@ -1205,6 +1210,30 @@ __global__ void GrowSmallTreesBatchKernel(
           root_g_f, root_h_f, n_root,
           hp.lambda_l1, hp.lambda_l2, hp.max_delta_step, hp.path_smooth, 0.0, false);
       d_out_num_splits[b] = 0;
+    }
+    if (breiman.enabled && warp == 0) {
+      double l_wy = 0.0;
+      double l_w = 0.0;
+      for (data_size_t j = lane; j < n_root; j += 32) {
+        const data_size_t r = rows_b[j];
+        const bool is_pos = (breiman.d_labels[r] > 0);
+        double w = (breiman.d_weights != nullptr) ? static_cast<double>(breiman.d_weights[r]) : 1.0;
+        w *= is_pos ? breiman.label_w_pos : breiman.label_w_neg;
+        if (w <= 0.0) continue;
+        l_w += w;
+        if (is_pos) l_wy += w;
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        l_wy += __shfl_down_sync(0xffffffffu, l_wy, off);
+        l_w += __shfl_down_sync(0xffffffffu, l_w, off);
+      }
+      if (lane == 0) {
+        const double denom = l_w + breiman.safe_alpha;
+        const double p_hat =
+            (denom > 0.0) ? ((l_wy + breiman.safe_alpha * breiman.safe_prior) / denom) : breiman.safe_prior;
+        const double p_clamped = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
+        leaf_out[0] = log(p_clamped / (1.0 - p_clamped)) * breiman.inv_sig;
+      }
     }
     return;
   }
@@ -1655,6 +1684,36 @@ __global__ void GrowSmallTreesBatchKernel(
     __syncthreads();
   }
 
+  if (breiman.enabled) {
+    const int n_leaves = s_cur_num_leaves;
+    for (int l = warp; l < n_leaves; l += kSmallWarps) {
+      const data_size_t st = leaf_start[l];
+      const data_size_t cnt = leaf_cnt[l];
+      double l_wy = 0.0;
+      double l_w = 0.0;
+      for (data_size_t j = lane; j < cnt; j += 32) {
+        const data_size_t r = rows_b[st + j];
+        const bool is_pos = (breiman.d_labels[r] > 0);
+        double w = (breiman.d_weights != nullptr) ? static_cast<double>(breiman.d_weights[r]) : 1.0;
+        w *= is_pos ? breiman.label_w_pos : breiman.label_w_neg;
+        if (w <= 0.0) continue;
+        l_w += w;
+        if (is_pos) l_wy += w;
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        l_wy += __shfl_down_sync(0xffffffffu, l_wy, off);
+        l_w += __shfl_down_sync(0xffffffffu, l_w, off);
+      }
+      if (lane == 0) {
+        const double denom = l_w + breiman.safe_alpha;
+        const double p_hat =
+            (denom > 0.0) ? ((l_wy + breiman.safe_alpha * breiman.safe_prior) / denom) : breiman.safe_prior;
+        const double p_clamped = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
+        leaf_out[l] = log(p_clamped / (1.0 - p_clamped)) * breiman.inv_sig;
+      }
+    }
+  }
+
   if (tid == 0) {
     d_out_num_splits[b] = s_num_splits;
   }
@@ -1893,7 +1952,8 @@ void CUDASmallTreeBatchGrower::TrainBatch(
     const std::vector<Job>& jobs,
     const std::vector<int32_t>& flat_candidates,
     const ColSampler::KeyedNodeSample& sample_shape,
-    std::vector<std::unique_ptr<Tree>>* trees) {
+    std::vector<std::unique_ptr<Tree>>* trees,
+    const BreimanSpec& breiman) {
   const int B = static_cast<int>(jobs.size());
   trees->clear();
   trees->resize(static_cast<size_t>(B));
@@ -1947,7 +2007,7 @@ void CUDASmallTreeBatchGrower::TrainBatch(
         d_leaf_start_.RawData(), d_leaf_cnt_.RawData(), d_leaf_depth_.RawData(),
         d_leaf_sum_g_.RawData(), d_leaf_sum_h_.RawData(), d_leaf_out_.RawData(),
         d_leaf_key_.RawData(), d_leaf_best_gain_.RawData(), d_leaf_best_.RawData(),
-        d_out_splits_.RawData(), d_out_num_splits_.RawData(), d_out_root_val_.RawData());
+        d_out_splits_.RawData(), d_out_num_splits_.RawData(), d_out_root_val_.RawData(), breiman);
   };
 #ifndef SCORE_T_USE_DOUBLE
   if (use_nq_fixed) {
@@ -1984,6 +2044,12 @@ void CUDASmallTreeBatchGrower::TrainBatch(
   CopyFromCUDADeviceToHost<RecordedSplit>(
       h_out_splits_.data(), d_out_splits_.RawData(),
       static_cast<size_t>(B) * static_cast<size_t>(max_splits), __FILE__, __LINE__);
+  if (breiman.enabled) {
+    h_out_breiman_leaves_.resize(static_cast<size_t>(B) * static_cast<size_t>(max_leaves));
+    CopyFromCUDADeviceToHost<double>(
+        h_out_breiman_leaves_.data(), d_leaf_out_.RawData(),
+        static_cast<size_t>(B) * static_cast<size_t>(max_leaves), __FILE__, __LINE__);
+  }
   const auto t_d2h = std::chrono::steady_clock::now();
 
   // Materialize exact-sized host Trees in parallel (allocating n_splits + 1 leaves, not max_leaves).
@@ -2037,6 +2103,14 @@ void CUDASmallTreeBatchGrower::TrainBatch(
             sp.left_sum_h, sp.right_sum_h,
             sp.true_gain, mt);
       }
+    }
+    if (breiman.enabled) {
+      const double* lv = h_out_breiman_leaves_.data() + static_cast<size_t>(b) * static_cast<size_t>(max_leaves);
+      const int nl = tree->num_leaves();
+      for (int l = 0; l < nl; ++l) {
+        tree->SetLeafOutput(l, lv[l]);
+      }
+      tree->RecomputeInternalValuesFromLeaves();
     }
     host_trees[static_cast<size_t>(b)] = std::move(tree);
   }

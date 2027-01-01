@@ -81,6 +81,11 @@ Booster::Booster(const Dataset* train_data,
   if (init_model != nullptr) {
     SHARED_LOCK(init_model->mutex_)
     AdoptOrdinalThresholds(&config_, *init_model->boosting_);
+    if (config_.rf_breiman_leaves_from_auto && init_model->boosting_ != nullptr &&
+        init_model->boosting_->NumberOfTotalModel() > 0 && init_model->boosting_->IsForestModel()) {
+      config_.rf_breiman_leaves =
+          init_model->boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+    }
   }
   ordinal_thresholds_auto_ =
       (config_.objective == std::string("ordinal_cdf") && config_.ordinal_thresholds.empty());
@@ -120,6 +125,15 @@ void Booster::MergeFrom(const Booster* other) {
     Log::Fatal("Cannot merge a composite model into a Booster or continue training from it");
   }
   const bool continues_other = boosting_->NumberOfTotalModel() == 0;
+  if (continues_other && config_.rf_breiman_leaves_from_auto && other->boosting_ != nullptr &&
+      other->boosting_->NumberOfTotalModel() > 0 && other->boosting_->IsForestModel()) {
+    const bool desired_breiman =
+        other->boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+    if (config_.rf_breiman_leaves != desired_breiman) {
+      config_.rf_breiman_leaves = desired_breiman;
+      boosting_->ResetConfig(&config_);
+    }
+  }
   boosting_->MergeFrom(other->boosting_.get());
   const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(objective_fun_.get());
   if (continues_other && ordinal != nullptr) {

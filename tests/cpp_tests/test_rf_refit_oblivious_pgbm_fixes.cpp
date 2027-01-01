@@ -996,6 +996,12 @@ TEST(RFBreimanDefaultConfig, AutoEnableAndExplicitOverride) {
   EXPECT_FALSE(parse("boosting=rf objective=binary honest=true").rf_breiman_leaves);
   EXPECT_FALSE(parse("boosting=rf objective=binary linear_tree=true").rf_breiman_leaves);
   EXPECT_FALSE(parse("boosting=rf objective=binary monotone_constraints=1,0").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary data_sample_strategy=goss").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary max_delta_step=0.1").rf_breiman_leaves);
+  EXPECT_TRUE(parse("boosting=rf objective=binary max_delta_step=-1").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary lambda_l1=0.5").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary lambda_l2=1.0").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary path_smooth=1.0").rf_breiman_leaves);
 
   // Auto-enabled config adapts cleanly across partial Config::Set transitions.
   {
@@ -1015,6 +1021,93 @@ TEST(RFBreimanDefaultConfig, AutoEnableAndExplicitOverride) {
   EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true honest=true").rf_breiman_leaves);
   EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true linear_tree=true").rf_breiman_leaves);
   EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true monotone_constraints=1,0").rf_breiman_leaves);
+}
+
+TEST(RFBreimanDefaultConfig, CAPIRefitManyPreservesLegacyAndNewton) {
+  constexpr int32_t kN = 200;
+  constexpr int32_t kP = 4;
+  std::vector<double> x(static_cast<size_t>(kN * kP), 0.0);
+  std::vector<float> y(static_cast<size_t>(kN), 0.0f);
+  for (int32_t i = 0; i < kN; ++i) {
+    const double v0 = std::sin(0.17 * static_cast<double>(i));
+    const double v1 = std::cos(0.31 * static_cast<double>(i));
+    x[static_cast<size_t>(i * kP + 0)] = v0;
+    x[static_cast<size_t>(i * kP + 1)] = v1;
+    x[static_cast<size_t>(i * kP + 2)] = v0 * v1;
+    x[static_cast<size_t>(i * kP + 3)] = static_cast<double>(i % 5) * 0.25;
+    y[static_cast<size_t>(i)] = (v0 - 0.6 * v1 > 0.3) ? 1.0f : 0.0f;
+  }
+
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1,
+                                     "device_type=cpu verbosity=-1", nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle newton = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(
+      ds,
+      "objective=binary boosting=rf rf_breiman_leaves=false bagging_fraction=1.0 bagging_freq=0 "
+      "feature_fraction=0.8 num_leaves=7 min_data_in_leaf=5 deterministic=true seed=3 device_type=cpu verbosity=-1",
+      &newton), 0);
+  int is_finished = 0;
+  for (int iter = 0; iter < 5; ++iter) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(newton, &is_finished), 0);
+  }
+  const std::vector<double> orig_raw = PredictVector(newton, x, kN, kP, C_API_PREDICT_RAW_SCORE);
+
+  // Serialize model string and also make a legacy variant stripping [rf_breiman_leaves: ...].
+  int64_t str_len = 0;
+  ASSERT_EQ(FLC_BoosterSaveModelToString(newton, 0, -1, 0, 0, &str_len, nullptr), 0);
+  std::string model_str(static_cast<size_t>(str_len), '\0');
+  ASSERT_EQ(FLC_BoosterSaveModelToString(newton, 0, -1, 0, str_len, &str_len, &model_str[0]), 0);
+  model_str.resize(static_cast<size_t>(std::max<int64_t>(0, str_len - 1)));
+
+  std::string legacy_str;
+  size_t pos = 0;
+  while (pos < model_str.size()) {
+    size_t nl = model_str.find('\n', pos);
+    const std::string line = (nl == std::string::npos) ? model_str.substr(pos) : model_str.substr(pos, nl - pos + 1);
+    if (line.rfind("[rf_breiman_leaves:", 0) != 0) {
+      legacy_str += line;
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+
+  // Leaf predictions for FLC_BoosterRefitMany (5 trees -> kN * 5 outputs).
+  constexpr int32_t kNumTrees = 5;
+  std::vector<double> leaf_d(static_cast<size_t>(kN * kNumTrees), 0.0);
+  int64_t leaf_len = 0;
+  ASSERT_EQ(FLC_BoosterPredictForMat(
+      newton, x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1,
+      C_API_PREDICT_LEAF_INDEX, 0, -1, "", &leaf_len, leaf_d.data()), 0);
+  ASSERT_EQ(leaf_len, static_cast<int64_t>(kN * kNumTrees));
+  std::vector<int32_t> leaf_i(leaf_d.size(), 0);
+  for (size_t i = 0; i < leaf_d.size(); ++i) {
+    leaf_i[i] = static_cast<int32_t>(leaf_d[i]);
+  }
+
+  for (const std::string& src_str : {model_str, legacy_str}) {
+    BoosterHandle loaded = nullptr;
+    int num_iters = 0;
+    ASSERT_EQ(FLC_BoosterLoadModelFromString(src_str.c_str(), &num_iters, &loaded), 0);
+    BoosterHandle out_handle = nullptr;
+    // Caller omits rf_breiman_leaves: core must inherit Newton leaf type from the source forest.
+    ASSERT_EQ(FLC_BoosterRefitMany(
+        loaded, leaf_i.data(), kN, num_iters, ds,
+        "objective=binary boosting=rf bagging_fraction=1.0 bagging_freq=0 feature_fraction=0.8 "
+        "refit_decay_rate=0.0 device_type=cpu verbosity=-1",
+        y.data(), 1, &out_handle), 0);
+    const std::vector<double> refit_raw = PredictVector(out_handle, x, kN, kP, C_API_PREDICT_RAW_SCORE);
+    for (int32_t i = 0; i < kN; ++i) {
+      EXPECT_NEAR(refit_raw[static_cast<size_t>(i)], orig_raw[static_cast<size_t>(i)], 1e-6) << "row " << i;
+    }
+    ASSERT_EQ(FLC_BoosterFree(out_handle), 0);
+    ASSERT_EQ(FLC_BoosterFree(loaded), 0);
+  }
+
+  ASSERT_EQ(FLC_BoosterFree(newton), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
 }
 
 #ifdef USE_CUDA

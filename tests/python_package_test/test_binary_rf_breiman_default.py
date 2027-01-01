@@ -2,6 +2,7 @@
 """Tests for default Breiman binary RF leaves (#1594) and GPU wide-learner Breiman renewal."""
 
 import os
+import pickle
 
 import numpy as np
 import pytest
@@ -299,6 +300,7 @@ def test_cuda_wide_tree_learner_breiman_rf_exact(use_weights: bool, is_unbalance
         "is_unbalance": is_unbalance,
         "scale_pos_weight": spw,
         "sigmoid": sig,
+        "cuda_plan": "auto,nonquant_deterministic:on",
         "seed": 5,
         "verbose": -1,
     }
@@ -335,7 +337,7 @@ def test_cuda_wide_custom_bio_controls_and_streaming_with_default_binary_rf(monk
     weights_f = np.ones(p, dtype=np.float64)
     weights_f[:10] = 5.0
 
-    monkeypatch.setenv("FALCATA_WIDE_GPU_COL_BUDGET_MB", "1")
+    monkeypatch.setenv("FALCATA_WIDE_GPU_COL_BUDGET_MB", "0")
     params = {
         "objective": "binary",
         "boosting": "rf",
@@ -357,3 +359,221 @@ def test_cuda_wide_custom_bio_controls_and_streaming_with_default_binary_rf(monk
     assert np.all(np.isfinite(preds))
     assert np.all((preds >= 0.0) & (preds <= 1.0))
     assert "[rf_breiman_leaves: 1]" in bst.model_to_string()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rf_breiman_auto_disabled_on_leaf_regularizers_and_goss(device: str) -> None:
+    """Explicit leaf regularizers and GOSS keep 1-step Newton leaves by default."""
+    rng = np.random.default_rng(123)
+    n, p = 400, 6
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1]) > 1.2).astype(np.float32)
+
+    # max_delta_step=0.1 must bound raw Newton steps (not be overwritten by Breiman log-odds).
+    p_cap = _base_rf_params(device, max_delta_step=0.1, quant_mode="none", boost_from_average=False)
+    bst_cap = flc.train(p_cap, flc.Dataset(X, label=y, params=p_cap).construct(), num_boost_round=4)
+    assert "[rf_breiman_leaves: 0]" in bst_cap.model_to_string()
+    for t in range(bst_cap.num_trees()):
+        raw_t = bst_cap.predict(X, start_iteration=t, num_iteration=1, raw_score=True)
+        assert float(np.max(np.abs(raw_t))) <= 0.1 + 1e-6
+
+    for extra in (
+        {"lambda_l1": 1.0},
+        {"lambda_l2": 100.0},
+        {"path_smooth": 10.0},
+    ):
+        params = _base_rf_params(device, quant_mode="none", **extra)
+        bst = flc.train(params, flc.Dataset(X, label=y, params=params).construct(), num_boost_round=4)
+        assert "[rf_breiman_leaves: 0]" in bst.model_to_string()
+
+    # GOSS: keep Newton leaves by default so GOSS importance weighting is preserved.
+    p_goss = {
+        "objective": "binary",
+        "boosting": "rf",
+        "data_sample_strategy": "goss",
+        "top_rate": 0.1,
+        "other_rate": 0.1,
+        "device_type": device,
+        "num_leaves": 2,
+        "min_data_in_leaf": n,
+        "min_gain_to_split": 1e9,
+        "quant_mode": "none",
+        "deterministic": True,
+        "seed": 5,
+        "verbose": -1,
+    }
+    bst_goss = flc.train(p_goss, flc.Dataset(X, label=y, params=p_goss).construct(), num_boost_round=3)
+    assert "[rf_breiman_leaves: 0]" in bst_goss.model_to_string()
+    pred_goss = bst_goss.predict(X)
+    assert abs(float(np.mean(pred_goss)) - float(np.mean(y))) < 0.05
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_merged_heterogeneous_binary_forests_refit_preserves_leaf_policy(device: str) -> None:
+    """Merging a default Breiman RF with an honest/linear/monotone/Newton RF preserves per-member refit policy."""
+    rng = np.random.default_rng(151)
+    n, p = 400, 5
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.6 * X[:, 1] + 0.25 * rng.standard_normal(n)) > 0.3).astype(np.float32)
+
+    p_plain = _base_rf_params(device, quant_mode="none", num_leaves=7, max_depth=3, seed=1)
+    rf_plain = flc.train(p_plain, flc.Dataset(X, label=y, params=p_plain).construct(), num_boost_round=4)
+
+    for extra in (
+        {"rf_breiman_leaves": False},
+        {"honest": True},
+        {"monotone_constraints": [1] + [0] * (p - 1)},
+        {"linear_tree": True},
+    ):
+        p_other = _base_rf_params(device, quant_mode="none", num_leaves=7, max_depth=3, seed=2, **extra)
+        rf_other = flc.train(p_other, flc.Dataset(X, label=y, params=p_other).construct(), num_boost_round=4)
+        merged = flc.merge_boosters([rf_plain, rf_other], weights=[0.5, 0.5])
+        refit_merged = merged.refit(X, y, decay_rate=0.0)
+        refit_indep = flc.merge_boosters(
+            [rf_plain.refit(X, y, decay_rate=0.0), rf_other.refit(X, y, decay_rate=0.0)],
+            weights=[0.5, 0.5],
+        )
+        np.testing.assert_allclose(refit_merged.predict(X), refit_indep.predict(X), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_pickled_legacy_newton_booster_refit_preserves_newton(device: str) -> None:
+    """A pre-1.5 pickled binary RF whose params dict omits rf_breiman_leaves keeps Newton leaves on refit."""
+    rng = np.random.default_rng(177)
+    n, p = 300, 5
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1]) > 0.4).astype(np.float32)
+
+    params = _base_rf_params(device, rf_breiman_leaves=False, bagging_fraction=1.0, bagging_freq=0, quant_mode="none")
+    bst = flc.train(params, flc.Dataset(X, label=y, params=params).construct(), num_boost_round=4)
+    # Simulate an older pickle whose saved params dict had no rf_breiman_leaves key.
+    bst.params.pop("rf_breiman_leaves", None)
+    unpickled = pickle.loads(pickle.dumps(bst))
+    assert "rf_breiman_leaves" not in unpickled.params
+    refit_bst = unpickled.refit(X, y, decay_rate=0.0)
+    np.testing.assert_allclose(refit_bst.predict(X), bst.predict(X), rtol=1e-6, atol=1e-6)
+    refit_many_bst = unpickled.refit_many(X, [y], decay_rate=0.0)[0]
+    np.testing.assert_allclose(refit_many_bst.predict(X), bst.predict(X), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rf_breiman_internal_node_values_match_leaves(device: str) -> None:
+    """Trained Breiman binary RF internal node values reflect the Breiman leaves rather than stale Newton steps."""
+    rng = np.random.default_rng(199)
+    n, p = 500, 5
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] + X[:, 1]) > 2.0).astype(np.float32)  # ~10% positive -> negative prior log-odds ~ -2.2
+
+    params = _base_rf_params(device, quant_mode="none", num_leaves=7, max_depth=3)
+    bst = flc.train(params, flc.Dataset(X, label=y, params=params).construct(), num_boost_round=3)
+    df = bst.trees_to_dataframe()
+    roots = df.loc[df["node_depth"] == 1, "value"].to_numpy()
+    # Prior log-odds is around -2.2; stale unrenewed Newton roots were near 0.
+    assert np.all(roots < -1.0), roots
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only wide learner test")
+def test_cuda_wide_breiman_rf_exact_with_bagging_and_row_mult() -> None:
+    """GPU-native CUDAWideTreeLearner Breiman renewal handles row_mult (0/1/2) and bagging accurately."""
+    rng = np.random.default_rng(211)
+    n, p = 240, 1100
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((2.0 * X[:, 0] - 1.2 * X[:, 1]) > 0.3).astype(np.float32)
+    row_mult = rng.choice(np.array([0, 1, 2], dtype=np.uint8), size=n, p=[0.2, 0.6, 0.2])
+
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cuda",
+        "wide_bynode_histograms": True,
+        "feature_fraction_bynode": 0.1,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0,
+        "num_leaves": 7,
+        "max_depth": 3,
+        "min_data_in_leaf": 5,
+        "rf_leaf_smoothing": 1.5,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 9,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=params).construct()
+    bst = flc.Booster(params, ds)
+    bst.set_row_mult(row_mult)
+    for _ in range(3):
+        bst.update()
+    # Verify exact analytical Breiman formula accounting for row_mult.
+    pos = y > 0.5
+    rm_f = row_mult.astype(np.float64)
+    prior = float(np.sum(rm_f[pos]) / np.sum(rm_f))
+    safe_prior = float(np.clip(prior, 1e-6, 1.0 - 1e-6))
+    leaf_ids = np.asarray(bst.predict(X, pred_leaf=True, device="cpu"))
+    for t in range(bst.num_trees()):
+        pred_t = np.asarray(
+            bst.predict(X, start_iteration=t, num_iteration=1, raw_score=True, device="cpu"), dtype=np.float64
+        )
+        for leaf in np.unique(leaf_ids[:, t]):
+            mask = leaf_ids[:, t] == leaf
+            wy = float(np.sum(rm_f[mask & pos]))
+            wt = float(np.sum(rm_f[mask]))
+            p_hat = (wy + 1.5 * safe_prior) / (wt + 1.5)
+            p_clamped = float(np.clip(p_hat, 1e-6, 1.0 - 1e-6))
+            expected = float(np.log(p_clamped / (1.0 - p_clamped)))
+            np.testing.assert_allclose(pred_t[mask], expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only small-batch grower test")
+def test_cuda_small_batch_breiman_exact_parity() -> None:
+    """Small-batch CUDA forest grower supports default Breiman binary RF with exact analytical leaves."""
+    rng = np.random.default_rng(223)
+    n, p = 1024, 32
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.7 * X[:, 1] + 0.3 * rng.standard_normal(n)) > 1.2).astype(np.float32)
+    w = rng.uniform(0.3, 2.0, size=n).astype(np.float32)
+    w[::19] = 0.0
+
+    # Unbagged check: every leaf grown by CUDASmallTreeBatchGrower matches the exact analytical Breiman formula.
+    base_unbag = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cuda",
+        "num_leaves": 63,
+        "max_depth": 6,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0,
+        "feature_fraction_bynode": 0.25,
+        "min_data_in_leaf": 5,
+        "rf_leaf_smoothing": 2.0,
+        "scale_pos_weight": 1.7,
+        "sigmoid": 1.25,
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 13,
+        "verbose": -1,
+    }
+    ds_unbag = flc.Dataset(X, label=y, weight=w, params=base_unbag).construct()
+    bst_small = flc.train(base_unbag, ds_unbag, num_boost_round=8)
+    assert "[rf_breiman_leaves: 1]" in bst_small.model_to_string()
+    _assert_leaves_match_breiman_formula(
+        bst_small,
+        X,
+        y,
+        weights=w,
+        is_unbalance=False,
+        scale_pos_weight=1.7,
+        sigmoid=1.25,
+        smoothing=2.0,
+    )
+
+    # Bagged check: small-batch and sequential produce calibrated probabilities with matching quality and no saturation.
+    base_bag = {**base_unbag, "bagging_fraction": 0.632, "bagging_freq": 1}
+    ds_bag = flc.Dataset(X, label=y, weight=w, params=base_bag).construct()
+    bst_bag_small = flc.train(base_bag, ds_bag, num_boost_round=12)
+    bst_bag_seq = flc.train(
+        {**base_bag, "cuda_plan": "auto,forest_batched:off,nonquant_deterministic:on"}, ds_bag, num_boost_round=12
+    )
+    p_small = bst_bag_small.predict(X)
+    p_seq = bst_bag_seq.predict(X)
+    assert np.all(np.isfinite(p_small))
+    assert int(np.sum(p_small == 1.0)) == 0
+    np.testing.assert_allclose(p_small, p_seq, rtol=0.05, atol=0.05)

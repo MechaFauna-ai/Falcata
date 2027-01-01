@@ -13614,16 +13614,9 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
     return;
   }
   if (cuda_wide_tree_learner_ != nullptr) {
-    std::vector<uint8_t> h_row_mult_fallback;
-    if (row_mult == nullptr && cuda_row_mult != nullptr && total_num_data > 0) {
-      h_row_mult_fallback.resize(static_cast<size_t>(total_num_data));
-      CopyFromCUDADeviceToHost<uint8_t>(h_row_mult_fallback.data(), cuda_row_mult,
-                                        static_cast<size_t>(total_num_data), __FILE__, __LINE__);
-      row_mult = h_row_mult_fallback.data();
-    }
     cuda_wide_tree_learner_->RenewTreeOutputBreimanBinary(
         tree, labels, weights, row_mult, prior, alpha, sigmoid,
-        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt);
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, cuda_row_mult);
     return;
   }
   EnsureObliviousPartitionMaterialized();

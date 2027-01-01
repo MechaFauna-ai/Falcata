@@ -951,7 +951,10 @@ class RF : public GBDT {
         const bool use_breiman = IsBreimanBinaryRF();
         const bool grown_slot = round.bag_cnt > 0 && train_data_->num_features() > 0;
         if (use_breiman) {
-          ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
+          // Small-batch CUDA forest trees already applied Breiman leaves and recomputed internal values on device.
+          if (round.slots[cur_tree_id] >= 0 || !grown_slot) {
+            ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
+          }
         } else {
           if (round.slots[cur_tree_id] >= 0 && round.bag_cnt > 0 && train_data_->num_features() > 0) {
             learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
@@ -1116,10 +1119,26 @@ class RF : public GBDT {
       }
       forest_rounds_.push_back(std::move(round));
     }
+    CUDASmallTreeBatchGrower::BreimanSpec breiman_spec;
+    if (using_small && IsBreimanBinaryRF()) {
+      EnsureBreimanStats();
+      const CUDAMetadata* cuda_meta =
+          (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+      const double sig = static_cast<double>(config_->sigmoid);
+      breiman_spec.enabled = true;
+      breiman_spec.d_labels = (cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+      breiman_spec.d_weights =
+          (train_data_->metadata().weights() != nullptr && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+      breiman_spec.safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));
+      breiman_spec.safe_alpha = std::max(0.0, config_->rf_leaf_smoothing);
+      breiman_spec.inv_sig = (std::fabs(sig) > kEpsilon) ? (1.0 / sig) : 1.0;
+      breiman_spec.label_w_neg = breiman_w_neg_;
+      breiman_spec.label_w_pos = breiman_w_pos_;
+    }
     std::vector<std::unique_ptr<Tree>> trees;
     const auto group_start = std::chrono::steady_clock::now();
     try {
-      forest_trainer_->Train(jobs, &trees);
+      forest_trainer_->Train(jobs, &trees, breiman_spec);
     } catch (const std::exception& error) {
       // no round of a failed group may be popped (its trees are missing): drop them and rewind the counters and the
       // sampler, so a caller that catches the error and trains on gets the sequential trees
@@ -1503,8 +1522,20 @@ class RF : public GBDT {
 
   /*! \brief whether CUDAForestTrainer may grow this forest's trees as one small batch */
   bool ForestAllowsSmallBatch(const Config& config) const {
-    return !IsBreimanBinaryRF(config) &&
-           (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
+    if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput()) {
+      return false;
+    }
+    #ifdef USE_CUDA
+    if (IsBreimanBinaryRF(config)) {
+      const CUDAMetadata* cuda_meta =
+          (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+      const bool has_d_labels = (cuda_meta != nullptr && cuda_meta->cuda_label() != nullptr);
+      const bool has_weights = (train_data_ != nullptr && train_data_->metadata().weights() != nullptr);
+      const bool weights_ready = !has_weights || (cuda_meta != nullptr && cuda_meta->cuda_weights() != nullptr);
+      return has_d_labels && weights_ready && Network::num_machines() <= 1;
+    }
+    #endif  // USE_CUDA
+    return !IsBreimanBinaryRF(config);
   }
 
   void EnsureBreimanStats() const {
@@ -1581,7 +1612,7 @@ class RF : public GBDT {
     const uint8_t* cuda_eff_rm = nullptr;
     if (data_sample_strategy_ != nullptr) {
       #ifdef USE_CUDA
-      if (tree->is_cuda_tree()) {
+      if (tree->is_cuda_tree() || learner->IsWideColParallelMode()) {
         cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
       }
       #endif  // USE_CUDA
@@ -1605,6 +1636,7 @@ class RF : public GBDT {
     learner->RenewTreeOutputBreimanBinary(
         tree, labels, weights, eff_rm, breiman_prior_, config_->rf_leaf_smoothing,
         sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt, cuda_eff_rm);
+    tree->RecomputeInternalValuesFromLeaves();
   }
 
   mutable bool breiman_stats_cached_ = false;

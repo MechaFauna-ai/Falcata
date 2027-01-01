@@ -785,7 +785,7 @@ Learning Control Parameters
 
    -  if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
 
-   -  enabled by default for plain ``boosting = rf`` with ``objective = binary`` (when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, and focal/ASL/margin terms are unset); pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves
+   -  enabled by default for plain ``boosting = rf`` with ``objective = binary`` and ``data_sample_strategy = bagging`` when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, focal/ASL/margin terms are unset, and leaf regularizers (``lambda_l1``, ``lambda_l2``, ``path_smooth``, positive ``max_delta_step``) are unset; pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves (or ``rf_leaf_smoothing`` to control Breiman leaf shrinkage)
 
    -  avoids both the ``+-2`` logit saturation of 1-step Newton binary RF leaves on balanced classes and severe probability saturation to ``1.0`` / ``0.0`` (which ties rows and loses ranking order) when classes are imbalanced
 

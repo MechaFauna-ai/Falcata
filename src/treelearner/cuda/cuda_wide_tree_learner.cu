@@ -7,6 +7,7 @@
 #include "cuda_wide_tree_learner.hpp"
 
 #include <Falcata/falcata_plan.h>
+#include <Falcata/network.h>
 #include <Falcata/tree_split_math.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -1303,6 +1304,21 @@ void CUDAWideTreeLearner::AddPredictionToScore(const Tree* tree, double* out_sco
   }
 }
 
+void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double safe_prior,
+                                            double safe_alpha,
+                                            double inv_sig,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_leaf_values);
+
 void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                        const label_t* labels,
                                                        const label_t* weights,
@@ -1314,20 +1330,83 @@ void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                        const double label_w_pos,
                                                        const data_size_t total_num_data,
                                                        const data_size_t* bag_indices,
-                                                       const data_size_t bag_cnt) const {
+                                                       const data_size_t bag_cnt,
+                                                       const uint8_t* cuda_row_mult) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
   const int n_leaves = tree->num_leaves();
   CHECK_LE(n_leaves, last_num_leaves_);
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+
+  const CUDAMetadata* cuda_meta =
+      (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+  const bool labels_match_meta =
+      (train_data_ != nullptr && labels == train_data_->metadata().label());
+  const bool weights_match_meta =
+      (train_data_ != nullptr && weights == train_data_->metadata().weights());
+  const label_t* d_labels =
+      (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+  const label_t* d_weights =
+      (weights != nullptr && weights_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+  const bool weights_ready = (weights == nullptr || d_weights != nullptr);
+  const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
+
+  if (d_labels != nullptr && weights_ready && row_mult_ready &&
+      total_num_data == num_data_ && Network::num_machines() <= 1) {
+    SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+    std::vector<data_size_t> h_starts(static_cast<size_t>(n_leaves), 0);
+    std::vector<data_size_t> h_counts(static_cast<size_t>(n_leaves), 0);
+    for (int l = 0; l < n_leaves; ++l) {
+      h_starts[static_cast<size_t>(l)] = static_cast<data_size_t>(h_last_leaf_starts_[static_cast<size_t>(l)]);
+      h_counts[static_cast<size_t>(l)] = static_cast<data_size_t>(h_last_leaf_counts_[static_cast<size_t>(l)]);
+    }
+    if (d_breiman_starts_.Size() < static_cast<size_t>(n_leaves)) {
+      d_breiman_starts_.ResizeDiscard(static_cast<size_t>(n_leaves));
+      d_breiman_counts_.ResizeDiscard(static_cast<size_t>(n_leaves));
+      d_breiman_leaves_.ResizeDiscard(static_cast<size_t>(n_leaves));
+    }
+    CopyFromHostToCUDADevice<data_size_t>(d_breiman_starts_.RawData(), h_starts.data(),
+                                          static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(d_breiman_counts_.RawData(), h_counts.data(),
+                                          static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    LaunchRenewTreeOutputBreimanBinaryCUDA(
+        d_data_indices_.RawDataReadOnly(),
+        d_breiman_starts_.RawDataReadOnly(),
+        d_breiman_counts_.RawDataReadOnly(),
+        d_labels, d_weights, cuda_row_mult, n_leaves,
+        safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos,
+        nullptr, d_breiman_leaves_.RawData());
+    std::vector<double> h_vals(static_cast<size_t>(n_leaves), 0.0);
+    CopyFromCUDADeviceToHost<double>(h_vals.data(), d_breiman_leaves_.RawDataReadOnly(),
+                                     static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    for (int l = 0; l < n_leaves; ++l) {
+      tree->SetLeafOutput(l, h_vals[static_cast<size_t>(l)]);
+    }
+    return;
+  }
+
+  if (!warned_host_breiman_fallback_) {
+    warned_host_breiman_fallback_ = true;
+    Log::Warning("CUDAWideTreeLearner: device metadata unavailable for Breiman leaf renewal; "
+                 "falling back to host reduction.");
+  }
+
+  std::vector<uint8_t> h_row_mult_fallback;
+  if (row_mult == nullptr && cuda_row_mult != nullptr && total_num_data > 0) {
+    h_row_mult_fallback.resize(static_cast<size_t>(total_num_data));
+    CopyFromCUDADeviceToHost<uint8_t>(h_row_mult_fallback.data(), cuda_row_mult,
+                                      static_cast<size_t>(total_num_data), __FILE__, __LINE__);
+    row_mult = h_row_mult_fallback.data();
+  }
+
   const data_size_t* bag_mapper = nullptr;
   if (total_num_data != num_data_ && bag_indices != nullptr) {
     CHECK_EQ(bag_cnt, num_data_);
     bag_mapper = bag_indices;
   }
-  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
-  const double safe_alpha = std::max(0.0, alpha);
-  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
   std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
   std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);

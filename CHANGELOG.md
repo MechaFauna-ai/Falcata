@@ -37,6 +37,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.
+- **Models change:** plain binary random forests (`boosting=rf`, `objective=binary`, `data_sample_strategy=bagging`,
+  without `honest`, `linear_tree`, `monotone_constraints`, focal/ASL/margin terms, or explicit leaf regularizers
+  `lambda_l1`/`lambda_l2`/`path_smooth`/positive `max_delta_step`) now enable `rf_breiman_leaves=true` by default
+  (#1594). Previously, 1-step Newton leaves scaled as `(q - p) / (p (1 - p))`, saturating probabilities to `1.0` / `0.0`
+  on rare classes and losing their ranking order (PR-AUC). Pass `rf_breiman_leaves=false` to keep 1-step Newton leaves;
+  existing saved models and pickles keep their original leaf type across `refit` / `refit_many` / CLI continuation.
+  CUDA and Metal wide learners (`wide_bynode_histograms` and custom per-node sampling) now support `rf_breiman_leaves`
+  natively on device.
 - **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
   each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
   34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on

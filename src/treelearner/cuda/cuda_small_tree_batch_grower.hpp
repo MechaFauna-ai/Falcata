@@ -137,10 +137,29 @@ class CUDASmallTreeBatchGrower {
    * \param sample_shape ColSampler::GetByNodeKeyedShape metadata shared across the batch.
    * \param trees Output vector resized to B.
    */
+  struct BreimanSpec {
+    bool enabled = false;
+    const label_t* d_labels = nullptr;
+    const label_t* d_weights = nullptr;
+    double safe_prior = 0.5;
+    double safe_alpha = 1.0;
+    double inv_sig = 1.0;
+    double label_w_neg = 1.0;
+    double label_w_pos = 1.0;
+  };
+
   void TrainBatch(const std::vector<Job>& jobs,
                   const std::vector<int32_t>& flat_candidates,
                   const ColSampler::KeyedNodeSample& sample_shape,
-                  std::vector<std::unique_ptr<Tree>>* trees);
+                  std::vector<std::unique_ptr<Tree>>* trees,
+                  const BreimanSpec& breiman);
+
+  void TrainBatch(const std::vector<Job>& jobs,
+                  const std::vector<int32_t>& flat_candidates,
+                  const ColSampler::KeyedNodeSample& sample_shape,
+                  std::vector<std::unique_ptr<Tree>>* trees) {
+    TrainBatch(jobs, flat_candidates, sample_shape, trees, BreimanSpec{});
+  }
 
  private:
   void InitColumns(const Dataset* train_data, const ColSampler& col_sampler);
@@ -186,6 +205,7 @@ class CUDASmallTreeBatchGrower {
   std::vector<int32_t> h_out_num_splits_;
   std::vector<double> h_out_root_val_;
   std::vector<RecordedSplit> h_out_splits_;
+  std::vector<double> h_out_breiman_leaves_;
   std::vector<double> h_leaf_pack_;
 };
 

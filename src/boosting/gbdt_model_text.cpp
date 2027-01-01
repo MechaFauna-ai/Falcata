@@ -2321,12 +2321,38 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   // the scales.
   bool only_forests = !strided_members && !forest_shares_as_margins && !multiclass_softmax_output;
   bool scales_known = true;
+  bool forest_policy_seen = false;
+  bool forest_policy_breiman = false;
+  double forest_policy_smoothing = 1.0;
+  bool forest_policy_boost_avg = true;
+  bool forest_policy_linear = false;
   const GBDT* first_used = nullptr;
   for (int k = 0; k < K; ++k) {
     if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
       const bool scales_known_k = members[k]->average_output_ || members[k]->HasForestTreeScales();
-      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters());
+      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters()) &&
+                     !members[k]->HasMergedMemberTrees();
       scales_known = scales_known && scales_known_k;
+      if (only_forests) {
+        double smooth_k = 1.0;
+        const bool breiman_k = members[k]->HasBreimanForestParameters(&smooth_k);
+        const bool boost_avg_k = members[k]->HasBoostFromAverage();
+        const bool linear_k = members[k]->IsLinear();
+        if (!forest_policy_seen) {
+          forest_policy_seen = true;
+          forest_policy_breiman = breiman_k;
+          forest_policy_smoothing = smooth_k;
+          forest_policy_boost_avg = boost_avg_k;
+          forest_policy_linear = linear_k;
+        } else if (breiman_k != forest_policy_breiman ||
+                   (breiman_k && std::fabs(smooth_k - forest_policy_smoothing) > 1e-12) ||
+                   boost_avg_k != forest_policy_boost_avg ||
+                   linear_k != forest_policy_linear) {
+          // Forests with differing leaf policies (e.g. Breiman vs honest/linear/monotone/Newton)
+          // must track each member's leaf policy in merged_member_trees_ for refit.
+          only_forests = false;
+        }
+      }
       first_used = (first_used == nullptr) ? members[k] : first_used;
     }
   }
@@ -2339,6 +2365,11 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t pos = merged->loaded_parameter_.find(from);
     if (pos != std::string::npos) {
       merged->loaded_parameter_.replace(pos, from.size(), "[boosting: gbdt]");
+    }
+    const std::string from_breiman = "[rf_breiman_leaves: 1]";
+    const size_t pos_breiman = merged->loaded_parameter_.find(from_breiman);
+    if (pos_breiman != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_breiman, from_breiman.size(), "[rf_breiman_leaves: 0]");
     }
     if (multiclass_softmax_output) {
       for (const char* ova_tag : {"[objective: multiclassova]", "[objective: multiclass_ova]",

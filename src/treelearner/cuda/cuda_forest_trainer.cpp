@@ -137,7 +137,8 @@ int CUDAForestTrainer::EnsureSlots(const int wanted) {
   return num_slots();
 }
 
-void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees) {
+void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees,
+                              const CUDASmallTreeBatchGrower::BreimanSpec& breiman) {
   const int num_jobs = static_cast<int>(jobs.size());
   trees->clear();
   trees->resize(num_jobs);
@@ -226,7 +227,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
             small_jobs.begin() + static_cast<std::ptrdiff_t>(start),
             small_jobs.begin() + static_cast<std::ptrdiff_t>(start + len));
         std::vector<std::unique_ptr<Tree>> grown_trees;
-        small_grower_->TrainBatch(sub_jobs, flat_cands, shape, &grown_trees);
+        small_grower_->TrainBatch(sub_jobs, flat_cands, shape, &grown_trees, breiman);
         for (size_t i = 0; i < len; ++i) {
           (*trees)[small_job_map[start + i]] = std::move(grown_trees[i]);
         }
