@@ -1778,8 +1778,12 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
   const size_t mc_ef_size = (obj_kind_ == ObjKind::kMulticlass) ? slots_[0]->DiscretizerErrorFeedbackSize() : 0ULL;
   const size_t mc_gh_elems =
       (obj_kind_ == ObjKind::kMulticlass) ? (static_cast<size_t>(num_data_) * static_cast<size_t>(num_class_)) : 0ULL;
-  const size_t mc_one_grad_buf_bytes =
-      (obj_kind_ == ObjKind::kMulticlass && mc_grad_bufs_.empty()) ? (mc_gh_elems * 2 * sizeof(score_t)) : 0ULL;
+  // only members without trees_per_gradient > 1 use the shared gradient pool
+  const int pool_users = static_cast<int>(std::count_if(
+      members_.begin(), members_.end(), [](const auto& mp) { return mp->config.trees_per_gradient <= 1; }));
+  const size_t mc_one_grad_buf_bytes = (obj_kind_ == ObjKind::kMulticlass && mc_grad_bufs_.empty() && pool_users > 0)
+                                           ? (mc_gh_elems * 2 * sizeof(score_t))
+                                           : 0ULL;
   // the gradients a multiclass member keeps under trees_per_gradient > 1, allocated in its first iteration
   size_t pending_batch_grad_bytes = 0;
   if (obj_kind_ == ObjKind::kMulticlass) {
@@ -2001,17 +2005,23 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
     const size_t per_buf_bytes = mc_gh_elems * 2 * sizeof(score_t);
     size_t f_mc = 0, t_mc = 0;
     CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&f_mc, &t_mc));
-    const size_t grad_budget = std::min<size_t>(
-        t_mc / 8, f_mc > Reserve(t_mc) ? (f_mc - Reserve(t_mc)) / 2 : size_t{0});
-    const int target_bufs = std::max(
-        1, std::min(max_desired, per_buf_bytes > 0 ? static_cast<int>(grad_budget / per_buf_bytes) : max_desired));
+    const size_t taken = Reserve(t_mc) + pending_batch_grad_bytes;
+    const size_t grad_budget = std::min<size_t>(t_mc / 8, f_mc > taken ? (f_mc - taken) / 2 : size_t{0});
+    // one batch position each; a position needs no storage when no member uses the pool
+    const int target_bufs =
+        (pool_users == 0) ? std::max(1, max_desired)
+                          : std::max(1, std::min(max_desired, per_buf_bytes > 0
+                                                                  ? static_cast<int>(grad_budget / per_buf_bytes)
+                                                                  : max_desired));
     mc_grad_ready_events_.reserve(static_cast<size_t>(target_bufs));
     for (int g = 0; g < target_bufs; ++g) {
       try {
         CUDAVector<score_t> gb;
-        gb.Resize(mc_gh_elems);
         CUDAVector<score_t> hb;
-        hb.Resize(mc_gh_elems);
+        if (g < pool_users) {
+          gb.Resize(mc_gh_elems);
+          hb.Resize(mc_gh_elems);
+        }
         CUDAEventGuard ev_gr;
         CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_gr.ev, cudaEventDisableTiming));
         mc_grad_bufs_.emplace_back();
@@ -2507,7 +2517,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
     CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];
     const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
-    if (m.ReuseBatchGradients()) {
+    if (m.ReuseBatchGradients(1)) {
       // nothing to compute
     } else if (obj_kind_ == ObjKind::kRegressionL2) {
       EnsembleLaunchRegressionL2Gradients(
@@ -3363,13 +3373,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         // 3. Enforce strict cross-iteration stream dependency on each member's previous completion event
         //    (safe even when a member moves to a new lead slot s0 after per-fold ES or multi-batch rotation),
         //    run dynamic bagging FIRST, then draw per-member col_samples ONLY for non-skipped members,
-        //    and launch multiclass softmax gradients into mc_grad_bufs_[b].
+        //    and launch multiclass softmax gradients into mc_grad_bufs_[b] (or the member's batch buffers).
         std::vector<bool> need_dyn_bag(static_cast<size_t>(B), false);
         std::vector<bool> launched_dyn_bag(static_cast<size_t>(B), false);
         std::vector<bool> skip_member(static_cast<size_t>(B), false);
         // what each member's trees read: the batch position's buffers, or the member's own under trees_per_gradient > 1
         std::vector<const score_t*> member_grads(static_cast<size_t>(B), nullptr);
         std::vector<const score_t*> member_hess(static_cast<size_t>(B), nullptr);
+        std::vector<int> pool_index(static_cast<size_t>(B), -1);
+        int pool_used = 0;
         for (int b = 0; b < B; ++b) {
           const int k = batch_members[static_cast<size_t>(b)];
           const int s0 = slot_begin[static_cast<size_t>(b)];
@@ -3378,7 +3390,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (member_mc_done_recorded[static_cast<size_t>(k)] != 0u) {
             CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(grad_stream, mc_member_done_events_[k], 0));
           }
-          const int prev_buf_owner = mc_grad_buf_last_member[static_cast<size_t>(b)];
+          const bool pooled = m.config.trees_per_gradient <= 1;
+          if (pooled) {
+            pool_index[static_cast<size_t>(b)] = pool_used++;
+          }
+          const int prev_buf_owner =
+              pooled ? mc_grad_buf_last_member[static_cast<size_t>(pool_index[static_cast<size_t>(b)])] : -1;
           if (prev_buf_owner >= 0 && prev_buf_owner != k &&
               member_mc_done_recorded[static_cast<size_t>(prev_buf_owner)] != 0u) {
             CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(grad_stream, mc_member_done_events_[prev_buf_owner], 0));
@@ -3442,11 +3459,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             m.batch_grads.Resize(gh_elems);
             m.batch_hess.Resize(gh_elems);
           }
-          CUDAVector<score_t>& grads = batched ? m.batch_grads : mc_grad_bufs_[b];
-          CUDAVector<score_t>& hess = batched ? m.batch_hess : mc_hess_bufs_[b];
+          const int pb = pool_index[static_cast<size_t>(b)];
+          CUDAVector<score_t>& grads = batched ? m.batch_grads : mc_grad_bufs_[pb];
+          CUDAVector<score_t>& hess = batched ? m.batch_hess : mc_hess_bufs_[pb];
           member_grads[static_cast<size_t>(b)] = grads.RawData();
           member_hess[static_cast<size_t>(b)] = hess.RawData();
-          if (!m.ReuseBatchGradients()) {
+          if (!m.ReuseBatchGradients(num_class_)) {
             EnsembleLaunchMulticlassGradients(
                 m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w, d_rm,
                 first_active, num_class_, num_data_, grads.RawData(), hess.RawData(), grad_stream);
@@ -3663,7 +3681,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
 
         // 5. Join sibling slots onto member's lead stream s0 (strictly ordering all C score updates and
-        //    mc_grad_bufs_[b] reads before valid-loss evaluation and next-iter gradients).
+        //    gradient reads before valid-loss evaluation and next-iter gradients).
         std::vector<bool> batch_has_metric(static_cast<size_t>(B), false);
         for (int b = 0; b < B; ++b) {
           const int k = batch_members[static_cast<size_t>(b)];
@@ -3706,7 +3724,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           // lead-slot change or multi-batch rotation strictly orders next-iter reads after this iter.
           CUDASUCCESS_OR_FATAL(cudaEventRecord(mc_member_done_events_[k], eval_stream));
           member_mc_done_recorded[static_cast<size_t>(k)] = 1u;
-          mc_grad_buf_last_member[static_cast<size_t>(b)] = k;
+          if (pool_index[static_cast<size_t>(b)] >= 0) {
+            mc_grad_buf_last_member[static_cast<size_t>(pool_index[static_cast<size_t>(b)])] = k;
+          }
         }
         if (!defer_valid_loss_d2h) {
           for (int b = 0; b < B; ++b) {

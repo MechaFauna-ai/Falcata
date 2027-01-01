@@ -442,3 +442,32 @@ def test_batched_ensemble_member_is_the_standalone_model(objective, trees_per_gr
         seeds = {"bagging_seed": 100 + k, "feature_fraction_seed": 100 + k, "extra_seed": 100 + k}
         standalone = flc.train(dict(params, **seeds), dataset, 11)
         np.testing.assert_array_equal(member.predict(X, raw_score=True), standalone.predict(X, raw_score=True))
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+@pytest.mark.parametrize("objective", ["multiclass", "regression"])
+def test_batched_member_starts_a_new_batch_after_an_empty_bag(objective):
+    y = (np.arange(24) % 3).astype(np.float32)
+    X = np.eye(3, dtype=np.float32)[y.astype(int)]
+    params = _params(
+        "cuda",
+        objective=objective,
+        **({"num_class": 3} if objective == "multiclass" else {}),
+        trees_per_gradient=2,
+        learning_rate=0.5,
+        feature_fraction=1.0,
+        bagging_freq=1,
+        bagging_fraction=0.125,
+        min_data_in_leaf=1,
+        min_data_in_bin=1,
+        num_leaves=2,
+        quant_mode="none",
+    )
+    dataset = flc.Dataset(X, label=y, params=dict(params))
+    # the bag of seed 153 has no row in round 1 and rows of every class in rounds 2 and 3
+    ensemble = flc.Ensemble(
+        params=params, members=flc.Bags(k=1, rows=None, seeds="per_member", base_seed=153), num_boost_round=3
+    ).fit(dataset)
+    standalone = flc.train(dict(params, bagging_seed=153, feature_fraction_seed=153, extra_seed=153), dataset, 3)
+    raw = standalone.predict(X, raw_score=True)
+    np.testing.assert_array_equal(ensemble.boosters_[0].predict(X, raw_score=True), raw)

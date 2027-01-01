@@ -271,8 +271,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `Ensemble` on CUDA with `time_limit` returned NaN for all out-of-fold rows of a fold when one of its members
   had not started yet, although others had trained. The rows are now those of the fold's last member with trees.
 - Fixed: multiclass `Ensemble` on CUDA applied only half of `trees_per_gradient` above 1: members had the lower
-  learning rate but took new gradients in every round, also in 1.4.0. A member is now the model it is alone, so such
-  ensembles give different models.
+  learning rate but took new gradients in every round. A member now shares gradients between rounds as it does alone,
+  so such ensembles give different models.
 - Fixed: two identical CUDA ensemble fits could give different models. The
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that
