@@ -300,6 +300,25 @@ def test_save_dataset_subset_and_load_from_file(tmp_path, rng):
     lgb.Dataset(tmp_path / "subset.bin", params=params).construct()
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("multi_target", [False, True])
+def test_rebuild_keeps_constructed_labels(dtype, replace, multi_target):
+    X = np.arange(300, dtype=np.float32).reshape(100, 3)
+    y = np.arange(100, dtype=dtype)
+    if multi_target:
+        y = np.column_stack([y, y + 100])
+        y[2, 0] = np.nan
+    data = lgb.Dataset(X, y + 1 if replace else y, free_raw_data=False).construct()
+    if replace:
+        data.set_label(y)
+    expected = y.copy()
+    y[1] = 333
+    data.set_categorical_feature([0]).construct()
+    np.testing.assert_array_equal(data.get_field("label_matrix"), expected)
+    np.testing.assert_array_equal(data.get_label(), np.nan_to_num(expected[:, 0]) if multi_target else expected)
+
+
 def test_subset_group():
     rank_example_dir = Path(__file__).absolute().parents[2] / "examples" / "lambdarank"
     X_train, y_train = load_svmlight_file(str(rank_example_dir / "rank.train"))
