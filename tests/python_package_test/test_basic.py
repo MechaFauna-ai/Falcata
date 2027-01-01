@@ -319,6 +319,16 @@ def test_rebuild_keeps_constructed_labels(dtype, replace, multi_target):
     np.testing.assert_array_equal(data.get_label(), np.nan_to_num(expected[:, 0]) if multi_target else expected)
 
 
+def test_rebuilt_subset_keeps_labels_after_parent_update():
+    y = np.arange(100, dtype=np.float32)
+    parent = lgb.Dataset(y.reshape(-1, 1), y, free_raw_data=False).construct()
+    subset = parent.subset([1, 3, 5]).construct()
+    parent.set_label(y + 100)
+    subset.set_categorical_feature([0]).construct()
+    np.testing.assert_array_equal(subset.get_label(), [1, 3, 5])
+    np.testing.assert_array_equal(subset.get_field("label"), [1, 3, 5])
+
+
 def test_subset_group():
     rank_example_dir = Path(__file__).absolute().parents[2] / "examples" / "lambdarank"
     X_train, y_train = load_svmlight_file(str(rank_example_dir / "rank.train"))

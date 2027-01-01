@@ -4220,7 +4220,14 @@ class Dataset:
     def _free_handle_to_rebuild(self) -> "Dataset":
         """Keep the native labels for reconstruction, including all targets and missing values."""
         if self._handle is not None and self.label is not None:
-            self._raw_label = self.get_field("label_matrix")
+            labels = self.get_field("label_matrix")
+            if labels is not None:
+                # Restore infinities for native validation. Finite labels at the clamp limit are
+                # indistinguishable from infinities and face the same checks after a rebuild.
+                limit = np.float32(1e38)
+                labels[labels >= limit] = np.inf
+                labels[labels <= -limit] = -np.inf
+            self._raw_label = labels
         return self._free_handle()
 
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":

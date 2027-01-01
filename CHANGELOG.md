@@ -172,7 +172,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: binary Dataset files keep every target of a 2-D label, and `DiverseEnsemble.fit` takes sparse data with missing
   values (#1574).
 - Fixed: rebuilding a Python `Dataset` with `free_raw_data=False` keeps the labels it was built with even if the caller
-  edits the original array. Use `set_label` to replace the labels.
+  edits the original array. Only development versions after 1.4.0 were affected (#1612).
+- Changed: a rebuilt subset keeps its own labels even if its parent received new labels through `set_label` (#1612).
 - Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
   (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
