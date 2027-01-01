@@ -41,6 +41,14 @@ using Falcata::RowMultPolicy;
 using Falcata::data_size_t;
 using Falcata::label_t;
 
+TEST(CUDAEnsembleMultiGPU, EmptyMemberDeviceMeansCardZero) {
+  // an ensemble on card 1 cannot be set up on a one-card machine, so the check is called by itself
+  std::vector<EnsembleMemberSpec> members(1);
+  members[0].param_overrides = "gpu_device_id=";
+  EXPECT_THROW(CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(members, 1), std::runtime_error);
+  EXPECT_NO_THROW(CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(members, 0));
+}
+
 TEST(CUDAEnsembleMultiGPU, ResolveGPUListAndLPTSharding) {
   // Explicit list filtering & deduplication.
   EXPECT_EQ(CUDAEnsembleTrainer::ResolveGPUList(4, "2,0,2,9,-1", -1, 4), (std::vector<int>{2, 0}));

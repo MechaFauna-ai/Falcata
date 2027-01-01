@@ -5464,6 +5464,7 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
     const int num_oof_groups,
     const bool need_valid_metrics,
     const double time_limit_sec) {
+  CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(members, dev);
   ScopedCUDADeviceRestore dev_guard;
   SetCUDADevice(dev, __FILE__, __LINE__);
   const int parent_dev = train_data->gpu_device_id();
@@ -5494,6 +5495,34 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
 }
 
 }  // namespace
+
+void CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(const std::vector<EnsembleMemberSpec>& members,
+                                                         const int dev) {
+  for (size_t k = 0; k < members.size(); ++k) {
+    if (members[k].param_overrides.empty()) continue;
+    auto ov = Config::Str2Map(members[k].param_overrides.c_str());
+    ParameterAlias::KeyAliasTransform(&ov);
+    const auto id = ov.find("gpu_device_id");
+    if (id != ov.end()) {
+      // an empty value leaves the member's config at the default, which like any negative id means card 0
+      int member_dev = -1;
+      (void)Config::GetInt(ov, "gpu_device_id", &member_dev);
+      if (std::max(0, member_dev) != dev) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu (in training order) sets gpu_device_id=%s, but the ensemble "
+                   "trains on device %d.", k, id->second.c_str(), dev);
+      }
+    }
+    const auto list = ov.find("gpu_device_id_list");
+    if (list == ov.end()) continue;
+    for (const std::string& token : Common::Split(list->second.c_str(), ',')) {
+      int listed = -1;
+      if (!Common::AtoiAndCheck(token.c_str(), &listed) || listed != dev) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu (in training order) sets gpu_device_id_list=%s, but the "
+                   "ensemble trains on device %d.", k, list->second.c_str(), dev);
+      }
+    }
+  }
+}
 
 EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPU(
     const Dataset* train_data,
