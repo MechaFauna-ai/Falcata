@@ -453,6 +453,7 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
     }
     dataset->data_filename_ = filename;
     dataset->label_idx_ = label_idx_;
+    dataset->file_label_idx_ = label_idx_;
     dataset->metadata_.Init(filename);
     if (!config_.two_round) {
       // read data to memory
@@ -591,6 +592,7 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
     }
     dataset->data_filename_ = filename;
     dataset->label_idx_ = label_idx_;
+    dataset->file_label_idx_ = label_idx_;
     dataset->metadata_.Init(filename);
     if (!config_.two_round) {
       // read data in memory
@@ -1584,6 +1586,7 @@ void DatasetLoader::LoadHeaderFromMemory(Dataset* dataset, const char* buffer, s
   dataset->num_features_ = reader.ReadAligned<int>();
   dataset->num_total_features_ = reader.ReadAligned<int>();
   dataset->label_idx_ = reader.ReadAligned<int>();
+  dataset->file_label_idx_ = -1;  // Binary headers store only the alignment index, not the original text column.
   dataset->max_bin_ = reader.ReadAligned<int>();
   dataset->bin_construct_sample_cnt_ = reader.ReadAligned<int>();
   dataset->min_data_in_bin_ = reader.ReadAligned<int>();

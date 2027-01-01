@@ -229,6 +229,10 @@ class FalcataError(Exception):
 LightGBMError = FalcataError
 
 
+class _LabelColumnChanged(FalcataError):
+    """Restoring saved labels would expose the original target as a feature."""
+
+
 def _is_zero(x: float) -> bool:
     return -ZERO_THRESHOLD <= x <= ZERO_THRESHOLD
 
@@ -1075,6 +1079,7 @@ def _validate_int32_id_array(data: Any, name: str) -> None:
 
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
+    "_label_index": _C_API_DTYPE_INT32,
     "label": _C_API_DTYPE_FLOAT32,
     "label_matrix": _C_API_DTYPE_FLOAT32,
     "label_upper_bound": _C_API_DTYPE_FLOAT32,
@@ -2964,6 +2969,7 @@ class Dataset:
         self._params_back_up: Optional[Dict[str, Any]] = None
         self.version = 0
         self._label_matrix_cache: Optional[Tuple[int, int, Optional[np.ndarray]]] = None
+        self._file_label_index: Optional[int] = None
         self._start_row = 0  # Used when pushing rows one by one.
         # By default, Falcata assigns features names like Column_0, Column_1, etc.
         # These may be overridden during construction if that raw training data is in a format
@@ -2985,6 +2991,7 @@ class Dataset:
             state["_label"] = state.pop("label")
         if "_raw_label" not in state:
             Dataset.__init__(self, data=state["data"], label=state.get("_label"))
+        state.setdefault("_file_label_index", None)
         self.__dict__.update(state)
 
     @property
@@ -3366,6 +3373,7 @@ class Dataset:
         _validate_params_if_strict(params)
         params_str = _param_dict_to_str(params)
         self.params = params
+        file_index = self._file_label_index
         # process for reference dataset
         ref_dataset = None
         if isinstance(reference, Dataset):
@@ -3387,6 +3395,15 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
+            if label is None or file_index is not None:
+                idx = self.get_field("_label_index")
+                assert idx is not None
+                actual_index = int(idx[0])
+                # A binary cache selects no text column. Keep the original position across cache loads.
+                if file_index is None:
+                    file_index = actual_index
+                elif actual_index >= 0 and actual_index != file_index:
+                    raise _LabelColumnChanged("Cannot change label_column on rebuild. Create a new Dataset instead.")
         elif _is_scipy_csr(data_obj):
             self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
         elif _is_scipy_csc(data_obj):
@@ -3420,6 +3437,7 @@ class Dataset:
                 raise TypeError(f"Cannot initialize Dataset from {type(data_obj).__name__}") from err
         if label is not None:
             self.set_label(label)
+        self._file_label_index = file_index
         if self._field_length("label") == 0:
             raise ValueError("Label should not be None")
         if weight is not None:
@@ -3948,10 +3966,11 @@ class Dataset:
             self._need_slice,
             self.version,
             self._start_row,
+            self._file_label_index,
         )
         try:
             return self._construct()
-        except BaseException:
+        except BaseException as error:
             # Free any incomplete native handle created before a later step (such as a wrong-length
             # field) failed, and restore Python-side state so retries fail consistently or succeed
             # cleanly once the bad field/parameter is fixed.
@@ -3988,7 +4007,11 @@ class Dataset:
                     self._need_slice,
                     self.version,
                     self._start_row,
+                    self._file_label_index,
                 ) = saved_state
+                if isinstance(error, _LabelColumnChanged):
+                    # Direct construction and cv() have no train() cleanup to undo the parameter update.
+                    self._reverse_update_params()
             raise
 
     def _construct(self) -> "Dataset":
@@ -4110,6 +4133,7 @@ class Dataset:
                 self.data = None
                 self._raw_label = None
             self.feature_name = self.get_feature_name()
+            self._params_back_up = None
         return self
 
     def create_valid(
@@ -4267,10 +4291,10 @@ class Dataset:
             return self
 
         def update() -> None:
+            self._params_back_up = deepcopy(self.params) or {}
             if not self.params:
                 self.params = params
             else:
-                self._params_back_up = deepcopy(self.params)
                 self.params.update(params)
 
         if self._handle is None:
@@ -4290,14 +4314,15 @@ class Dataset:
         return self
 
     def _reverse_update_params(self) -> "Dataset":
-        if self._handle is None:
-            self.params = deepcopy(self._params_back_up)
+        if self._handle is None and self._params_back_up is not None:
+            self.params = self._params_back_up
             self._params_back_up = None
         return self
 
     def _field_updated(self, field_name: str) -> None:
         self.version += 1
         if field_name.strip() in {"label", "target"}:
+            self._file_label_index = None
             self._label = None
             self._raw_label = None
 
@@ -4322,6 +4347,8 @@ class Dataset:
         """
         if self._handle is None:
             raise Exception(f"Cannot set {field_name} before construct dataset")
+        if field_name == "_label_index":
+            raise FalcataError("_label_index is read-only")
         if data is None:
             # set to None
             _safe_call(
@@ -4639,6 +4666,7 @@ class Dataset:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
             self.set_field("label", label_array)
         else:
+            self._file_label_index = None
             self.label = label
             self._raw_label = label
         return self

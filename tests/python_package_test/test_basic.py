@@ -2445,3 +2445,172 @@ def test_dataset_create_valid_and_post_construct_setters_exception_safety(rng):
     with pytest.raises(ValueError, match="Length of feature_name"):
         train_ds.set_feature_name(["only_one"])
     assert train_ds.get_feature_name() == orig_names
+
+
+@pytest.mark.parametrize(
+    ("initial", "key", "requested"),
+    [(None, "label_column", 1), (None, "label_column", "name:a"), (None, "label", 1), (1, "label_column", 0)],
+)
+def test_file_label_column_guard_refuses_change_after_rebuild(tmp_path, initial, key, requested):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    params = {"device_type": "cpu", "num_threads": 2, "verbosity": -1, "header": True}
+    if initial is not None:
+        params["label_column"] = initial
+    data = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    data.set_categorical_feature([1]).construct()
+    before = lgb.train(params, data, 3).model_to_string()
+    with pytest.warns(UserWarning, match="Cannot subset"):
+        subset = data.subset(list(range(40))).construct()
+    expected = values[:, initial or 0]
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        lgb.train({**params, key: requested}, data, 3)
+    np.testing.assert_array_equal(data.construct().get_label(), expected)
+    assert lgb.train(params, data, 3).model_to_string() == before
+    with pytest.warns(UserWarning, match="Cannot subset"):
+        subset._free_handle_to_rebuild().construct()
+    np.testing.assert_array_equal(subset.get_field("label"), expected[:40])
+    data._update_params({key: requested})
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        data.construct()
+    np.testing.assert_array_equal(data.construct().get_field("label"), expected)
+
+
+def test_file_label_column_guard_restores_empty_params(tmp_path):
+    path = tmp_path / "labels.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    data = lgb.Dataset(path, free_raw_data=False).construct()
+    data._update_params({"label_column": 1})
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        data.construct()
+    assert data.params == {}
+    np.testing.assert_array_equal(data.construct().get_label(), y)
+
+
+def test_file_label_column_guard_read_only(tmp_path):
+    path = tmp_path / "labels.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    data = lgb.Dataset(path, params={"label_column": 1, "device_type": "cpu"}).construct()
+    with pytest.raises(lgb.basic.FalcataError, match="read-only"):
+        data.set_field("_label_index", [0])
+    np.testing.assert_array_equal(data.get_field("_label_index"), [1])
+
+
+@pytest.mark.parametrize("operation", ["construct", "subset", "train"])
+def test_file_label_column_guard_reordered_file_retry_preserves_params(tmp_path, operation):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    params = {"device_type": "cpu", "num_threads": 2, "header": True, "label_column": "name:y", "max_bin": 15}
+    data = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    np.savetxt(path, values[:, [1, 0, 2]], fmt="%d", delimiter=",", header="a,y,b", comments="")
+    data.set_categorical_feature([1])
+    target = data.subset(list(range(40))) if operation == "subset" else data
+    rebuild = (lambda: lgb.train({}, data, 3)) if operation == "train" else target.construct
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        rebuild()
+    assert target.params == params
+    assert data.params == params
+    data._reverse_update_params()
+    assert data.params == params
+
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    np.testing.assert_array_equal(data.construct().get_label(), y)
+    assert data.get_params()["max_bin"] == 15
+
+
+@pytest.mark.parametrize("max_bin", [15, 63])
+def test_file_label_column_guard_reference_refusal_preserves_params(tmp_path, max_bin):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    params = {"device_type": "cpu", "num_threads": 2, "max_bin": 15, "label_column": 1}
+    train = lgb.Dataset(path, params={**params, "label_column": 0}).construct()
+    valid = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    if max_bin != 15:
+        lgb.train({**params, "max_bin": max_bin}, valid, 3)
+    before = deepcopy(valid.params)
+    assert before["max_bin"] == max_bin
+    with (
+        pytest.warns(UserWarning, match="Overriding the parameters"),
+        pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"),
+    ):
+        valid.set_reference(train).construct()
+    assert valid.params == before
+
+
+@pytest.fixture(params=[False, True], ids=["in_memory", "two_round"])
+def validation_files(request, tmp_path):
+    train, valid = tmp_path / "train.csv", tmp_path / "valid.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    np.savetxt(train, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    np.savetxt(valid, values[:, [1, 0, 2]], fmt="%d", delimiter=",", header="a,y,b", comments="")
+    params = {
+        "device_type": "cpu",
+        "num_threads": 2,
+        "header": True,
+        "label_column": "name:y",
+        "two_round": request.param,
+    }
+    return train, valid, params, y
+
+
+def test_file_label_column_guard_validation_matches_fresh(validation_files):
+    train, valid, params, y = validation_files
+    early = lgb.Dataset(valid, params=params, free_raw_data=False).construct()
+    fresh = lgb.Dataset(valid, params=params)
+    rebuilt = lgb.train(params, lgb.Dataset(train), 3, valid_sets=[early])
+    expected = lgb.train(params, lgb.Dataset(train), 3, valid_sets=[fresh])
+    for data in (early, fresh):
+        np.testing.assert_array_equal(data.get_label(), y)
+        np.testing.assert_array_equal(data.get_field("_label_index"), [1])
+    assert rebuilt.best_score["valid_0"]["l2"] == pytest.approx(expected.best_score["valid_0"]["l2"])
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["add_reference", "replace_reference"])
+def test_file_label_column_guard_validation_refuses_changed_target(validation_files, replace):
+    train, valid, params, y = validation_files
+    numbered = {**params, "label_column": 0}
+    reference = lgb.Dataset(train, params=params).construct() if replace else None
+    data = lgb.Dataset(
+        valid, reference=reference, params=params if replace else numbered, free_raw_data=False
+    ).construct()
+    np.testing.assert_array_equal(data.get_label(), y if replace else y % 7)
+    before = deepcopy(data.params)
+    other = lgb.Dataset(train, params=numbered if replace else params).construct()
+    with (
+        pytest.warns(UserWarning, match="Overriding the parameters"),
+        pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"),
+    ):
+        data.set_reference(other).construct()
+    assert data.params == before
+
+
+def test_file_label_column_guard_validation_binary_cache(validation_files):
+    train, valid, params, y = validation_files
+    reference = lgb.Dataset(train, params=params).construct()
+    data = lgb.Dataset(valid, reference=reference, params=params, free_raw_data=False).construct()
+    cache = Path(f"{valid}.bin")
+    data.save_binary(cache)
+    data._free_handle_to_rebuild().construct()
+    np.testing.assert_array_equal(data.get_field("label"), y)
+    binary_first = lgb.Dataset(valid, reference=reference, params=params, free_raw_data=False).construct()
+    np.testing.assert_array_equal(binary_first.get_field("_label_index"), [-1])
+    cache.unlink()
+    data._free_handle_to_rebuild().construct()
+    np.testing.assert_array_equal(data.get_field("label"), y)
+    # A dataset first loaded from the cache has no known text column to restore.
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        binary_first._free_handle_to_rebuild().construct()
+    other = lgb.Dataset(train, params={**params, "label_column": 0}).construct()
+    with (
+        pytest.warns(UserWarning, match="Overriding the parameters"),
+        pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"),
+    ):
+        data.set_reference(other).construct()

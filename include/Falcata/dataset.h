@@ -1888,6 +1888,8 @@ class Dataset {
   Metadata metadata_;
   /*! \brief index of label column */
   int label_idx_ = 0;
+  /*! \brief Column read from this file. CreateValid aligns label_idx_ to the reference. */
+  int file_label_idx_ = 0;
   /*! \brief store feature names */
   std::vector<std::string> feature_names_;
   /*! \brief serialized versions */
