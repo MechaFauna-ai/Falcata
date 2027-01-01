@@ -533,10 +533,22 @@ class MultiGPUValidMeanBarrier {
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
-    /*! \brief trees_per_gradient > 1: the gradients of the member's current batch and that batch's index (-1: none) */
+    /*! \brief trees_per_gradient > 1: the gradients of the member's current batch and the rounds it still serves */
     CUDAVector<score_t> batch_grads;
     CUDAVector<score_t> batch_hess;
-    int gradient_batch = -1;
+    int gradient_batch_left = 0;
+    /*! \brief Counts the coming round against the batch and tells whether the member's gradients are still valid.
+     *  As in GBDT, a round in which none of its `trees_per_round` trees split (an empty bag too) ends the batch. */
+    bool ReuseBatchGradients(const int trees_per_round) {
+      bool reuse = false;
+      if (gradient_batch_left > 0) {
+        for (size_t t = trees.size() - static_cast<size_t>(trees_per_round); t < trees.size(); ++t) {
+          reuse = reuse || trees[t]->num_leaves() > 1;
+        }
+      }
+      gradient_batch_left = (reuse ? gradient_batch_left : config.trees_per_gradient) - 1;
+      return reuse;
+    }
     CUDAVector<data_size_t> dyn_bag_indices;
     data_size_t dyn_bag_cnt = 0;
     data_size_t dyn_first_active_row = 0;
