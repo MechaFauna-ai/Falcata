@@ -2478,6 +2478,18 @@ def test_file_label_column_guard_refuses_change_after_rebuild(tmp_path, initial,
     np.testing.assert_array_equal(data.construct().get_field("label"), expected)
 
 
+def test_file_label_column_guard_restores_empty_params(tmp_path):
+    path = tmp_path / "labels.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    data = lgb.Dataset(path, free_raw_data=False).construct()
+    data._update_params({"label_column": 1})
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        data.construct()
+    assert data.params == {}
+    np.testing.assert_array_equal(data.construct().get_label(), y)
+
+
 def test_file_label_column_guard_read_only(tmp_path):
     path = tmp_path / "labels.csv"
     y = np.arange(200)
@@ -2486,3 +2498,47 @@ def test_file_label_column_guard_read_only(tmp_path):
     with pytest.raises(lgb.basic.FalcataError, match="read-only"):
         data.set_field("_label_index", [0])
     np.testing.assert_array_equal(data.get_field("_label_index"), [1])
+
+
+@pytest.mark.parametrize("operation", ["construct", "subset", "train"])
+def test_file_label_column_guard_reordered_file_retry_preserves_params(tmp_path, operation):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    params = {"device_type": "cpu", "num_threads": 2, "header": True, "label_column": "name:y", "max_bin": 15}
+    data = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    np.savetxt(path, values[:, [1, 0, 2]], fmt="%d", delimiter=",", header="a,y,b", comments="")
+    data.set_categorical_feature([1])
+    target = data.subset(list(range(40))) if operation == "subset" else data
+    rebuild = (lambda: lgb.train({}, data, 3)) if operation == "train" else target.construct
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        rebuild()
+    assert target.params == params
+    assert data.params == params
+    data._reverse_update_params()
+    assert data.params == params
+
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    np.testing.assert_array_equal(data.construct().get_label(), y)
+    assert data.get_params()["max_bin"] == 15
+
+
+@pytest.mark.parametrize("max_bin", [15, 63])
+def test_file_label_column_guard_reference_refusal_preserves_params(tmp_path, max_bin):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    params = {"device_type": "cpu", "num_threads": 2, "max_bin": 15, "label_column": 1}
+    train = lgb.Dataset(path, params={**params, "label_column": 0}).construct()
+    valid = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    if max_bin != 15:
+        lgb.train({**params, "max_bin": max_bin}, valid, 3)
+    before = deepcopy(valid.params)
+    assert before["max_bin"] == max_bin
+    with (
+        pytest.warns(UserWarning, match="Overriding the parameters"),
+        pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"),
+    ):
+        valid.set_reference(train).construct()
+    assert valid.params == before

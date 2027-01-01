@@ -4009,7 +4009,7 @@ class Dataset:
                 ) = saved_state
                 if isinstance(error, _LabelColumnChanged):
                     # Direct construction and cv() have no train() cleanup to undo the parameter update.
-                    self.params = deepcopy(self._params_back_up)
+                    self._reverse_update_params()
             raise
 
     def _construct(self) -> "Dataset":
@@ -4131,6 +4131,7 @@ class Dataset:
                 self.data = None
                 self._raw_label = None
             self.feature_name = self.get_feature_name()
+            self._params_back_up = None
         return self
 
     def create_valid(
@@ -4288,10 +4289,10 @@ class Dataset:
             return self
 
         def update() -> None:
+            self._params_back_up = deepcopy(self.params) or {}
             if not self.params:
                 self.params = params
             else:
-                self._params_back_up = deepcopy(self.params)
                 self.params.update(params)
 
         if self._handle is None:
@@ -4311,8 +4312,8 @@ class Dataset:
         return self
 
     def _reverse_update_params(self) -> "Dataset":
-        if self._handle is None:
-            self.params = deepcopy(self._params_back_up)
+        if self._handle is None and self._params_back_up is not None:
+            self.params = self._params_back_up
             self._params_back_up = None
         return self
 
