@@ -216,31 +216,46 @@ def test_cpu_cuda_routing_and_overrides() -> None:
     X_big = np.ascontiguousarray(X_base[rng.integers(0, len(X_base), size=60_000)], dtype=np.float32)
     X_small = X_big[:16]
 
-    dyn = bst.compress("dynamic", X_sample=X_big[:4096], device="auto")
-    if dyn.gpu_method == "none":
+    # "optimal" routes by fixed cost constants, so which device wins does not depend on how fast the machine is now
+    opt = bst.compress("optimal", device="auto")
+    if opt.gpu_method == "none":
         pytest.skip("CUDA backend unavailable in this test environment")
 
-    assert dyn.crossover_rows is not None
-    assert dyn.crossover_rows > 16
+    assert opt.crossover_rows is not None
+    assert opt.crossover_rows > 16
 
     # Small batch routes to compressed CPU
-    p_small = dyn.predict(X_small)
-    assert dyn.last_device_ == "cpu"
+    p_small = opt.predict(X_small)
+    assert opt.last_device_ == "cpu"
     np.testing.assert_allclose(p_small, bst.predict(X_small, device="cpu"), rtol=1e-5, atol=1e-5)
 
     # Large batch routes to GPU
-    p_big = dyn.predict(X_big)
-    assert dyn.last_device_ == "cuda"
+    p_big = opt.predict(X_big)
+    assert opt.last_device_ == "cuda"
     np.testing.assert_allclose(p_big, bst.predict(X_big, device="cpu"), rtol=1e-4, atol=1e-4)
 
     # Explicit overrides work regardless of batch size
-    p_force_cuda = dyn.predict(X_small, device="cuda")
-    assert dyn.last_device_ == "cuda"
+    p_force_cuda = opt.predict(X_small, device="cuda")
+    assert opt.last_device_ == "cuda"
     np.testing.assert_allclose(p_force_cuda, p_small, rtol=1e-4, atol=1e-4)
 
-    p_force_cpu = dyn.predict(X_big[:512], device="cpu")
-    assert dyn.last_device_ == "cpu"
+    p_force_cpu = opt.predict(X_big[:512], device="cpu")
+    assert opt.last_device_ == "cpu"
     np.testing.assert_allclose(p_force_cpu, p_big[:512], rtol=1e-4, atol=1e-4)
+
+    # "dynamic" measures its switch-over point, which moves with machine load: check routing on both sides of it
+    dyn = bst.compress("dynamic", X_sample=X_big[:4096], device="auto")
+    crossover = dyn.crossover_rows
+    if crossover is None:  # the card never won the measurement
+        dyn.predict(X_big)
+        assert dyn.last_device_ == "cpu"
+        return
+    X_cross = np.resize(X_big, (crossover, X_big.shape[1]))
+    dyn.predict(X_cross)
+    assert dyn.last_device_ == "cuda"
+    if crossover > 1:
+        dyn.predict(X_cross[:-1])
+        assert dyn.last_device_ == "cpu"
 
 
 def test_save_load_orthogonal_lossless_persistence(tmp_path: Path) -> None:
