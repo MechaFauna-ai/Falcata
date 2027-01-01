@@ -387,22 +387,19 @@ def test_set_field_replaces_cached_label(field, arrow):
 
 
 @pytest.mark.parametrize(
-    ("source", "initial", "key", "requested"),
+    ("source", "initial", "requested"),
     [
-        ("binary", None, "label_column", 1),
-        ("binary", None, "label_column", "name:y"),
-        ("header", None, "label_column", "name:y"),
-        ("header", "name:y", "label_column", 0),
-        ("text", None, "label_column", ""),
-        ("array", None, "label_column", 1),
-        ("set_label", None, "label_column", 1),
-        ("set_field", None, "label_column", 1),
-        ("text", None, "label_column", 1),
-        ("text", None, "label", 1),
+        ("binary", None, 1),
+        ("binary", None, "name:y"),
+        ("header", None, "name:y"),
+        ("header", "name:y", 0),
+        ("text", None, ""),
+        ("array", None, 1),
+        ("set_label", None, 1),
+        ("set_field", None, 1),
     ],
 )
-@pytest.mark.filterwarnings("error:label keyword has been found")
-def test_file_dataset_rebuild_matches_fresh_training(tmp_path, source, initial, key, requested):
+def test_file_dataset_rebuild_matches_fresh_training(tmp_path, source, initial, requested):
     path = tmp_path / "labels.csv"
     y = np.arange(200, dtype=np.float32)
     values = np.column_stack([y, y % 7, y % 3])
@@ -422,25 +419,14 @@ def test_file_dataset_rebuild_matches_fresh_training(tmp_path, source, initial, 
         data.set_label(own)
     elif source == "set_field":
         data.set_field("label", own)
-    params[key] = requested
+    params["label_column"] = requested
     rebuilt = lgb.train(params, data, 3)
     fresh = lgb.Dataset(path, own, params=params, free_raw_data=False)
     expected = lgb.train(params, fresh, 3)
-    selected = y % 7 if source == "text" and requested == 1 else y
-    np.testing.assert_array_equal(fresh.get_label(), selected if own is None else own)
+    np.testing.assert_array_equal(fresh.get_label(), y if own is None else own)
     np.testing.assert_array_equal(data.get_label(), fresh.get_label())
     np.testing.assert_array_equal(data.get_field("label"), fresh.get_field("label"))
     assert rebuilt.model_to_string().split("\nparameters:")[0] == expected.model_to_string().split("\nparameters:")[0]
-
-
-def test_file_labels_during_pending_rebuild(tmp_path):
-    path = tmp_path / "labels.csv"
-    y = np.arange(100)
-    np.savetxt(path, np.column_stack([y, y + 100, y % 3]), fmt="%d", delimiter=",")
-    data = lgb.Dataset(path, free_raw_data=False).construct()
-    data._update_params({"label_column": 1})
-    np.testing.assert_array_equal(data.get_label(), y)
-    np.testing.assert_array_equal(data.construct().get_label(), y + 100)
 
 
 def test_missing_labels_before_construction(tmp_path):

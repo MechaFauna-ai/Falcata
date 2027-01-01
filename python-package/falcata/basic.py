@@ -2936,7 +2936,6 @@ class Dataset:
         self.data = data
         self._label: Optional[_FALCATA_LabelType] = label
         self._raw_label: Optional[_FALCATA_LabelType] = label
-        self._label_from_file = False
         self.reference = reference
         self.weight = weight
         self.group = group
@@ -2986,7 +2985,6 @@ class Dataset:
             state["_label"] = state.pop("label")
         if "_raw_label" not in state:
             Dataset.__init__(self, data=state["data"], label=state.get("_label"))
-        state.setdefault("_label_from_file", False)
         self.__dict__.update(state)
 
     @property
@@ -3338,8 +3336,6 @@ class Dataset:
         params = {} if params is None else params
         args_names = inspect.signature(self.__class__._lazy_init).parameters.keys()
         for key in params.keys():
-            if key == "label" and isinstance(data_obj, (str, Path)):
-                continue  # The file loader accepts this alias for label_column.
             if key in args_names:
                 _log_warning(
                     f"{key} keyword has been found in `params` and will be ignored.\n"
@@ -3391,12 +3387,6 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
-            if label is None or self._label_from_file:
-                # The loader selects the target and removes that same column from the features.
-                label = None
-                self._label = None
-                self._label_from_file = True
-                self._label_matrix_cache = None
         elif _is_scipy_csr(data_obj):
             self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
         elif _is_scipy_csc(data_obj):
@@ -3937,7 +3927,6 @@ class Dataset:
             self.data,
             self._label,
             self._raw_label,
-            self._label_from_file,
             self.weight,
             self.group,
             self.position,
@@ -3978,7 +3967,6 @@ class Dataset:
                     self.data,
                     self._label,
                     self._raw_label,
-                    self._label_from_file,
                     self.weight,
                     self.group,
                     self.position,
@@ -4260,10 +4248,7 @@ class Dataset:
 
     def _free_handle_to_rebuild(self) -> "Dataset":
         """Keep the native labels for reconstruction, including all targets and missing values."""
-        if self._handle is not None and self._label_from_file:
-            # Keep the first target readable until the file is loaded again.
-            self._label = self.get_field("label")
-        elif self._handle is not None:
+        if self._handle is not None:
             labels = self.get_field("label_matrix")
             if labels is not None:
                 # Restore infinities for native validation. Finite labels at the clamp limit are
@@ -4315,7 +4300,6 @@ class Dataset:
         if field_name.strip() in {"label", "target"}:
             self._label = None
             self._raw_label = None
-            self._label_from_file = False
 
     def set_field(
         self,
@@ -4657,7 +4641,6 @@ class Dataset:
         else:
             self.label = label
             self._raw_label = label
-            self._label_from_file = False
         return self
 
     def _field_length(self, field_name: str) -> int:
