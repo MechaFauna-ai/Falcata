@@ -54,6 +54,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).
 - Fixed: `boosting=rf` on several GPUs kept growing trees for the old labels after `Dataset.set_label` during training.
 - Fixed: `boosting=rf` with `row_mult` gave rows outside the previous bag the gradient of another row after `Dataset.set_label` during training, on all devices.
+- Changed: `linear_tree=true` with `objective=quantile`, `mape` or `multi_quantile` is now an error, as with
+  `regression_l1`. Linear leaves did not use the leaf outputs these objectives renew, so the models predicted
+  clearly worse without saying so (#1555). `refit` of linear trees with these objectives is refused too, also
+  after continued training; existing models still load and predict.
 - Fixed: `linear_tree=true` could diverge with row weights or other varying Hessians, mostly with quantized gradients: a
   leaf can hold fewer rows than `min_data_in_leaf`, because the split search only estimates the counts. A leaf with fewer
   complete rows than that now keeps its constant output, on the CPU, CUDA and Metal (#1548).
@@ -122,8 +126,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `IterativeRandomForest` accepted binary labels other than 0 and 1 and predicted one class for every row. They are now
   an error.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
-  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435). Known issue: this training takes
-  1.6 to 6.6 times the CPU time of 1.4.0 (#1520).
+  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
+  The rows are counted only for the features that can still win a level, which keeps training close to the 1.4.0 speed,
+  except with `path_smooth > 0`, where every feature is still counted (#1520).
 - Changed: multiclass training on CUDA grows up to 16 class trees at the same time, now also with default settings and
   with bagging. It is faster, with the same models, but
   uses 2 to 6 times the GPU memory if that is free. `cuda_plan="auto,multiclass_concurrent:off"` turns it off (#1087).
@@ -239,10 +244,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from the first tree on). With a constant label and `boost_from_average=false`, such a
   model returned the exact average before; it can now split and predict less exactly, as
   non-quantized training can.
-  Not repaired: multiclass, where a warning names the cause and `quant_mode=none`;
-  binary members of batched ensemble training on CUDA (`Ensemble`, batched `cv`),
-  which warn the same way; multiclass members of batched ensemble training, which
-  keep the term and give no warning. A model whose first three trees find no split
+  A `binary` member of batched ensemble training on CUDA (`Ensemble`, batched `cv`)
+  without a split is trained once more without the term, with the same rows,
+  features and seeds, except when mean early stopping is active.
+  Not repaired: multiclass, alone or in an ensemble, `cross_entropy` ensemble members
+  and binary ones when mean early stopping is active: a warning names the cause and
+  `quant_mode=none`. A model whose first three trees find no split
   without the term either is not tried again (a random forest warns once). A model
   loaded from a file starts with the term.
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
@@ -586,6 +593,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `falcata.set_pickle_format("text")` for 1.4.0 readers); models with
   `feature_pool`, `CompositeBoosting` (`FLCC`), new FALB capability flags, or
   `cat_ctr_pool` v2/v3 / `oblique_pool` v2 require Falcata 1.5.0+.
+- Fixed: a parameter reset of a CUDA random forest that grows several trees at once no longer reads the freed old
+  configuration. If such a reset fails part-way, the booster still predicts and saves but refuses further
+  training and model changes.
 
 ## [1.4.0] - 2026-12-19
 

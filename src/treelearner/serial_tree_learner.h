@@ -495,6 +495,9 @@ class SerialTreeLearner: public TreeLearner {
   data_size_t num_data_;
   /*! \brief monotonic oblivious tree counter for stateless deterministic RNG (extra_trees / cat_random_search) */
   uint64_t oblivious_tree_counter_ = 0;
+  /*! \brief Rows of train_data_ in each bin of a categorical feature (by inner feature, empty: not counted yet),
+   *  for the oblivious search. Cleared whenever the rows of train_data_ can have changed. */
+  std::vector<std::vector<data_size_t>> oblivious_cat_bin_counts_;
   uint64_t sparse_oblique_tree_counter_ = 0;
   /*! \brief number of features */
   int num_features_;

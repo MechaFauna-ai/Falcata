@@ -729,6 +729,9 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   config->CheckMultiGPUBoostingSupport();
   CheckSingleTargetLabels(objective_function, train_data, "training");
   vector_leaf_cpu::CheckObliviousHessians(config, train_data->metadata());
+  if (config->linear_tree) {
+    CheckObjectiveFitsLinearTrees(objective_function);
+  }
   if (config->pgbm_leaf_variance && objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
     Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objective '%s' "
                "(leaf outputs replace Newton steps with residual quantiles).",
@@ -2599,7 +2602,21 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
 double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
+void GBDT::CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const {
+  if (config_->linear_tree) {
+    CheckObjectiveFitsLinearTrees(objective_function);
+  }
+}
+
+void GBDT::CheckRefitObjectiveFitsTrees() const {
+  if (std::any_of(models_.begin(), models_.end(),
+                  [](const std::unique_ptr<Tree>& tree) { return tree != nullptr && tree->is_linear(); })) {
+    CheckObjectiveFitsLinearTrees(objective_function_);
+  }
+}
+
 void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
+  CheckRefitObjectiveFitsTrees();
   FlushLazyShrinkage();
   if (nesterov_initialized_) {
     ResetNesterovState();
@@ -4133,26 +4150,27 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 }
 
 #ifdef USE_CUDA
-bool GBDT::ForestGrowthUsable() const {
+bool GBDT::ForestGrowthUsable(const Config* config) const {
   const FalcataPlan& plan = FalcataPlan::Get();
-  const bool cegb = !(config_->cegb_tradeoff >= 1.0f && config_->cegb_penalty_split <= 0.0f &&
-                      config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
-  const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
-      (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
+  const Config& judged = config != nullptr ? *config : *config_;
+  const bool cegb = !(judged.cegb_tradeoff >= 1.0f && judged.cegb_penalty_split <= 0.0f &&
+                      judged.cegb_penalty_feature_coupled.empty() && judged.cegb_penalty_feature_lazy.empty());
+  const bool shared_stream_bynode = judged.feature_fraction_bynode < 1.0 &&
+      (!plan.level_bynode_masks || !judged.interaction_constraints_vector.empty());
   // the batched forest trainer uses plain row bagging keyed by round (every round re-bags, or none does);
   // query bagging and balanced bagging use their own device samplers outside ForestGrowth
-  const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
-  const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
-      config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);
+  const bool bagging = judged.bagging_freq > 0 && judged.bagging_fraction < 1.0;
+  const bool keyed_bags = !judged.bagging_by_query && judged.pos_bagging_fraction >= 1.0 &&
+      judged.neg_bagging_fraction >= 1.0 && (!bagging || judged.bagging_freq == 1);
   // a round's out-of-bag rows are scored after the group is grown, against the original columns (see
   // RestoreTrainOriginalColumnView); with every column in each tree's view any slot's view serves as well
-  const bool oob_view = config_->feature_fraction >= 1.0 ||
+  const bool oob_view = judged.feature_fraction >= 1.0 ||
       (train_data_->has_cuda_column_data() && train_data_->cuda_column_data()->has_original_column_view());
   return plan.forest_batched && feature_view_datasets_.empty() &&
-         config_->device_type == std::string("cuda") && config_->num_gpu <= 1 && oob_view &&
-         boosting_on_gpu_ && config_->data_sample_strategy == std::string("bagging") && !config_->linear_tree &&
+         judged.device_type == std::string("cuda") && judged.num_gpu <= 1 && oob_view &&
+         boosting_on_gpu_ && judged.data_sample_strategy == std::string("bagging") && !judged.linear_tree &&
          !(data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) &&
-         config_->forcedsplits_filename.empty() && config_->tree_mode != std::string("vector_leaf") && !cegb &&
+         judged.forcedsplits_filename.empty() && judged.tree_mode != std::string("vector_leaf") && !cegb &&
          !shared_stream_bynode && keyed_bags && !(plan.compact_prefill && !plan.compact_prefill_dt) &&
          CUDAForestTrainer::Supports(tree_learner_.get());
 }
@@ -5866,6 +5884,7 @@ void GBDT::ValidateResetOutputTransformCompatibility(const ObjectiveFunction* ob
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
+  CheckResetObjectiveFitsTrees(objective_function);
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();
@@ -6351,36 +6370,50 @@ void GBDT::ResetConfig(const Config* config) {
         ResetGradientBuffers();
       }
     }
-  } catch (...) {
-    if (config_ != nullptr) {
-      early_stopping_round_ = config_->early_stopping_round;
-      shrinkage_rate_ = config_->learning_rate;
-      if (tree_learner_ != nullptr) {
-        tree_learner_->ResetConfig(config_.get());
-      }
-      for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
-        if (feature_view_learners_[i] != nullptr) {
-          const Config* old_vcfg =
-              (i < feature_view_configs_.size() && feature_view_configs_[i] != nullptr)
-                  ? feature_view_configs_[i].get()
-                  : config_.get();
-          feature_view_learners_[i]->ResetConfig(old_vcfg);
-        }
-      }
-      ridge_free_configs_.clear();
 #ifdef USE_CUDA
-      if (multiclass_trainer_ != nullptr) {
-        multiclass_trainer_->ResetConfig(config_.get());
-      }
+    ResetOwnGrowthSlots(new_config.get());
+#endif  // USE_CUDA
+  } catch (...) {
+    // whatever took a config of this reset may keep pointing at it: they stay alive with the booster
+    failed_reset_configs_.push_back(std::move(new_config));
+    for (auto& view_config : new_view_configs) {
+      failed_reset_configs_.push_back(std::move(view_config));
+    }
+    if (config_ != nullptr) {
+      try {
+        early_stopping_round_ = config_->early_stopping_round;
+        shrinkage_rate_ = config_->learning_rate;
+        if (tree_learner_ != nullptr) {
+          tree_learner_->ResetConfig(config_.get());
+        }
+        for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
+          if (feature_view_learners_[i] != nullptr) {
+            const Config* old_vcfg =
+                (i < feature_view_configs_.size() && feature_view_configs_[i] != nullptr)
+                    ? feature_view_configs_[i].get()
+                    : config_.get();
+            feature_view_learners_[i]->ResetConfig(old_vcfg);
+          }
+        }
+        ridge_free_configs_.clear();
+#ifdef USE_CUDA
+        if (multiclass_trainer_ != nullptr) {
+          multiclass_trainer_->ResetConfig(config_.get());
+        }
 #endif  // USE_CUDA
 #ifdef USE_METAL
-      if (metal_multiclass_trainer_ != nullptr) {
-        metal_multiclass_trainer_->ResetConfig(config_.get());
-      }
+        if (metal_multiclass_trainer_ != nullptr) {
+          metal_multiclass_trainer_->ResetConfig(config_.get());
+        }
 #endif  // USE_METAL
-      if (train_data_ != nullptr) {
-        data_sample_strategy_->ResetSampleConfig(config_.get(), false);
+        if (train_data_ != nullptr) {
+          data_sample_strategy_->ResetSampleConfig(config_.get(), false);
+        }
+      } catch (...) {
+        OnFailedReset(false);
+        throw;
       }
+      OnFailedReset(true);
     }
     throw;
   }

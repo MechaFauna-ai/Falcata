@@ -10125,6 +10125,8 @@ int CUDASingleGPUTreeLearner::ApplySplit(CUDATree* tree, const CUDASplitInfo* be
     }
   }
   CHECK_EQ(right_leaf_index, expected_right_leaf_index);
+  // the tree kernels above read best_split_info asynchronously
+  cuda_best_split_finder_->OrderSearchesAfter(tree->tree_stream());
 
   BynodeKeySplit(leaf_index, right_leaf_index);
   if (vec_num_targets_ > 1) {
@@ -11212,6 +11214,11 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 }
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
+  // test hook: FALCATA_TEST_LEARNER_RESET_THROW=n makes a learner fail to take a config of n leaves
+  const char* fail_leaves = std::getenv("FALCATA_TEST_LEARNER_RESET_THROW");
+  if (fail_leaves != nullptr && std::atoi(fail_leaves) == config->num_leaves) {
+    Log::Fatal("learner reset failure (injected for a test)");
+  }
   if (cuda_wide_tree_learner_ != nullptr) {
     if (!CUDAWideTreeLearner::CanUse(train_data_, config, col_sampler_)) {
       Log::Fatal("Cannot reset parameters on the wide CUDA learner to a configuration it does not support "
@@ -13233,6 +13240,9 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (cuda_wide_tree_learner_ != nullptr) return;
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
@@ -13426,6 +13436,9 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
 
 void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                                                      const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput() && cuda_tree->leaf_value_dim() > 1) {

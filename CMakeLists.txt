@@ -1473,6 +1473,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_reset_parameter_objectives.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_linear_tree_predict.cpp
+      tests/cpp_tests/test_linear_tree_reset_objective.cpp
       tests/cpp_tests/test_cli_ordinal_cdf_continuation.cpp
       tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
@@ -1543,6 +1545,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_col_sampler.cpp
       tests/cpp_tests/test_colmajor_direct.cpp
       tests/cpp_tests/test_cuda_device_tree.cpp
+      tests/cpp_tests/test_cuda_split_record_order.cpp
       tests/cpp_tests/test_cuda_selective_device_prefix.cpp
       tests/cpp_tests/test_cuda_device_tree_nonquant.cpp
       tests/cpp_tests/test_cuda_predictor.cpp

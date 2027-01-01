@@ -1044,7 +1044,7 @@ default = `auto`, type = string
 - **Note**: `stochastic` and `fixedpoint` are supported on `cuda`, `metal`, and `cpu` device types (automatic rare-class override currently applies on `cuda` and `cpu`)
 - on `cpu` and `cuda`, `fixedpoint` charges every split a safety term (an L2 ridge of a few quantization levels). Under very unequal class weights it can be more than any split gains. If a model with one output per row has no split yet and its next tree would not split either, the tree is grown without the term (at most three trees are tried that find no split either), and so is the rest of that model, with the automatic `max_delta_step` of non-quantized training unless `max_delta_step` is set (an info line says so). Such a model is about as good as a non-quantized one, not better
 - the model file does not record that the term was left out: a loaded model starts with it, like other training state that is not saved, so continued training can add no tree (a warning says so). Rolling back to before the first tree grown without it switches it on again
-- multiclass training and the members of batched ensemble training on `cuda` (`Ensemble`, batched `cv`) keep the term. If it leaves a multiclass model or a binary ensemble member without a split, a warning says so and `quant_mode=none` trains without it; multiclass ensemble members give no warning
+- in batched ensemble training on `cuda` (`Ensemble`, batched `cv`), a `binary` member without a split is trained once more without the term, with the same rows, features and seeds; the other members are not touched. This is not done when mean early stopping is active, whose best round all members share. Multiclass training (also in ensembles) and ensemble members of other objectives keep the term. If it leaves such a multiclass model, a multiclass or `binary`/`cross_entropy` ensemble member without a split, a warning says so and `quant_mode=none` trains without it
 
 #### num_grad_quant_bins
 
@@ -1091,8 +1091,8 @@ default = `false`, type = bool, aliases: `linear_trees`
 - categorical features are used for splits as normal but are not used in the linear models
 - missing values should not be encoded as `0`. Use `np.nan` for Python, `NA` for the CLI, and `NA`, `NA_real_`, or `NA_integer_` for R
 - it is recommended to rescale data before training so that features have similar mean and standard deviation
-- **Note**: works only with `cpu` and `cuda` device type and `serial` tree learner
-- **Note**: `regression_l1` objective is not supported with linear tree boosting
+- **Note**: works with `cpu`, `cuda` and `metal` device types and the `serial` tree learner, or with `tree_learner=feature` on `device_type=cuda` and `num_gpu>1`
+- **Note**: the `regression_l1`, `quantile`, `mape` and `multi_quantile` objectives are not supported with linear tree boosting
 - **Note**: setting `linear_tree=true` significantly increases the memory use of Falcata
 - **Note**: if you specify `monotone_constraints`, constraints will be enforced when choosing the split points (when `linear_split_gain=false`), but not when fitting the linear models on leaves; `linear_split_gain=true` rejects `monotone_constraints`
 

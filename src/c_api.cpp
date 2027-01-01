@@ -683,6 +683,10 @@ void Booster::ResetConfig(const char* parameters) {
         if (objective == nullptr) {
           Log::Info("Using self-defined objective function");
         } else {
+          // before the reset reaches the booster, whose multi-GPU and rf variants check and change state their own way
+          if (config_.linear_tree) {
+            CheckObjectiveFitsLinearTrees(objective.get());
+          }
           objective->Init(train_data_->metadata(), train_data_->num_data());
           if (objective_fun_ != nullptr) {
             DropStaleOrdinalMeans();
