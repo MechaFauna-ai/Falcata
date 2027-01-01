@@ -181,8 +181,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   Python copies the labels from the native dataset on first access (#1583). Editing the array returned by
   `get_label()` leaves the dataset's labels unchanged, even on a rebuild. In 1.4.0 a rebuild used those edits.
   Use `set_label()` to replace the labels.
-- Python accepts a single-column PyArrow table or Polars frame as a label. Changing `label_column` on a constructed
-  file dataset is rejected because the original target could become a feature. Create a new dataset to change targets.
+- Fixed: Python accepts a single-column PyArrow table or Polars frame as a label. Rebuilding a dataset with labels
+  from a file reads the selected `label_column` again. Labels supplied separately or set explicitly take precedence.
 - Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
   (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).

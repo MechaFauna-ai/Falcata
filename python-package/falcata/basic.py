@@ -2936,7 +2936,7 @@ class Dataset:
         self.data = data
         self._label: Optional[_FALCATA_LabelType] = label
         self._raw_label: Optional[_FALCATA_LabelType] = label
-        self._file_label_column: Optional[str] = None
+        self._label_from_file = False
         self.reference = reference
         self.weight = weight
         self.group = group
@@ -2984,7 +2984,9 @@ class Dataset:
         """Accept unconstructed datasets pickled with a public label field."""
         if "label" in state:
             state["_label"] = state.pop("label")
-        state.setdefault("_file_label_column", None)
+        if "_raw_label" not in state:
+            Dataset.__init__(self, data=state["data"], label=state.get("_label"))
+        state.setdefault("_label_from_file", False)
         self.__dict__.update(state)
 
     @property
@@ -3336,6 +3338,8 @@ class Dataset:
         params = {} if params is None else params
         args_names = inspect.signature(self.__class__._lazy_init).parameters.keys()
         for key in params.keys():
+            if key == "label" and isinstance(data_obj, (str, Path)):
+                continue  # The file loader accepts this alias for label_column.
             if key in args_names:
                 _log_warning(
                     f"{key} keyword has been found in `params` and will be ignored.\n"
@@ -3378,7 +3382,6 @@ class Dataset:
         elif isinstance(data_obj, _PandasColumnTable):
             self.__init_from_column_arrays(table=data_obj, params_str=params_str, ref_dataset=ref_dataset)
         elif isinstance(data_obj, (str, Path)):
-            self._check_file_label_column(params)
             self._handle = ctypes.c_void_p()
             _safe_call(
                 _LIB.FLC_DatasetCreateFromFile(
@@ -3388,6 +3391,12 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
+            if label is None or self._label_from_file:
+                # The loader selects the target and removes that same column from the features.
+                label = None
+                self._label = None
+                self._label_from_file = True
+                self._label_matrix_cache = None
         elif _is_scipy_csr(data_obj):
             self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
         elif _is_scipy_csc(data_obj):
@@ -3928,6 +3937,7 @@ class Dataset:
             self.data,
             self._label,
             self._raw_label,
+            self._label_from_file,
             self.weight,
             self.group,
             self.position,
@@ -3968,6 +3978,7 @@ class Dataset:
                     self.data,
                     self._label,
                     self._raw_label,
+                    self._label_from_file,
                     self.weight,
                     self.group,
                     self.position,
@@ -4111,8 +4122,6 @@ class Dataset:
                 self.data = None
                 self._raw_label = None
             self.feature_name = self.get_feature_name()
-            if isinstance(self.data, (str, Path)):
-                self._file_label_column = str(_choose_param_value("label_column", self.params or {}, 0)["label_column"])
         return self
 
     def create_valid(
@@ -4251,7 +4260,10 @@ class Dataset:
 
     def _free_handle_to_rebuild(self) -> "Dataset":
         """Keep the native labels for reconstruction, including all targets and missing values."""
-        if self._handle is not None:
+        if self._handle is not None and self._label_from_file:
+            # Keep the first target readable until the file is loaded again.
+            self._label = self.get_field("label")
+        elif self._handle is not None:
             labels = self.get_field("label_matrix")
             if labels is not None:
                 # Restore infinities for native validation. Finite labels at the clamp limit are
@@ -4262,22 +4274,12 @@ class Dataset:
             self._raw_label = labels
         return self._free_handle()
 
-    def _check_file_label_column(self, params: Dict[str, Any]) -> None:
-        # A rebuild restores the saved labels. Exposing their source column as a feature would leak the target.
-        if self._file_label_column is not None:
-            requested = _choose_param_value("label_column", params, 0)["label_column"]
-            if str(requested) != self._file_label_column:
-                raise FalcataError("Cannot change label_column on a constructed file Dataset. Create a new Dataset.")
-
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
         if not params:
             return self
         params = _strip_strict_keys(deepcopy(params))
         if not params:
             return self
-
-        if self._file_label_column is not None and _ConfigAliases.get("label_column").intersection(params):
-            self._check_file_label_column(params)
 
         def update() -> None:
             if not self.params:
@@ -4310,9 +4312,10 @@ class Dataset:
 
     def _field_updated(self, field_name: str) -> None:
         self.version += 1
-        if field_name == "label":
+        if field_name.strip() in {"label", "target"}:
             self._label = None
             self._raw_label = None
+            self._label_from_file = False
 
     def set_field(
         self,
@@ -4654,6 +4657,7 @@ class Dataset:
         else:
             self.label = label
             self._raw_label = label
+            self._label_from_file = False
         return self
 
     def _field_length(self, field_name: str) -> int:
@@ -5015,7 +5019,10 @@ class Dataset:
             For a constructed ``Dataset``, this will only return a numpy array. For multi-target labels it holds the
             first target only: ``get_field("label_matrix")`` returns all of them, with NaN for missing labels.
         """
-        return self.label
+        label = self.label
+        if label is None and self._handle is None:
+            raise Exception("Cannot get label before construct Dataset")
+        return label
 
     def get_weight(self) -> Optional[_FALCATA_WeightType]:
         """Get the weight of the Dataset.
