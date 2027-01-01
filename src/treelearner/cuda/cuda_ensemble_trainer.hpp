@@ -533,6 +533,13 @@ class MultiGPUValidMeanBarrier {
     CUDAVector<score_t> batch_grads;
     CUDAVector<score_t> batch_hess;
     int gradient_batch = -1;
+    /*! \brief Records the batch of the coming iteration and tells whether the member's gradients are already its. */
+    bool ReuseBatchGradients() {
+      const int batch = trained_iters / config.trees_per_gradient;
+      const bool reuse = config.trees_per_gradient > 1 && gradient_batch == batch;
+      gradient_batch = batch;
+      return reuse;
+    }
     CUDAVector<data_size_t> dyn_bag_indices;
     data_size_t dyn_bag_cnt = 0;
     data_size_t dyn_first_active_row = 0;

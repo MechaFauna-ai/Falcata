@@ -412,12 +412,25 @@ def test_parameter_reset_and_new_training_data_inside_a_group(reset):
 
 
 @pytest.mark.skipif("cuda" not in DEVICES, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
-@pytest.mark.parametrize("objective", ["regression", "binary"])
-def test_batched_ensemble_member_is_the_standalone_model(objective):
+@pytest.mark.parametrize(
+    ("objective", "trees_per_gradient"), [("regression", 4), ("binary", 4), ("multiclass", 2), ("multiclass", 4)]
+)
+def test_batched_ensemble_member_is_the_standalone_model(objective, trees_per_gradient):
     X, y = _data()
+    extra = {}
     if objective == "binary":
         y = (y > 0).astype(np.float32)
-    params = _params("cuda", objective=objective, trees_per_gradient=4, learning_rate=0.5, quant_mode="stochastic")
+    elif objective == "multiclass":
+        y = np.digitize(y, np.quantile(y, [1 / 3, 2 / 3])).astype(np.float32)
+        extra = {"num_class": 3}
+    params = _params(
+        "cuda",
+        objective=objective,
+        trees_per_gradient=trees_per_gradient,
+        learning_rate=0.5,
+        quant_mode="stochastic",
+        **extra,
+    )
     dataset = flc.Dataset(X, label=y, params=dict(params))
     ensemble = flc.Ensemble(
         params=params,
