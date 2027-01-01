@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <istream>
@@ -25,6 +26,7 @@
 #include <shared_mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 namespace Falcata {
@@ -93,6 +95,20 @@ void SynchronizeCUDADevice(const char* file, const int line) {
 
 void SynchronizeCUDAStream(cudaStream_t cuda_stream, const char* file, const int line) {
   gpuAssert(cudaStreamSynchronize(cuda_stream), file, line);
+}
+
+namespace {
+
+void CUDART_CB PauseStream(void* microseconds) {
+  std::this_thread::sleep_for(std::chrono::microseconds(*static_cast<const int*>(microseconds)));
+}
+
+}  // namespace
+
+void MaybeStallCUDAStream(cudaStream_t cuda_stream, const int* microseconds) {
+  if (*microseconds > 0) {
+    CUDASUCCESS_OR_FATAL(cudaLaunchHostFunc(cuda_stream, &PauseStream, const_cast<int*>(microseconds)));
+  }
 }
 
 void SetCUDADevice(int gpu_device_id, const char* file, int line) {
