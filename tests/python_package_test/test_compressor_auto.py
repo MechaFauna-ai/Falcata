@@ -216,8 +216,8 @@ def test_cpu_cuda_routing_and_overrides() -> None:
     X_big = np.ascontiguousarray(X_base[rng.integers(0, len(X_base), size=60_000)], dtype=np.float32)
     X_small = X_big[:16]
 
-    # "optimal" routes by fixed cost constants, so which device wins does not depend on how fast the machine is now
-    opt = bst.compress("optimal", device="auto")
+    # "optimal" routes by fixed cost constants; with one thread, the switch-over point does not depend on the machine
+    opt = bst.compress("optimal", device="auto", target_threads=1)
     if opt.gpu_method == "none":
         pytest.skip("CUDA backend unavailable in this test environment")
 
@@ -225,37 +225,45 @@ def test_cpu_cuda_routing_and_overrides() -> None:
     assert opt.crossover_rows > 16
 
     # Small batch routes to compressed CPU
-    p_small = opt.predict(X_small)
+    p_small = opt.predict(X_small, num_threads=1)
     assert opt.last_device_ == "cpu"
     np.testing.assert_allclose(p_small, bst.predict(X_small, device="cpu"), rtol=1e-5, atol=1e-5)
 
     # Large batch routes to GPU
-    p_big = opt.predict(X_big)
+    p_big = opt.predict(X_big, num_threads=1)
     assert opt.last_device_ == "cuda"
     np.testing.assert_allclose(p_big, bst.predict(X_big, device="cpu"), rtol=1e-4, atol=1e-4)
 
     # Explicit overrides work regardless of batch size
-    p_force_cuda = opt.predict(X_small, device="cuda")
+    p_force_cuda = opt.predict(X_small, num_threads=1, device="cuda")
     assert opt.last_device_ == "cuda"
     np.testing.assert_allclose(p_force_cuda, p_small, rtol=1e-4, atol=1e-4)
 
-    p_force_cpu = opt.predict(X_big[:512], device="cpu")
+    # a batch that goes to the GPU by itself, so only the override can send it to the CPU
+    opt.predict(X_big[:512], num_threads=1)
+    assert opt.last_device_ == "cuda"
+    p_force_cpu = opt.predict(X_big[:512], num_threads=1, device="cpu")
     assert opt.last_device_ == "cpu"
     np.testing.assert_allclose(p_force_cpu, p_big[:512], rtol=1e-4, atol=1e-4)
 
     # "dynamic" measures its switch-over point, which moves with machine load: check routing on both sides of it
     dyn = bst.compress("dynamic", X_sample=X_big[:4096], device="auto")
+    assert dyn.gpu_method != "none"
     crossover = dyn.crossover_rows
     if crossover is None:  # the card never won the measurement
-        dyn.predict(X_big)
+        p_dyn = dyn.predict(X_big)
         assert dyn.last_device_ == "cpu"
+        np.testing.assert_allclose(p_dyn, p_big, rtol=1e-4, atol=1e-4)
         return
     X_cross = np.resize(X_big, (crossover, X_big.shape[1]))
-    dyn.predict(X_cross)
+    p_cross = dyn.predict(X_cross)
     assert dyn.last_device_ == "cuda"
+    n = min(crossover, 512)
+    np.testing.assert_allclose(p_cross[:n], p_big[:n], rtol=1e-4, atol=1e-4)
     if crossover > 1:
-        dyn.predict(X_cross[:-1])
+        p_below = dyn.predict(X_cross[:-1])
         assert dyn.last_device_ == "cpu"
+        np.testing.assert_allclose(p_below[: n - 1], p_big[: n - 1], rtol=1e-4, atol=1e-4)
 
 
 def test_save_load_orthogonal_lossless_persistence(tmp_path: Path) -> None:
