@@ -179,7 +179,9 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
     CheckTrainDataUnchanged();
     // before anything else reads the new Dataset or changes the Booster
     if (!train_data_->CheckAlign(*train_data)) {
-      Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
+      Log::Fatal(
+          "Cannot reset training data, since new training data has different bin mappers. "
+          "Build the new data with reference= set to the original training data.");
     }
     vector_leaf_cpu::CheckObliviousHessians(&config_, train_data->metadata());
     // build the new objective and metrics first and commit them only after GBDT accepted the data: GBDT
@@ -793,7 +795,9 @@ void Booster::AddValidData(const Dataset* valid_data) {
   CheckTrainDataUnchanged();
   // before anything reads the new Dataset
   if (!train_data_->CheckAlign(*valid_data)) {
-    Log::Fatal("Cannot add validation data, since it has different bin mappers with training data");
+    Log::Fatal(
+        "Cannot add validation data, since it has different bin mappers with training data. "
+        "Build it with reference= set to the training data.");
   }
   // register the validation set only after GBDT accepted it: a rejected one (other bin mappers, ...) used to stay
   // in valid_data_, so a later objective reset built metrics on it after the caller had freed the Dataset

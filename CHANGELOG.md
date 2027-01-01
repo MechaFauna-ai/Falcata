@@ -29,7 +29,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `Booster.update(train_set=...)` and `Booster.add_valid(...)` with data built without `reference=` could crash
   (a numeric column in one dataset and categorical in the other) or take data that uses other columns; both now refuse
   such data with "different bin mappers". On CPU, data it rightly takes whose columns have another most frequent bin could
-  overflow memory or silently train a different model.
+  overflow memory or silently train a different model. On the card, data built without `reference=` can be refused even
+  if its bins are the same, because the order of the feature groups depends on the number of rows. 1.4.0 took such data
+  on the card and trained a different model without a message.
+- Fixed: after `Booster.update(train_set=...)`, `tree_learner=data` and `tree_learner=voting` kept buffers and feature
+  metadata of the old data, which could overflow memory or train a wrong model.
 - Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
   `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
   The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or
