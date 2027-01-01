@@ -44,6 +44,7 @@ ALONE = {
     "test_clip_excess.py": "trains against wall-clock time limits of 0.6 to 2.5 s",
     "test_cuda_quant_renew_leaf.py": "compares quiet and GPU-loaded fits",
     "test_cuda_refit_leaf_counts.py": "compares quiet and GPU-loaded fits",
+    "test_cuda_quant_plan_parity.py": "20000-row classic-plan fits now and then differ while the card is shared (f-2088)",
     "test_device_memory.py": "reads this process's card memory",
     "test_gpu_guard_timeout.py": "wall-clock timeout of the card query",
     "test_hang_guard.py": "3 s per-test timeout",
@@ -88,6 +89,9 @@ class Record:
     def __init__(self, path, only=None):
         self.path = path
         self.only = only
+        self._file_by_nodeid = {}
+        self._started = {}
+        self._file_seconds = collections.defaultdict(float)
 
     def _write(self, **record):
         with open(self.path, "a") as out:
@@ -100,9 +104,18 @@ class Record:
     def pytest_collection_finish(self, session):
         self._write(rootdir=str(session.config.rootpath))
         for item in session.items:
-            self._write(collected=item.nodeid, file=str(item.path))
+            path = str(item.path)
+            self._file_by_nodeid[item.nodeid] = path
+            self._write(collected=item.nodeid, file=path)
+
+    def pytest_runtest_logstart(self, nodeid, location):
+        self._started[nodeid] = time.monotonic()
 
     def pytest_runtest_logfinish(self, nodeid, location):
+        started = self._started.pop(nodeid, None)
+        path = self._file_by_nodeid.get(nodeid)
+        if started is not None and path is not None:
+            self._file_seconds[path] += max(0.0, time.monotonic() - started)
         self._write(ran=nodeid)
 
     def pytest_runtest_logreport(self, report):
@@ -111,6 +124,10 @@ class Record:
             outcome = "xpassed" if report.passed else "xfailed"
         if outcome != "passed" or report.when == "call":
             self._write(test=report.nodeid, outcome=outcome)
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        for path, seconds in sorted(self._file_seconds.items()):
+            self._write(file_seconds=path, seconds=seconds)
 
 
 def run_pytest(record, only, args):
@@ -146,6 +163,32 @@ def missing_outcomes(records):
 
 def counted(worst):
     return ", ".join(f"{n} {o}" for o, n in sorted(collections.Counter(worst.values()).items()))
+
+
+def file_times(records, cwd):
+    """Per-file elapsed seconds rounded to at least 1 s, matching python_suite_times.json."""
+    totals = collections.defaultdict(float)
+    for r in records:
+        if "file_seconds" in r:
+            totals[_display_path(r["file_seconds"], cwd)] += float(r["seconds"])
+    return {path: max(1, round(seconds)) for path, seconds in sorted(totals.items())}
+
+
+def incomplete_files(file_by_nodeid, ran, again, rerun, missing_nodes, groups, cwd):
+    """Files whose timing is incomplete because a test, retry, or group did not finish cleanly."""
+    incomplete = set()
+    for nodeid, path in file_by_nodeid.items():
+        if ran[nodeid] != 1 or (nodeid in again and rerun[nodeid] != 1) or nodeid in missing_nodes:
+            incomplete.add(path)
+    for g in groups:
+        if not g.ended or g.process.returncode not in (0, 1, 5):
+            incomplete.update(g.files)
+            continue
+        records = read(g.record)
+        recorded = {_display_path(r["file_seconds"], cwd) for r in records if "file_seconds" in r}
+        ran_files = {file_by_nodeid[r["ran"]] for r in records if "ran" in r and r["ran"] in file_by_nodeid}
+        incomplete.update(path for path in (set(g.files) | ran_files) if path not in recorded)
+    return sorted(incomplete)
 
 
 def coverage_errors(collected, ran):
@@ -316,7 +359,8 @@ class Groups(list):
         self.stopping = True
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
-        end_sessions(self, timeout=STOP_SECONDS)
+        pending = [g for g in self if g.seconds is None or not g.ended]
+        end_sessions(pending, timeout=STOP_SECONDS)
         for g in self:
             g.show()
         sys.exit(128 + signum)
@@ -412,7 +456,9 @@ def main(argv):
     errors = coverage_errors(collected, ran)
     rerun = collections.Counter(r["ran"] for r in second if "ran" in r)
     errors += [f"skipped beside others and not run again exactly once: {t}" for t in sorted(again) if rerun[t] != 1]
-    errors += [e for g in groups for e in missing_outcomes(read(g.record))]
+    missing_list = [e for g in groups for e in missing_outcomes(read(g.record))]
+    missing_nodes = {e.removeprefix("finished without an outcome: ") for e in missing_list}
+    errors += missing_list
     # exit 5: a group of files whose tests are all skipped at import
     errors += [
         f"group {g.name} ended with exit {g.process.returncode}" for g in groups if g.process.returncode not in (0, 5)
@@ -429,6 +475,14 @@ def main(argv):
         + ", ".join(f"group {g.name} {g.seconds:.0f}s" for g in groups)
         + ")"
     )
+    measured = file_times(beside + retried, cwd)
+    incomplete = incomplete_files(file_by_nodeid, ran, again, rerun, missing_nodes, groups, cwd)
+    for path in incomplete:
+        measured.pop(path, None)
+    if measured:
+        print("file times json: " + json.dumps(measured, separators=(",", ":"), sort_keys=True))
+    if incomplete:
+        print("file times incomplete: " + json.dumps(incomplete, separators=(",", ":")))
     for test in sorted(t for t, o in worst.items() if o == "failed"):
         print(f"FAILED {test}")
     for error in errors:

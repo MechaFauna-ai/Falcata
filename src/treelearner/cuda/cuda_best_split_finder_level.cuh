@@ -296,7 +296,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernelInner(
       cat_random_search_, \
       missing_value_policy_, \
       static_cast<uint32_t>(missing_imputation_seed_)
-  if (FalcataFP32GainEnabled()) {
+  if (fp32_gain_enabled_) {
     FindBestSplitsDiscretizedForLevelKernel<USE_REG, float>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsDiscretizedForLevelKernel_ARGS);

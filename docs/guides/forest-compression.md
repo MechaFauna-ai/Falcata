@@ -1,6 +1,6 @@
 # Lossless Forest Compression
 
-Falcata 1.4.0 includes a unified C++ **lossless forest compression and inference optimization suite** (`falcata.compress`) that compiles any trained `Booster`, `DiverseEnsemble`, or fitted `FalcataModel` into faster runtime representations and smaller disk artifacts — without changing model predictions.
+Falcata includes a unified C++ **lossless forest compression and inference optimization suite** (`falcata.compress`) that compiles any trained `Booster`, `DiverseEnsemble`, or fitted `FalcataModel` into faster runtime representations and smaller disk artifacts — without changing model predictions.
 
 ---
 
@@ -55,6 +55,9 @@ All planning heuristics, empirical micro-benchmarking, parity checks, per-tree h
 
 `AutoCompressedModel.predict()` also accepts a per-call `device="auto"|"cpu"|"cuda"` override and supports contiguous 2-D GPU device arrays (`__cuda_array_interface__` from CuPy / PyTorch) as well as host NumPy arrays and pandas DataFrames. After any call, `cm.last_device_` reports `"cpu"` or `"cuda"`, and `cm.plan` exposes the full JSON execution plan.
 
+!!! note "Platform support (CUDA vs. Apple Silicon Metal)"
+    GPU compression backends (`native-cuda` and `compiler-fil`) and CPU↔GPU auto-routing in `AutoCompressedModel` are **CUDA-only**. On Apple Silicon Macs (`USE_METAL=ON`), all CPU compression backends (`v-quickscorer`, `quickscorer`, `rapidscorer`, `hybrid`, `lossless-encoding`, `add`, `born-again`, `compiler-c`, `compiler-llvm`) work natively; for Metal GPU inference, call `booster.predict(X, device="metal")` directly (see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)).
+
 !!! tip "Prefer `"dynamic"` over `"optimal"` when calibration data is available"
     Static `"optimal"` uses analytical heuristics that can occasionally pick a suboptimal backend on specific GPU/CPU ratios (for example `compiler-fil` on small-batch GPU). `"dynamic"` empirically measures candidates on your exact hardware and verifies parity against the native `Booster` within `parity_atol` before committing.
 
@@ -69,7 +72,7 @@ You can also target any specific algorithm directly via `falcata.compress(model,
 | `"rapidscorer"` | `"rs"` | `QuickScorerModel` | RapidScorer (Ye et al., KDD 2018): merged deduplicated thresholds and epitome bitmasks with the same L1/L2 tiling and bit-exact block-parallel engine. Usually slower than `v-quickscorer`, also with high threshold reuse. | `block_size=0` (`<= 0` = auto; `> 0` = explicit) |
 | `"lossless-encoding"` | `"lossless_encoding"`, `"entropy"`, `"painsky-rosset"` | `LosslessEncodedModel` | Painsky & Rosset (IEEE TPAMI 2019) bit-for-bit entropy coding (depth-conditioned range coding for topology/features + path-interval-narrowed threshold coding + dictionary or IEEE-754 byte-plane leaf coding). Decompresses to a bit-identical `Booster` via `.to_booster()`. | `use_interval_narrowing=True`, `use_depth_conditioning=True`, `cache_booster=True` |
 | `"add"` | `"algebraic-decision-diagram"`, `"add-lib"` | `AddModel` | Reduced Ordered Algebraic Decision Diagram (Gossen & Steffen, ADD-Lib): merges isomorphic subgraphs, eliminates infeasible same-feature paths, and optionally collapses early-decided binary signs. | `mode="exact"\|"sign"`, `var_order="frequency"\|"top_down"\|"index"`, `decision_threshold=0.0`, `leaf_precision=0.0`, `max_nodes=500_000`, `eliminate_infeasible=True` |
-| `"born-again"` | `"born_again"`, `"born-again-trees"` | `BornAgainModel` | Vidal & Schiffer (ICML 2020) dynamic programming with branch-and-bound pruning to compile an ensemble into a **single functionally identical decision tree** (`.to_booster()`, `.trees_to_dataframe()`, `.dump_model()`). Best for small/interpretable ensembles. | `mode=None\|"sign"\|"exact"`, `objective="depth_leaves"\|"leaves_depth"\|"heuristic"`, `decision_threshold=0.0`, `tolerance=1e-9`, `max_dp_states=500_000`, `max_leaves=1_000_000`, `time_limit_s=30.0`, `fallback_to_heuristic=True`, `post_prune=True` |
+| `"born-again"` | `"born_again"`, `"born-again-trees"` | `BornAgainModel` | Vidal & Schiffer (ICML 2020) dynamic programming with branch-and-bound pruning to compile an ensemble into a **single functionally identical decision tree** (`.to_booster()`, `.trees_to_dataframe()`, `.dump_model()`). Best for small/interpretable ensembles. If the tree reaches `max_leaves` it is no longer exact: Falcata warns and `stats.extra["lossless"]` is `False`. | `mode=None\|"sign"\|"exact"`, `objective="depth_leaves"\|"leaves_depth"\|"heuristic"`, `decision_threshold=0.0`, `tolerance=1e-9`, `max_dp_states=500_000`, `max_leaves=1_000_000`, `time_limit_s=30.0`, `fallback_to_heuristic=True`, `post_prune=True` |
 | `"compiler-fil"` | `"fil"`, `"cuml-fil"` | `CompiledFilGpuModel` | cuML FIL-style CUDA forest layout: BFS 16-byte nodes, shared-memory row cache, and warp-cooperative CUDA inference. Also exposes `benchmark_device_kernel_ms(X, repeats=30)` to measure pure device kernel latency. | *(none)* |
 | `"compiler-c"` | `"tl2cgen"`, `"treelite"` | `CompiledCModel` | Emits native C source (`FLC_CompilerEmitCSourceOwned`) and compiles an `-O2 -march=native -fopenmp` shared library via GCC/Clang. | `opt_level=2`, `compiler=None` |
 | `"compiler-llvm"` | `"lleaves"` | `CompiledLlvmModel` | Emits direct SSA LLVM IR (`FLC_CompilerEmitLlvmIrOwned`), compiles via Clang, and dispatches across OpenMP threads via `FLC_CompilerRunLlvmRangeParallel`. | `opt_level=2`, `clang_bin=None` |
@@ -81,7 +84,7 @@ You can also invoke the compiler backends via `flc.compress(booster, "compiler",
 
 ## Transparent Embedded `CatCTRPool`, `FeaturePool` & `ObliquePool` Support
 
-Boosters trained with embedded feature pools (via `Booster.set_cat_ctr_pool()`, `Booster.set_feature_pool()`, `Booster.set_oblique_pool()`, or `DiverseEnsemble.to_booster()`) work **directly on raw input matrices** across both the unified auto-compressors and direct C++/CUDA compressors:
+Boosters trained with embedded feature pools (via `Booster.set_cat_ctr_pool()`, `Booster.set_feature_pool()`, `Booster.set_oblique_pool()`, or `DiverseEnsemble.to_booster()`) work **directly on raw input matrices** with the unified auto-compressors, the QuickScorer family, `lossless-encoding` and CUDA `fil`. `add`, `compiler-c`, `compiler-llvm` and `compiler-tensor` see only the trees: they expect the columns after the pools were applied and refuse raw inputs with a column-count error.
 
 - **Shared C++ `EmbeddedFeatureTransform`**: `quickscorer`, `v-quickscorer`, `rapidscorer`, and CUDA `fil` (`CompiledFilGpuModel`) automatically copy any embedded `CatCTRPool`, `FeaturePool`, and/or `ObliquePool` from the source `Booster`, validate column widths, and transparently expand raw `float32` / `float64` inputs (OpenMP-parallel for batches `>= 256` rows) before forest evaluation. Pre-expanded augmented inputs are also accepted cleanly.
 - **Lossless persistence in `lossless-encoding` (`FENC`)**: `FLC_CompressLosslessEncodingOwned` preserves embedded `CatCTRPool` and `ObliquePool` definitions in a backward-compatible `POOL` trailer appended to the `FENC` payload (producing byte-identical output when no pools are attached). Calling `LosslessEncodedModel.from_bytes()` / `.load()` / `.to_booster()` restores both pools bit-identically.
@@ -91,7 +94,7 @@ Boosters trained with embedded feature pools (via `Booster.set_cat_ctr_pool()`, 
 # Booster with both CatCTRPool and ObliquePool embedded:
 bst = ens.to_booster()
 
-# Every direct compressor accepts raw X_test directly — no manual transform_features() needed:
+# These compressors accept raw X_test directly — no manual transform_features() needed:
 qs = flc.compress(bst, "v-quickscorer")
 enc = flc.compress(bst, "lossless-encoding")
 fil = flc.compress(bst, "fil")          # on CUDA builds

@@ -878,13 +878,17 @@ def _check_mode(params, train, X, y, weight, rounds, valid=None):
         else:
             dropped = [i for i in range(it) if not np.allclose(actual[i], expected[i], rtol=1e-3, atol=1e-6)]
             k, lr = len(dropped), LEARNING_RATE
-            score = init if it == 0 else np.zeros_like(init)
+            score = init if (it == 0 or 0 in dropped) else np.zeros_like(init)
             for i in range(it):
                 if i not in dropped:
                     score = score + expected[i]
             shrinkage = lr if k == 0 else lr / (k + (lr if params.get("xgboost_dart_mode") else 1.0))
+            scale = k / (k + (lr if params.get("xgboost_dart_mode") else 1.0))
             for i in dropped:
-                expected[i] = expected[i] * (k / (k + (lr if params.get("xgboost_dart_mode") else 1.0)))
+                if i == 0:
+                    expected[i] = init + (expected[i] - init) * scale
+                else:
+                    expected[i] = expected[i] * scale
             step = _step(objective, score, y, weight, leaves, params["lambda_l2"])
             if it == 0 and leaves.max() == 0:
                 step = np.zeros_like(step)
@@ -951,6 +955,9 @@ def test_dart_and_forests_equal_training_of_the_only_weighted_target(device, obj
         extra = {"num_leaves": 5, **MODES[mode], **bagging}
         vector = _train(_params(device, objective, target_weights=target_weights, **extra), X, masked)
         params = _params(device, single, 1, tree_mode="scalar", **extra)
+        if single == "binary" and mode == "rf":
+            # multi_label vector-leaf forests use 1-step Newton leaves, not single-target Breiman leaves
+            params["rf_breiman_leaves"] = False
         scalar = _train(params, X, Y[:, t], weight=(~np.isnan(masked[:, t])).astype(np.float32))
         np.testing.assert_allclose(
             vector.predict(X, raw_score=True)[:, t], scalar.predict(X, raw_score=True), rtol=1e-4, atol=1e-4

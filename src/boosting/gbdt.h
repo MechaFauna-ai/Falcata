@@ -352,12 +352,30 @@ class GBDT : public GBDTBase {
     models_ = std::vector<std::unique_ptr<Tree>>();
     const auto original_scales = std::move(forest_tree_scales_);
     forest_tree_scales_.clear();
+    const auto original_merged_members = std::move(merged_member_trees_);
     merged_member_trees_.clear();
+    const bool preserve_merged_forest_members =
+        original_merged_members.size() == original_models.size() &&
+        !original_merged_members.empty() &&
+        std::all_of(original_merged_members.begin(), original_merged_members.end(),
+                    [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
+    if (!boost_from_average_bias_.empty() &&
+        boost_from_average_iter_ >= 0 && boost_from_average_iter_ < total_iter) {
+      for (int i = 0; i < total_iter; ++i) {
+        if (indices[i] == boost_from_average_iter_) {
+          boost_from_average_iter_ = i;
+          break;
+        }
+      }
+    }
     for (int i = 0; i < total_iter; ++i) {
       for (int j = 0; j < num_tree_per_iteration_; ++j) {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
         if (original_scales.size() == original_models.size()) {
           forest_tree_scales_.push_back(original_scales[tree_idx]);
+        }
+        if (preserve_merged_forest_members) {
+          merged_member_trees_.push_back(original_merged_members[tree_idx]);
         }
         auto new_tree = std::unique_ptr<Tree>(new Tree(*(original_models[tree_idx].get())));
         models_.push_back(std::move(new_tree));
@@ -410,6 +428,13 @@ class GBDT : public GBDTBase {
   * \param gbdt_config Config for boosting
   */
   void ResetConfig(const Config* gbdt_config) override;
+
+  std::string ParametersAfterReset(const Config& config,
+                                   const std::unordered_map<std::string, std::string>& requested) const;
+  void CommitDetachedParameters(std::string stored) noexcept {
+    loaded_parameter_.swap(stored);
+    detached_reset_ = true;
+  }
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
@@ -536,6 +561,7 @@ class GBDT : public GBDTBase {
     param_types.emplace("oob_early_stopping_window", "int");  // the same, above 0
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
+    bool has_rf_breiman_leaves = false;
     std::stringstream str_buf;
     str_buf << "{";
     for (const auto& line : lines) {
@@ -556,6 +582,9 @@ class GBDT : public GBDTBase {
       if (param == "use_quantized_grad" && value_str == "0" &&
           loaded_parameter_.find("[quant_mode: ") == std::string::npos) {
         continue;
+      }
+      if (param == "rf_breiman_leaves") {
+        has_rf_breiman_leaves = true;
       }
       auto iter = param_types.find(param);
       if (iter == param_types.end()) {
@@ -597,6 +626,19 @@ class GBDT : public GBDTBase {
         }
         str_buf << "]";
       }
+    }
+    // A pre-1.4 / LightGBM binary RF model file has no [rf_breiman_leaves: ...] entry because it used
+    // 1-step Newton leaves. Expose rf_breiman_leaves: false so refit() / refit_many() preserve those
+    // leaves instead of auto-enabling Breiman leaves when re-parsing Booster.params.
+    if (!has_rf_breiman_leaves &&
+        (average_output_ || loaded_parameter_.find("[boosting: rf]") != std::string::npos)) {
+      if (first) {
+        first = false;
+        str_buf << "\"";
+      } else {
+        str_buf << ",\"";
+      }
+      str_buf << "rf_breiman_leaves\": false";
     }
     str_buf << "}";
     return str_buf.str();
@@ -1202,6 +1244,10 @@ class GBDT : public GBDTBase {
 
   bool IsAverageOutput() const override { return average_output_; }
 
+  bool IsForestModel() const override { return average_output_ || HasForestParameters(); }
+
+  bool UsesBreimanBinaryRF() const override { return HasBreimanForestParameters(); }
+
   void ConvertAveragedToSum() override;
 
   /*! \brief Objectives of the members of a strided merge, which drops them; kept in memory only, not saved */
@@ -1337,8 +1383,9 @@ class GBDT : public GBDTBase {
 
   /*!
   * \brief Apply active uint8_t row_mult multiplicities (and inactive-row fill) in-place to gradients and hessians.
+  * \param current_bag Also fill the rows outside the current bag. False for gradients that outlive it, as in a forest.
   */
-  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians);
+  void ApplyRowMultToGradients(score_t* gradients, score_t* hessians, bool current_bag = true);
 
   /*! \brief Inject calibrated SGLB Gaussian noise into gradient buffers (CPU or CUDA). */
   void ApplyLangevinNoise(score_t* gradients);
@@ -1596,8 +1643,9 @@ class GBDT : public GBDTBase {
   /*! \brief Whether this training's trees can be grown several at a time (CUDAForestTrainer): one CUDA device and the
    *  single-GPU learner, the device objective, bagging by round (or no row sampling), and nothing that couples a tree to
    *  the trees grown before it on the same learner or to a sampler's shared stream (CEGB, per-node draws from the shared
-   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched */
-  bool ForestGrowthUsable() const;
+   *  stream, compact prefill), no linear trees, forced splits or vector leaves. cuda_plan key forest_batched.
+   *  config: judged under this one instead of config_ (a reset that has not committed it yet) */
+  bool ForestGrowthUsable(const Config* config = nullptr) const;
 
   /*! \brief Put the train data's original per-column view back when a packed per-tree view is in force */
   void RestoreTrainOriginalColumnView() const;
@@ -1711,6 +1759,8 @@ class GBDT : public GBDTBase {
   const Dataset* train_data_;
   /*! \brief Config of gbdt */
   std::unique_ptr<Config> config_;
+  /*! \brief The configs of failed resets, kept for whatever may still point at one */
+  std::vector<std::unique_ptr<Config>> failed_reset_configs_;
   /*! \brief Tree learner, will use this class to learn trees */
   std::unique_ptr<TreeLearner> tree_learner_;
   /*! \brief Set by ShareHistogramStore, handed to the tree learner */
@@ -1763,6 +1813,18 @@ class GBDT : public GBDTBase {
   /*! \brief Mutex for exclusive models initialization */
   /*! \brief Checks and state resets before a refit from nrow x ncol leaf predictions */
   void PrepareRefit(size_t nrow, size_t ncol);
+
+  /*!
+  * \brief Refuses a refit of linear trees to an objective that renews leaf outputs. The model can hold linear trees
+  *        that linear_tree does not name (continued training). Every refit calls it before it changes anything.
+  */
+  void CheckRefitObjectiveFitsTrees() const;
+
+  /*!
+  * \brief Refuses a training data reset whose objective does not fit linear_tree. Every reset path calls it before
+  *        it changes anything.
+  */
+  void CheckResetObjectiveFitsTrees(const ObjectiveFunction* objective_function) const;
 
   /*!
   * \brief Refit all trees in boosting order
@@ -1834,8 +1896,10 @@ class GBDT : public GBDTBase {
   int num_iteration_for_pred_;
   /*! \brief Start iteration of used model */
   int start_iteration_for_pred_;
-  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate shrinks tree deviations, not the intercept. */
+  /*! \brief Saved per-output boost_from_average bias so model_shrink_rate and DART dropout scale tree deviations, not the intercept. */
   std::vector<double> boost_from_average_bias_;
+  /*! \brief Iteration index currently carrying boost_from_average_bias_ (updated by ShuffleModels). */
+  int boost_from_average_iter_ = 0;
   /*! \brief Initial baseline variance V_0 for PGBM leaf variance propagation (0.0 when disabled or link-transformed). */
   double pgbm_init_var_ = 0.0;
   /*! \brief Default PGBM tree_correlation persisted across save/load and reset_parameter. */
@@ -1952,6 +2016,42 @@ class GBDT : public GBDTBase {
    */
   std::vector<double> KeptMeansOfLaterTrees(const std::vector<uint8_t>& rebuild_first_tree, int begin_iteration,
                                             int end_iteration, bool of_member) const;
+  /*!
+   * \brief How refit rebuilds the first tree of an output: 0 as any other tree; 1 the tree holds the starting score and
+   *        has unit shrinkage (Tree::AddBias), so its step needs the learning rate; 2 it holds the starting score times a
+   *        weight and keeps its shrinkage; kConstantFirstTree the tree has no split and training, which did not start from the
+   *        average, set it to the average after the gradients of the round
+   *
+   * \param tree_id Output of the tree
+   * \param averages Whether training started from the label average
+   * \param has_init_score Whether the refit starts from given scores instead, or from an offset
+   * \param init_score Set to the score that the refit starts from
+   */
+  uint8_t FirstTreeRebuild(const Tree& first_tree, int tree_id, bool averages, bool has_init_score,
+                           bool is_dart, double* init_score, double first_tree_lr = -1.0) const;
+  static constexpr uint8_t kConstantFirstTree = 3;
+  static constexpr uint8_t kRebuildKeepShrinkage = 4;
+
+  /*! \brief Renew refitted leaf values for objectives with IsRenewTreeOutput() (e.g. quantile, mape, regression_l1)
+   *         and blend with old_tree according to decay and old_tree->shrinkage(). */
+  void RenewRefitTreeOutputs(const Tree* old_tree, Tree* new_tree, int tree_id, double decay,
+                             const double* score_ptr,
+                             std::function<double(const label_t*, int)> residual_getter,
+                             bool allow_single_leaf = false,
+                             const uint8_t* host_row_mult = nullptr,
+                             const uint8_t* cuda_row_mult = nullptr) const;
+
+  /*! \brief Learning rate of the first iteration. shrinkage_rate_ of DART is that of its last one, which dropped trees */
+  double FirstTreeLearningRate() const {
+    return config_->boosting == std::string("dart")
+               ? BatchedShrinkage(config_->learning_rate, config_->trees_per_gradient) : TreeShrinkage();
+  }
+
+  /*! \brief Finish the refit of such a first tree: the learner blended decay * old + (1 - decay) * step, training built
+   *         init_score + shrinkage * step */
+  static void RebuildFirstRefitTree(const Tree& old_tree, Tree* new_tree, double init_score, double decay,
+                                    double shrinkage);
+
   /*! \brief What to add to the scores of its output together with the refitted tree model_index */
   double KeptMeanChange(const std::vector<double>& kept_means, int model_index, bool is_first_iteration) const;
   /*! \brief Called before the trees are refitted, once the arguments are checked. */
@@ -1975,6 +2075,12 @@ class GBDT : public GBDTBase {
   double ComputeAutomaticInitialScore(int class_id) const;
   virtual double ConstantClassScore(int class_id) const { return ComputeAutomaticInitialScore(class_id); }
   virtual void InvalidateConstClassCache() {}
+  /*! \brief ResetConfig: growth slots that a subclass owns take the new config. The config they hold is still alive
+   *  (their learners read it to tell what changed) */
+  virtual void ResetOwnGrowthSlots(const Config* /*config*/) {}
+  /*! \brief A ResetConfig failed after the learners began to take the new config. restored: all of them took the kept
+   *  one back */
+  virtual void OnFailedReset(bool /*restored*/) {}
   static uint64_t NextRowMultVersion();
   void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
   uint64_t row_mult_version_ = 0;
@@ -2035,6 +2141,8 @@ class GBDT : public GBDTBase {
   };
   /*! \brief One entry per tree if the model is a sum of merged random forests and nothing else. Refit needs them. */
   std::vector<ForestTreeScale> forest_tree_scales_;
+  /*! \brief Explicitly records that a merged forest has unrecoverable tree scales (blocks uniform 1/N inference on load). */
+  bool forest_scales_unknown_ = false;
   bool HasForestTreeScales() const {
     return !average_output_ && !forest_tree_scales_.empty() && forest_tree_scales_.size() == models_.size();
   }
@@ -2047,6 +2155,7 @@ class GBDT : public GBDTBase {
   void CopyForestStateFrom(const GBDT& other) {
     average_output_ = other.average_output_;
     forest_tree_scales_ = other.forest_tree_scales_;
+    forest_scales_unknown_ = other.forest_scales_unknown_;
   }
   std::string ForestTreeScalesToString(int start_model, int end_model) const;
   void ParseForestTreeScales(const std::string& text);
@@ -2054,8 +2163,10 @@ class GBDT : public GBDTBase {
   void CheckLoadedForestTreeScales();
   bool HasForestParameters() const { return FormatLoadedParameter().find("[boosting: rf]") != std::string::npos; }
   bool HasDartParameters() const { return FormatLoadedParameter().find("[boosting: dart]") != std::string::npos; }
+  // A runtime config installed by a detached reset does not describe how the trees were trained.
+  bool HasModelConfig() const { return config_ != nullptr && !detached_reset_; }
   bool HasBoostFromAverage() const {
-    if (config_ != nullptr) {
+    if (HasModelConfig()) {
       return config_->boost_from_average;
     }
     return FormatLoadedParameter().find("[boost_from_average: 0]") == std::string::npos;
@@ -2119,6 +2230,7 @@ class GBDT : public GBDTBase {
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;
+  bool detached_reset_ = false;
   std::vector<std::string> strided_member_objectives_;
   /*! \brief loaded from FALB without the structural-stats section */
   bool falb_without_stats_ = false;

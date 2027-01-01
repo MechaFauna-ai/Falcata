@@ -31,6 +31,18 @@ using Falcata::Booster;
 using Falcata::FLC_APIHandleException;
 using Falcata::Log;
 
+namespace {
+
+// A hybrid ensemble (DiverseEnsemble with linear or neural members) is no GBDT: the compressors only know trees.
+void CheckOnlyTrees(const Falcata::GBDT* gbdt) {
+  if (gbdt == nullptr) {
+    Log::Fatal("This model combines trees with linear or neural members. Only models made of trees can be compressed; "
+               "predict with the booster itself.");
+  }
+}
+
+}  // namespace
+
 int FLC_BoosterInspectStructure(BoosterHandle handle,
                                 int64_t* out_summary,
                                 int32_t* out_per_tree_leaves,
@@ -40,7 +52,7 @@ int FLC_BoosterInspectStructure(BoosterHandle handle,
   CHECK_NOTNULL(out_summary);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::InspectBoosterStructure(
       *gbdt, out_summary, out_per_tree_leaves, max_trees);
   API_END();
@@ -57,7 +69,7 @@ int FLC_BoosterExtractTreeSubset(BoosterHandle handle,
   CHECK_NOTNULL(out_booster);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   std::unique_ptr<Falcata::GBDT> subset = Falcata::Compressor::ExtractTreeSubset(
       *gbdt, tree_indices, num_indices, average_output != 0);
   auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(subset)));
@@ -77,7 +89,7 @@ int FLC_BoosterConvertRawScores(BoosterHandle handle,
   CHECK_NOTNULL(out_scores);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::ConvertRawScores(
       *gbdt, raw_scores, nrow, num_iteration, num_threads, out_scores);
   API_END();
@@ -101,7 +113,7 @@ int FLC_CompressBornAgain(BoosterHandle handle,
   CHECK_NOTNULL(out_booster);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::BornAgainConfig cfg;
   cfg.mode = (mode == 1)
                  ? Falcata::Compressor::BornAgainMode::kExact
@@ -163,7 +175,7 @@ int FLC_CompressAdd(BoosterHandle handle,
   CHECK_NOTNULL(out_add);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::AddConfig cfg;
   cfg.mode = (mode == 1)
                  ? Falcata::Compressor::AddMode::kSign
@@ -281,7 +293,7 @@ int FLC_CompressQuickScorer(BoosterHandle handle,
   CHECK_NOTNULL(out_qs);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::QuickScorerConfig cfg;
   if (variant == 0) {
     cfg.variant = Falcata::Compressor::QuickScorerVariant::kQuickScorer;
@@ -361,7 +373,7 @@ int FLC_CompilerEmitCSourceOwned(BoosterHandle handle,
   CHECK_NOTNULL(out_buf);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::CodegenStats st;
   std::string src = Falcata::Compressor::EmitTreeliteCSource(*gbdt, &st);
   std::unique_ptr<char[]> owned(new char[src.size()]);
@@ -395,7 +407,7 @@ int FLC_CompilerEmitLlvmIrOwned(BoosterHandle handle,
   CHECK_NOTNULL(out_buf);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::CodegenStats st;
   std::string ir = Falcata::Compressor::EmitLleavesLlvmIr(*gbdt, &st);
   std::unique_ptr<char[]> owned(new char[ir.size()]);
@@ -444,7 +456,7 @@ int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
   CHECK_NOTNULL(out_buf);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   auto hb = Falcata::Compressor::ExtractHummingbirdGemm(*gbdt, max_leaves_per_block);
 
   std::string buf;
@@ -515,7 +527,7 @@ int FLC_CompileTensorModel(BoosterHandle handle,
   CHECK_NOTNULL(out_model);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::TensorStats st;
   auto model = Falcata::Compressor::CompileTensorModel(*gbdt, max_leaves_per_block, batch_size, &st);
   *out_model = model.release();
@@ -602,7 +614,7 @@ int FLC_CompileNativeModel(BoosterHandle handle,
   }
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::NativeCompileStats st;
   const auto kind = (backend_kind == 0) ? Falcata::Compressor::NativeCompilerKind::kC
                                         : Falcata::Compressor::NativeCompilerKind::kLlvm;
@@ -661,7 +673,7 @@ int FLC_CompileFilGpu(BoosterHandle handle,
   CHECK_NOTNULL(out_fil);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::FilStats st;
   auto model = Falcata::Compressor::CompileFilGpu(*gbdt, &st);
   *out_fil = model.release();
@@ -728,7 +740,7 @@ int FLC_CompressLosslessEncodingOwned(BoosterHandle handle,
   CHECK_NOTNULL(out_buf);
   const Falcata::Booster* ref = reinterpret_cast<const Falcata::Booster*>(handle);
   const Falcata::GBDT* gbdt = dynamic_cast<const Falcata::GBDT*>(ref->GetBoosting());
-  CHECK_NOTNULL(gbdt);
+  CheckOnlyTrees(gbdt);
   Falcata::Compressor::LosslessEncodingConfig cfg;
   cfg.use_interval_narrowing = (use_interval_narrowing != 0);
   cfg.use_depth_conditioning = (use_depth_conditioning != 0);

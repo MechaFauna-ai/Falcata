@@ -1159,3 +1159,103 @@ def test_oblivious_cuda_quantized_batched_cv_and_diverse_ensemble():
     probs = ens.predict(X)
     assert probs.shape == (n,)
     assert np.all(np.isfinite(probs))
+
+
+def _best_oblivious_root_split(X, grad, hess, min_data):
+    """Gain and exact child row counts of the best root split over the midpoints of integer-valued columns."""
+    best = (0.0, None, None)
+    sum_g, sum_h = grad.sum(), hess.sum()
+    for col in range(X.shape[1]):
+        for thr in np.unique(X[:, col])[:-1] + 0.5:
+            left = X[:, col] <= thr
+            if min(left.sum(), (~left).sum()) < min_data:
+                continue
+            lg, lh = grad[left].sum(), hess[left].sum()
+            gain = lg**2 / lh + (sum_g - lg) ** 2 / (sum_h - lh) - sum_g**2 / sum_h
+            if gain > best[0] + 1e-9:
+                best = (gain, col, thr)
+    return best
+
+
+@pytest.mark.parametrize("min_data", [1, 30, 200, 450])
+@pytest.mark.parametrize("seed", range(4))
+def test_oblivious_cpu_weighted_root_split_matches_brute_force(min_data, seed):
+    # With row weights the search rules features out by a gain bound before it counts their rows. The bound must
+    # not drop the best split that min_data_in_leaf allows, and must not accept one it forbids: the heavy rows
+    # make the best splits of several columns illegal although their Hessian sums are large.
+    rng = np.random.default_rng(seed)
+    n = 1000
+    X = np.column_stack(
+        [
+            rng.integers(0, 12, n),
+            rng.integers(0, 3, n),
+            rng.geometric(0.4, n),
+            rng.random(n) < 0.02,
+            rng.random(n) < 0.3,
+        ]
+    ).astype(np.float64)
+    weight = np.exp(rng.normal(scale=2.0, size=n)).astype(np.float32)
+    y = 3.0 * X[:, 3] + (X[:, 2] > 4) + 0.3 * X[:, 4] + 0.05 * X[:, 0] + rng.normal(scale=0.5, size=n)
+    y = (y - np.average(y, weights=weight)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "tree_growth": "oblivious",
+        "max_depth": 1,
+        "min_data_in_leaf": min_data,
+        "min_sum_hessian_in_leaf": 0.0,
+        "min_data_in_bin": 1,
+        "boost_from_average": False,
+        "learning_rate": 1.0,
+        "num_threads": 2,
+        "verbose": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y, weight=weight), num_boost_round=1)
+    root = bst.dump_model()["tree_info"][0]["tree_structure"]
+    w = weight.astype(np.float64)
+    gain, col, thr = _best_oblivious_root_split(X, -y.astype(np.float64) * w, w, min_data)
+    if col is None:
+        assert "split_feature" not in root
+        return
+    assert root["split_feature"] == col
+    np.testing.assert_array_equal(X[:, col] <= root["threshold"], X[:, col] <= thr)
+    np.testing.assert_allclose(root["split_gain"], gain, rtol=1e-4)
+
+
+@pytest.mark.parametrize("min_data", [0, 20, 400])
+def test_oblivious_cpu_varying_hessian_same_model_for_any_thread_count(min_data):
+    # The features are searched in an order that depends on the threads; the model must not.
+    rng = np.random.default_rng(11)
+    n = 3000
+    one_hot = np.eye(20)[rng.integers(0, 20, n)]
+    cats = rng.integers(0, 25, size=(n, 2)).astype(np.float64)
+    dense = rng.normal(size=(n, 4))
+    dense[rng.random((n, 4)) < 0.1] = np.nan
+    X = np.column_stack([dense, dense[:, 0], one_hot, cats])  # a repeated column makes exact gain ties
+    logit = np.nan_to_num(dense[:, 0]) + one_hot[:, :5].sum(axis=1) - 0.1 * (cats[:, 0] % 7)
+    y = (rng.random(n) < 1.0 / (1.0 + np.exp(-logit))).astype(np.float32)
+    models = []
+    for num_threads in (1, 4):
+        params = {
+            "objective": "binary",
+            "device_type": "cpu",
+            "tree_growth": "oblivious",
+            "max_depth": 6,
+            "min_data_in_leaf": min_data,
+            "deterministic": True,
+            "force_col_wise": True,
+            "num_threads": num_threads,
+            "verbose": -1,
+        }
+        data = flc.Dataset(X, label=y, categorical_feature=[25, 26])
+        bst = flc.train(params, data, num_boost_round=8)
+        models.append(bst.model_to_string().split("\nparameters:")[0])
+        for info in bst.dump_model()["tree_info"]:
+            nodes = [info["tree_structure"]]
+            while nodes:
+                node = nodes.pop()
+                if "leaf_value" in node:
+                    assert node.get("leaf_count", n) == 0 or node.get("leaf_count", n) >= min_data
+                else:
+                    nodes += [node["left_child"], node["right_child"]]
+    assert models[0] == models[1]

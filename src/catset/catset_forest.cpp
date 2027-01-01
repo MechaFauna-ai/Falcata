@@ -264,7 +264,7 @@ void FitCatSetForestCPU(const float* num_data,
   const int32_t n_out = (cfg.objective == static_cast<int32_t>(CatSetObjective::kMulticlass))
                             ? cfg.num_class
                             : 1;
-  const int32_t n_threads = (cfg.num_threads > 0) ? cfg.num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = OMP_RESOLVE_THREADS(cfg.num_threads);
   (void)n_threads;
 
   std::vector<CatSetColumnView> dedup_views(static_cast<size_t>(num_set));
@@ -854,7 +854,7 @@ void PredictCatSetForest(const CatSetForestModel& model,
   const int32_t n_out = (model.config.objective == static_cast<int32_t>(CatSetObjective::kMulticlass))
                             ? model.config.num_class
                             : 1;
-  const int32_t n_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int32_t n_threads = OMP_RESOLVE_THREADS(num_threads);
   (void)n_threads;
 
   {

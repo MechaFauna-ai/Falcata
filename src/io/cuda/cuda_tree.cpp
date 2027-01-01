@@ -211,6 +211,7 @@ int CUDATree::Split(const int leaf_index,
            const MissingType missing_type,
            const CUDASplitInfo* cuda_split_info) {
   EnsureRootInitializedOnDevice();
+  MaybeStallCUDAStream(cuda_stream_, &FalcataDebug().treestall_us);  // FALCATA_DEBUG=treestall=N
   LaunchSplitKernel(leaf_index, real_feature_index, real_threshold, missing_type, cuda_split_info);
   RecordBranchFeatures(leaf_index, num_leaves_, real_feature_index);
   // mirror CPU Tree::Split: keep host-side leaf_depth_ in sync so leaf_depth(idx)
@@ -388,6 +389,7 @@ int CUDATree::SplitCategorical(const int leaf_index,
   // partial level, never through the leaf-wise tail. The device tree's only tail is the root tail, after no split.
   CHECK(!cat_record_on_device_);
   EnsureRootInitializedOnDevice();
+  MaybeStallCUDAStream(cuda_stream_, &FalcataDebug().treestall_us);  // FALCATA_DEBUG=treestall=N
   LaunchSplitCategoricalKernel(leaf_index, real_feature_index,
     missing_type, cuda_split_info,
     cuda_bitset_len, cuda_bitset_inner_len);

@@ -904,7 +904,8 @@ inline void split_find_local_imputation_body(
   const dd max_out = {ld.max_out_hi, ld.max_out_lo};
   const dd obs_h = {sh_obs_h_hi, sh_obs_h_lo};
   const dd imp_bin = {sh_imp_hi, sh_imp_lo};
-  const dd cnt_factor = dd_div(dd_make((float)ld.num_data), tot_h);
+  const dd cnt_denom = dd_gt(tot_h_raw, kEps) ? tot_h_raw : tot_h;
+  const dd cnt_factor = dd_div(dd_make((float)ld.num_data), cnt_denom);
   const dd par_out_eval = dd_leaf_output(tot_g, tot_h, p.lambda_l1, p.lambda_l2,
                                          p.max_delta_step, p.path_smooth, ld.num_data, parent_out);
   const dd par_gain = dd_leaf_gain_given_output(tot_g, tot_h, p.lambda_l1, p.lambda_l2, par_out_eval);
@@ -935,13 +936,16 @@ inline void split_find_local_imputation_body(
     long lh_i = (has_missing && go_left) ? (obs_lh_i + sh_mh) : obs_lh_i;
 
     dd lg = dd_mul(dd_from_long(lg_i), inv_sg);
-    dd lh = dd_add(dd_mul(dd_from_long(lh_i), inv_sh), kEps);
+    dd lh_raw = dd_mul(dd_from_long(lh_i), inv_sh);
+    dd lh = dd_add(lh_raw, kEps);
     dd rg = dd_sub(tot_g, lg);
     dd rh = dd_sub(tot_h, lh);
 
-    dd lc_f = dd_mul(lh, cnt_factor);
-    int lc_int = (lc_f.hi >= 0.0f) ? (int)(lc_f.hi + lc_f.lo + 0.5f) : 0;
-    uint lc = (lc_int < 0) ? 0u : ((uint)lc_int > ld.num_data ? ld.num_data : (uint)lc_int);
+    dd lc_f = dd_mul(lh_raw, cnt_factor);
+    long lc_hi = (lc_f.hi > 0.0f || (lc_f.hi + lc_f.lo) > 0.0f) ? (long)lc_f.hi : 0L;
+    float lc_rem = (lc_f.hi - (float)lc_hi) + lc_f.lo;
+    long lc_long = (lc_f.hi > 0.0f || (lc_f.hi + lc_f.lo) > 0.0f) ? (lc_hi + (long)floor(lc_rem + 0.5f)) : 0L;
+    uint lc = (lc_long < 0L) ? 0u : ((ulong)lc_long > (ulong)ld.num_data ? ld.num_data : (uint)lc_long);
     uint rc = ld.num_data - lc;
     if (lc < p.min_data_in_leaf || rc < p.min_data_in_leaf ||
         dd_gt(min_hess_dd, lh) || dd_gt(min_hess_dd, rh)) {
@@ -2358,6 +2362,7 @@ struct MetalAdvancedModes::Impl {
   // Linear-tree state
   bool linear_initialized = false;
   std::vector<int8_t> linear_contains_nan;
+  std::vector<double> linear_feature_scales;
   bool linear_any_nan = false;
 
   void EnsurePipelines() {
@@ -2399,6 +2404,7 @@ void MetalAdvancedModes::ResetDataset() {
   impl_->ob_inner_to_col.clear();
   impl_->linear_initialized = false;
   impl_->linear_contains_nan.clear();
+  impl_->linear_feature_scales.clear();
   impl_->linear_any_nan = false;
 }
 
@@ -2430,19 +2436,23 @@ void MetalAdvancedModes::InitLinearTree(const Dataset* train_data) {
       break;
     }
   }
+  LinearLeafSolver::ComputeFeatureRobustScales(train_data, &impl_->linear_feature_scales);
   impl_->linear_initialized = true;
 }
 
 void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
                                          const Dataset* train_data,
                                          const Config* config,
-                                         bool is_refit,
+                                         const Tree* old_tree,
                                          const score_t* gradients,
                                          const score_t* hessians,
                                          bool is_first_tree,
                                          const data_size_t* indices,
                                          const std::vector<data_size_t>& leaf_begin,
-                                         const std::vector<data_size_t>& leaf_count) const {
+                                         const std::vector<data_size_t>& leaf_count,
+                                         bool is_constant_hessian,
+                                         bool ignore_auto_max_delta_step) const {
+  const bool is_refit = old_tree != nullptr;
   if (!impl_->linear_initialized) {
     const_cast<MetalAdvancedModes*>(this)->InitLinearTree(train_data);
   }
@@ -2501,87 +2511,142 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
 
   // Leaf-level parallel normal equation accumulation directly over contiguous leaf index slices:
   // each leaf sums its rows in exact index order (100% thread-count-independent & deterministic!).
-  OMP_INIT_EX();
-  #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_leaves > 1 && nthreads > 1)
-  for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
-    OMP_LOOP_EX_BEGIN();
-    const int num_feat = static_cast<int>(leaf_features[static_cast<size_t>(leaf_num)].size());
-    const data_size_t cnt = leaf_count[static_cast<size_t>(leaf_num)];
-    const data_size_t* leaf_rows = indices + leaf_begin[static_cast<size_t>(leaf_num)];
-    const float* const* feat_ptrs = leaf_raw_ptrs[static_cast<size_t>(leaf_num)].data();
+  std::vector<std::vector<double>> leaf_xtg(static_cast<size_t>(num_leaves));
+  std::vector<std::vector<double>> leaf_xthx(static_cast<size_t>(num_leaves));
+  std::vector<int> leaf_nonzero(static_cast<size_t>(num_leaves), 0);
 
-    const size_t dim = static_cast<size_t>(num_feat) + 1;
-    const size_t xthx_size = dim * (dim + 1) / 2;
-    std::vector<double> xtg(dim, 0.0);
-    std::vector<double> xthx(xthx_size, 0.0);
-    std::vector<double> curr_row(dim, 0.0);
-    int total_nonzero = has_nan ? 0 : static_cast<int>(cnt);
+  {
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_leaves > 1 && nthreads > 1)
+    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+      OMP_LOOP_EX_BEGIN();
+      const int num_feat = static_cast<int>(leaf_features[static_cast<size_t>(leaf_num)].size());
+      const data_size_t cnt = leaf_count[static_cast<size_t>(leaf_num)];
+      const data_size_t* leaf_rows = indices + leaf_begin[static_cast<size_t>(leaf_num)];
+      const float* const* feat_ptrs = leaf_raw_ptrs[static_cast<size_t>(leaf_num)].data();
 
-    auto run_loop = [&](auto has_nan_tag) {
-      constexpr bool kNan = decltype(has_nan_tag)::value;
-      for (data_size_t j = 0; j < cnt; ++j) {
-        const data_size_t r = leaf_rows[j];
-        const double g_d = static_cast<double>(static_cast<float>(gradients[r]));
-        const double h_d = (hessians != nullptr) ? static_cast<double>(static_cast<float>(hessians[r])) : 1.0;
-        switch (num_feat) {
-          case 0: AccumulateLinearRowFixed<0, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 1: AccumulateLinearRowFixed<1, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 2: AccumulateLinearRowFixed<2, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 3: AccumulateLinearRowFixed<3, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 4: AccumulateLinearRowFixed<4, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 5: AccumulateLinearRowFixed<5, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 6: AccumulateLinearRowFixed<6, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 7: AccumulateLinearRowFixed<7, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 8: AccumulateLinearRowFixed<8, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 9: AccumulateLinearRowFixed<9, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          case 10: AccumulateLinearRowFixed<10, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
-          default: break;
-        }
-        if constexpr (kNan) {
-          bool ok = true;
-          for (int f = 0; f < num_feat; ++f) {
-            const float val = feat_ptrs[f][r];
-            if (!std::isfinite(val)) {
-              ok = false;
-              break;
+      const size_t dim = static_cast<size_t>(num_feat) + 1;
+      const size_t xthx_size = dim * (dim + 1) / 2;
+      auto& xtg = leaf_xtg[static_cast<size_t>(leaf_num)];
+      auto& xthx = leaf_xthx[static_cast<size_t>(leaf_num)];
+      xtg.assign(dim, 0.0);
+      xthx.assign(xthx_size, 0.0);
+      std::vector<double> curr_row(dim, 0.0);
+      int total_nonzero = has_nan ? 0 : static_cast<int>(cnt);
+
+      auto run_loop = [&](auto has_nan_tag) {
+        constexpr bool kNan = decltype(has_nan_tag)::value;
+        for (data_size_t j = 0; j < cnt; ++j) {
+          const data_size_t r = leaf_rows[j];
+          const double g_d = static_cast<double>(static_cast<float>(gradients[r]));
+          const double h_d = (hessians != nullptr) ? static_cast<double>(static_cast<float>(hessians[r])) : 1.0;
+          switch (num_feat) {
+            case 0: AccumulateLinearRowFixed<0, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 1: AccumulateLinearRowFixed<1, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 2: AccumulateLinearRowFixed<2, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 3: AccumulateLinearRowFixed<3, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 4: AccumulateLinearRowFixed<4, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 5: AccumulateLinearRowFixed<5, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 6: AccumulateLinearRowFixed<6, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 7: AccumulateLinearRowFixed<7, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 8: AccumulateLinearRowFixed<8, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 9: AccumulateLinearRowFixed<9, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            case 10: AccumulateLinearRowFixed<10, kNan>(r, feat_ptrs, g_d, h_d, xtg.data(), xthx.data(), &total_nonzero); continue;
+            default: break;
+          }
+          if constexpr (kNan) {
+            bool ok = true;
+            for (int f = 0; f < num_feat; ++f) {
+              const float val = feat_ptrs[f][r];
+              if (!std::isfinite(val)) {
+                ok = false;
+                break;
+              }
+              curr_row[static_cast<size_t>(f)] = static_cast<double>(val);
             }
-            curr_row[static_cast<size_t>(f)] = static_cast<double>(val);
+            if (!ok) continue;
+            if (num_feat > 0) ++total_nonzero;
+          } else {
+            for (int f = 0; f < num_feat; ++f) {
+              curr_row[static_cast<size_t>(f)] = static_cast<double>(feat_ptrs[f][r]);
+            }
           }
-          if (!ok) continue;
-          if (num_feat > 0) ++total_nonzero;
-        } else {
-          for (int f = 0; f < num_feat; ++f) {
-            curr_row[static_cast<size_t>(f)] = static_cast<double>(feat_ptrs[f][r]);
-          }
+          curr_row[static_cast<size_t>(num_feat)] = 1.0;
+          AccumulateLinearRowDynamic(num_feat + 1, g_d, h_d, curr_row.data(), xtg.data(), xthx.data());
         }
-        curr_row[static_cast<size_t>(num_feat)] = 1.0;
-        AccumulateLinearRowDynamic(num_feat + 1, g_d, h_d, curr_row.data(), xtg.data(), xthx.data());
-      }
-    };
+      };
 
-    if (has_nan) {
-      run_loop(std::true_type{});
-    } else {
-      run_loop(std::false_type{});
-    }
-
-    if (total_nonzero < num_feat + 1) {
-      if (is_refit) {
-        LinearLeafSolver::StoreRefitConstant(
-            tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)], train_data, decay_rate, shrinkage);
+      if (has_nan) {
+        run_loop(std::true_type{});
       } else {
-        tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
+        run_loop(std::false_type{});
       }
-    } else {
-      LinearLeafSolver::SolveAndStore(
-          tree, leaf_num, num_feat, xthx.data(), xtg.data(),
-          leaf_features[static_cast<size_t>(leaf_num)], train_data, linear_lambda,
-          is_refit, decay_rate, shrinkage,
-          is_refit ? leaf_old_coeff_idx[static_cast<size_t>(leaf_num)] : empty_old_idx);
+      leaf_nonzero[static_cast<size_t>(leaf_num)] = total_nonzero;
+      OMP_LOOP_EX_END();
     }
-    OMP_LOOP_EX_END();
+    OMP_THROW_EX();
   }
-  OMP_THROW_EX();
+
+  std::vector<double> leaf_h_vec(static_cast<size_t>(num_leaves), 0.0);
+  for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+    leaf_h_vec[static_cast<size_t>(leaf_num)] = leaf_xthx[static_cast<size_t>(leaf_num)].back();
+  }
+  const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
+      num_leaves, leaf_h_vec.data(), leaf_nonzero.data());
+
+  const bool use_hessian_prior =
+      !is_constant_hessian && !LinearLeafSolver::IsFixedHessianObjective(config->objective);
+  const double effective_max_delta_step =
+      LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config, ignore_auto_max_delta_step);
+  const double min_sum_hessian = config->min_sum_hessian_in_leaf;
+  const double learning_rate = config->learning_rate;
+  const double* const feature_scales_ptr =
+      impl_->linear_feature_scales.empty() ? nullptr : impl_->linear_feature_scales.data();
+  const int num_feature_scales = static_cast<int>(impl_->linear_feature_scales.size());
+  const int min_rows = config->min_data_in_leaf;
+  const bool plain_leaves_constant = LinearLeafSolver::PlainLeavesKeepConstant(old_tree, config->lambda_l1);
+
+  {
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_leaves > 1 && nthreads > 1)
+    for (int leaf_num = 0; leaf_num < num_leaves; ++leaf_num) {
+      OMP_LOOP_EX_BEGIN();
+      const int num_feat = static_cast<int>(leaf_features[static_cast<size_t>(leaf_num)].size());
+      const int total_nonzero = leaf_nonzero[static_cast<size_t>(leaf_num)];
+      if (LinearLeafSolver::KeepsConstant(num_feat, total_nonzero, min_rows, old_tree, leaf_num,
+                                          plain_leaves_constant)) {
+        if (is_refit) {
+          LinearLeafSolver::StoreRefitConstant(
+              tree, *old_tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)],
+              leaf_old_coeff_idx[static_cast<size_t>(leaf_num)], train_data, decay_rate);
+        } else {
+          tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
+        }
+      } else {
+        LinearLeafSolver::SolveOptions solve_opts;
+        solve_opts.stabilize = true;
+        solve_opts.use_hessian_prior = use_hessian_prior;
+        solve_opts.leaf_count = total_nonzero;
+        solve_opts.tree_mean_h = tree_mean_h;
+        solve_opts.max_delta_step = effective_max_delta_step;
+        solve_opts.min_sum_hessian = min_sum_hessian;
+        solve_opts.learning_rate = learning_rate;
+        solve_opts.feature_scales = feature_scales_ptr;
+        solve_opts.num_feature_scales = num_feature_scales;
+        solve_opts.old_tree = old_tree;
+        LinearLeafSolver::SolveAndStore(
+            tree, leaf_num, num_feat,
+            leaf_xthx[static_cast<size_t>(leaf_num)].data(),
+            leaf_xtg[static_cast<size_t>(leaf_num)].data(),
+            leaf_features[static_cast<size_t>(leaf_num)], train_data, linear_lambda,
+            is_refit, decay_rate, shrinkage,
+            is_refit ? leaf_old_coeff_idx[static_cast<size_t>(leaf_num)] : empty_old_idx,
+            solve_opts);
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
 }
 
 void MetalAdvancedModes::AddLinearPredictionToScore(const Tree* tree,

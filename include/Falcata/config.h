@@ -417,7 +417,7 @@ struct Config {
   int seed = 0;
 
   // desc = on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says (except leaf-wise ``quant_train_renew_leaf=true``, ``lambdarank``, or ``honest=true`` with ``deterministic=false``, where ``deterministic=true`` enables fixed-order reductions): it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when neither ``quant_mode`` nor ``use_quantized_grad`` is set, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` or ``use_quantized_grad=false`` set explicitly (``quant_mode=auto`` counts as not set), or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or sparse oblique splits — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits, monotone/interaction constraints, and era splitting), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: multi-target vector-leaf trees without quantization, non-quantized histograms whose widest feature partition exceeds the GPU's shared-memory limit for the fixed-point table, non-quantized era/sparse-oblique/wide-data trees when non-finite gradients or hessians trigger the FP64 fallback, and cross-rank floating-point ``ncclSum`` reductions under ``num_gpu > 1``
-  // desc = on ``cpu``, when neither ``force_col_wise`` nor ``force_row_wise`` is set, ``deterministic=true`` skips the timing test and selects column-wise histograms, removing layout-dependent run-to-run variation (an explicit ``force_col_wise=true`` or ``force_row_wise=true`` wins). For histogram accumulation, column-wise feature groups also avoid thread-count-dependent block splitting, whereas ``force_row_wise=true`` or sparse conflicting features bundled into a multi-value group partition rows by ``num_threads`` so results are repeatable for a fixed ``num_threads`` and can differ across thread counts. CPU objectives or samplers with unordered parallel reductions (such as ``survival_aft``, ``negbin_estimate_dispersion=true``, and ``data_sample_strategy=mvs``) can still vary across runs or thread counts
+  // desc = on ``cpu``, when neither ``force_col_wise`` nor ``force_row_wise`` is set, ``deterministic=true`` skips the timing test and selects column-wise histograms, removing layout-dependent run-to-run variation (an explicit ``force_col_wise=true`` or ``force_row_wise=true`` wins). For histogram accumulation, column-wise feature groups also avoid thread-count-dependent block splitting, whereas ``force_row_wise=true`` or sparse conflicting features bundled into a multi-value group partition rows by ``num_threads`` so results are repeatable for a fixed ``num_threads`` and can differ across thread counts. CPU objectives or samplers with unordered parallel reductions (such as ``survival_aft`` and ``negbin_estimate_dispersion=true``) can still vary across runs or thread counts
   // desc = when you use the different seeds, different Falcata versions, the binaries compiled by different compilers, or in different systems, the results are expected to be different
   // desc = you can `raise issues <https://github.com/MechaFauna-ai/Falcata/issues>`__ in Falcata GitHub repo when you meet the unstable results
   // desc = **Note**: setting this to ``true`` may slow down the training
@@ -455,6 +455,7 @@ struct Config {
   // desc = max cache size in MB for historical histogram
   // desc = ``< 0`` means no limit
   // desc = **Note**: a limit that holds fewer histograms than ``num_leaves`` can change the model: a histogram that left the cache is built again from the data instead of being subtracted from its parent's, which rounds differently
+  // desc = ignored with monotone constraints and ``monotone_constraints_method=intermediate`` or ``advanced``, which need the histograms of all leaves
   // desc = the limit is per model. The members of an ensemble on the CPU share one set of histogram buffers, one per cache slot, each as large as the widest member using that slot needs. A wide member with few leaves beside a narrow member with many can so need more than either alone
   double histogram_pool_size = -1.0;
 
@@ -625,13 +626,13 @@ struct Config {
   // alias = max_tree_output, max_leaf_output
   // save-as = max_delta_step_from_auto ? -1.0 : max_delta_step
   // desc = used to limit the max output of tree leaves
-  // desc = negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass`` and ``multiclassova`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA) or raw score (softmax)
-  // desc = automatic stabilization prevents enormous Newton updates when classification Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA
+  // desc = negative values select automatic stabilization: for non-quantized ``binary``, ``multiclass``, ``multiclassova``, ``fairgbm``, ``ordinal_cdf`` and ``survival_cox`` with GBDT (including GOSS) or DART, each constant-leaf tree's training step (excluding the initial class-prior offset) is limited to one unit of the sigmoid-scaled score (binary / OVA / fairgbm / ordinal_cdf) or raw score (softmax / Cox log-hazard)
+  // desc = automatic stabilization prevents enormous Newton updates when classification or Cox Hessians approach zero; it is applied in both leaf outputs and split gains, on CPU and CUDA, except with ``tree_mode=vector_leaf``, where it limits only the refitted leaf outputs (an explicit positive value also limits split search)
   // desc = ``0`` disables the constraint and restores the historical unbounded Newton update; use this explicitly to reproduce older classification benchmarks
   // desc = positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
   // desc = automatic stabilization leaves quantized training (but see ``quant_mode``), regression, custom objectives, other objectives and random forests unconstrained
-  // desc = with ``linear_tree=true``, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
-  // desc = **Note**: this changes non-quantized classification training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
+  // desc = with ``linear_tree=true``, the limit applies to constant split outputs, the centered leaf intercept, and the feature-standardized linear slope norm; linear predictions at extreme out-of-distribution inputs are not hard-clipped
+  // desc = **Note**: this changes non-quantized classification and ``survival_cox`` training defaults; large steps may be reduced and more iterations may be needed. It does not guarantee monotonically decreasing loss
   double max_delta_step = -1.0;
 
   // alias = reg_alpha, l1_regularization
@@ -646,6 +647,7 @@ struct Config {
 
   // check = >=0.0
   // desc = linear tree regularization, corresponds to the parameter ``lambda`` in Eq. 3 of `Gradient Boosting with Piece-Wise Linear Regression Trees <https://arxiv.org/abs/1802.05640>`__
+  // desc = for non-constant-Hessian objectives (such as classification, ``ordinal_cdf`` and ``survival_cox``), leaf linear systems also apply a weak scale-invariant unit-Hessian prior in standardized centered coordinates to prevent slope divergence when leaf Hessians collapse
   double linear_lambda = 0.0;
 
   // desc = used only when ``linear_tree=true``
@@ -686,8 +688,10 @@ struct Config {
   // desc = random seed for honest tree structure/estimation row separation
   int honest_seed = 23;
 
+  // default = true (for plain boosting=rf, objective=binary)
   // desc = if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
-  // desc = removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+  // desc = enabled by default for plain ``boosting = rf`` with ``objective = binary`` and ``data_sample_strategy = bagging`` when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, focal/ASL/margin terms are unset, and leaf regularizers (``lambda_l1``, ``lambda_l2``, ``path_smooth``, positive ``max_delta_step``) are unset; pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves (or ``rf_leaf_smoothing`` to control Breiman leaf shrinkage)
+  // desc = avoids both the ``+-2`` logit saturation of 1-step Newton binary RF leaves on balanced classes and severe probability saturation to ``1.0`` / ``0.0`` (which ties rows and loses ranking order) when classes are imbalanced
   bool rf_breiman_leaves = false;
 
   // check = >=0.0
@@ -969,7 +973,7 @@ struct Config {
   // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types (automatic rare-class override currently applies on ``cuda`` and ``cpu``)
   // desc = on ``cpu`` and ``cuda``, ``fixedpoint`` charges every split a safety term (an L2 ridge of a few quantization levels). Under very unequal class weights it can be more than any split gains. If a model with one output per row has no split yet and its next tree would not split either, the tree is grown without the term (at most three trees are tried that find no split either), and so is the rest of that model, with the automatic ``max_delta_step`` of non-quantized training unless ``max_delta_step`` is set (an info line says so). Such a model is about as good as a non-quantized one, not better
   // desc = the model file does not record that the term was left out: a loaded model starts with it, like other training state that is not saved, so continued training can add no tree (a warning says so). Rolling back to before the first tree grown without it switches it on again
-  // desc = multiclass training and the members of batched ensemble training on ``cuda`` (``Ensemble``, batched ``cv``) keep the term. If it leaves a multiclass model or a binary ensemble member without a split, a warning says so and ``quant_mode=none`` trains without it; multiclass ensemble members give no warning
+  // desc = in batched ensemble training on ``cuda`` (``Ensemble``, batched ``cv``), a ``binary`` member without a split is trained once more without the term, with the same rows, features and seeds; the other members are not touched. This is not done when mean early stopping is active, whose best round all members share. Multiclass training (also in ensembles) and ensemble members of other objectives keep the term. If it leaves such a multiclass model, a multiclass or ``binary``/``cross_entropy`` ensemble member without a split, a warning says so and ``quant_mode=none`` trains without it
   std::string quant_mode = "auto";
 
   // alias = quant_bins
@@ -1012,8 +1016,8 @@ struct Config {
   // desc = categorical features are used for splits as normal but are not used in the linear models
   // desc = missing values should not be encoded as ``0``. Use ``np.nan`` for Python, ``NA`` for the CLI, and ``NA``, ``NA_real_``, or ``NA_integer_`` for R
   // desc = it is recommended to rescale data before training so that features have similar mean and standard deviation
-  // desc = **Note**: works only with ``cpu`` and ``cuda`` device type and ``serial`` tree learner
-  // desc = **Note**: ``regression_l1`` objective is not supported with linear tree boosting
+  // desc = **Note**: works with ``cpu``, ``cuda`` and ``metal`` device types and the ``serial`` tree learner, or with ``tree_learner=feature`` on ``device_type=cuda`` and ``num_gpu>1``
+  // desc = **Note**: the ``regression_l1``, ``quantile``, ``mape`` and ``multi_quantile`` objectives are not supported with linear tree boosting
   // desc = **Note**: setting ``linear_tree=true`` significantly increases the memory use of Falcata
   // desc = **Note**: if you specify ``monotone_constraints``, constraints will be enforced when choosing the split points (when ``linear_split_gain=false``), but not when fitting the linear models on leaves; ``linear_split_gain=true`` rejects ``monotone_constraints``
   bool linear_tree = false;
@@ -1705,8 +1709,8 @@ struct Config {
 
   // check = >0
   // desc = number of GPUs used for training on this node (must be ``>= 1``)
-  // desc = **Note**: can be used only in single-machine CUDA implementation (``device_type="cuda"``; multi-machine CUDA distributed training is not supported, and ``num_threads`` must be unset or ``>= num_gpu``)
-  // desc = **Note**: with ``device_type="cuda"``, ``num_gpu>1`` has full single-GPU CUDA feature parity across both row-partitioned data-parallel NCCL (``tree_learner="serial"``) and single-node feature-parallel (``tree_learner="feature"``): ``boosting=gbdt``, ``rf`` (including ``rf_breiman_leaves=true`` and CLI continuation), and ``dart``; all sampling strategies (Philox row bagging, balanced bagging, ``bagging_by_query=true`` when each row-partitioned rank has at least one nonempty query, ``goss``, ``mvs``, ``row_mult``); quantized and non-quantized gradients everywhere single-GPU supports quantization (hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, CEGB including ``cegb_penalty_feature_lazy``); all tree structures (``tree_growth="oblivious"``, ``split_axis="sparse_oblique"``, ``linear_tree=true`` / ``linear_split_gain=true``, ``honest=true``, ``tree_mode="vector_leaf"`` with SketchBoost); all built-in CUDA objectives (including ``regression_l1``, ``quantile``, ``mape``, ``multi_quantile``, ``survival_cox``, ``distributional``, ``fairgbm``, ``era_corr``, ``era_sharpe``), custom ``fobj``, ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, ``pgbm_leaf_variance=true``, ``era_split_mode``, ``feature_neutral_lambda``, and rotating ``feature_views``. Exception: ``tree_mode="vector_leaf"`` with ``boosting=rf`` or ``dart`` needs ``num_gpu=1``
+  // desc = **Note**: ``num_gpu>1`` is supported on **Linux only** in single-machine CUDA builds (``device_type="cuda"``; Windows CUDA builds are single-GPU only because NCCL has no official Windows distribution, macOS uses single-GPU Apple Silicon Metal, multi-machine CUDA distributed training is not supported, and ``num_threads`` must be unset or ``>= num_gpu``)
+  // desc = **Note**: with ``device_type="cuda"``, ``num_gpu>1`` has near-complete single-GPU CUDA feature parity across both row-partitioned data-parallel NCCL (``tree_learner="serial"``) and single-node feature-parallel (``tree_learner="feature"``): ``boosting=gbdt``, ``rf`` (including ``rf_breiman_leaves=true`` and CLI continuation), and ``dart``; all sampling strategies (Philox row bagging, balanced bagging, ``bagging_by_query=true`` when each row-partitioned rank has at least one nonempty query, ``goss``, ``mvs``, ``row_mult``); quantized and non-quantized gradients everywhere single-GPU supports quantization (hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, CEGB including ``cegb_penalty_feature_lazy``); all tree structures (``tree_growth="oblivious"``, ``split_axis="sparse_oblique"``, ``linear_tree=true`` / ``linear_split_gain=true``, ``honest=true``, ``tree_mode="vector_leaf"`` with SketchBoost); all built-in CUDA objectives (including ``regression_l1``, ``quantile``, ``mape``, ``multi_quantile``, ``survival_cox``, ``distributional``, ``fairgbm``, ``era_corr``, ``era_sharpe``), custom ``fobj``, ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, ``pgbm_leaf_variance=true``, ``era_split_mode``, ``feature_neutral_lambda``, and rotating ``feature_views``. Exceptions requiring ``num_gpu=1``: ``oob_early_stopping_window > 0``, missing (NaN) labels in ``multi_regression`` / ``multi_label`` / ``multi_quantile``, custom per-node feature controls (``split_select_weights``, ``always_split_variables``, ``feature_groups``, ``feature_group_weights``), multi-target ``tree_mode="vector_leaf"`` with ``boosting=rf`` or ``dart``, ``tree_mode="vector_leaf"`` with ``tree_growth="oblivious"`` or ``era_split_mode``, and ``era_corr`` / ``era_sharpe`` with ``num_class > 1``
   // desc = **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
   // desc = **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
   // desc = **Note**: in row-partitioned data-parallel training (``tree_learner="serial"``), ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``; in single-node feature-parallel training (``tree_learner="feature"``), each GPU holds all rows for its feature stripe and merges split winners on the host. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
@@ -1760,6 +1764,18 @@ struct Config {
   // an explicit quant_train_renew_leaf=false.
   // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
   bool quant_train_renew_leaf_from_auto = true;
+
+  // NOT a parameter: records whether rf_breiman_leaves was left unset rather than
+  // explicitly passed by the user, so plain boosting=rf + objective=binary enables
+  // Breiman leaves automatically without breaking incompatible modes (honest,
+  // linear_tree, monotone_constraints, soft labels, focal/ASL/margin) or
+  // overriding an explicit rf_breiman_leaves=false.
+  // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
+  bool rf_breiman_leaves_from_auto = true;
+  // 0 = auto or explicit user setting; 1 = inherited from a forest (adapt to
+  // CanAutoEnableBreimanBinaryRF() if true); 2 = inherited from an explicit
+  // regularized Breiman forest (adapt to CanUseBreimanBinaryRF() if true).
+  uint8_t rf_breiman_leaves_inherit_mode = 0;
 
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.
@@ -1817,6 +1833,28 @@ struct Config {
   /*! \brief Whether monotone_constraints constrains any feature */
   bool HasMonotoneConstraint() const {
     return std::any_of(monotone_constraints.begin(), monotone_constraints.end(), [](int8_t type) { return type != 0; });
+  }
+  /*! \brief Whether Breiman empirical log-odds binary RF leaves are supported for this config
+   *         (including when explicitly requested alongside leaf regularizers). */
+  bool CanUseBreimanBinaryRF() const {
+    const bool is_plain_binary =
+        (objective == std::string("binary") || objective == std::string("binary_logloss")) &&
+        focal_gamma <= 0.0 && focal_alpha < 0.0 &&
+        asl_gamma_neg <= 0.0 && binary_pos_margin <= 0.0;
+    return boosting == std::string("rf") &&
+           data_sample_strategy == std::string("bagging") &&
+           is_plain_binary &&
+           !honest &&
+           !linear_tree &&
+           !HasMonotoneConstraint();
+  }
+  /*! \brief Whether plain binary RF Breiman empirical log-odds leaves should be auto-enabled by default. */
+  bool CanAutoEnableBreimanBinaryRF() const {
+    return CanUseBreimanBinaryRF() &&
+           UserMaxDeltaStep() <= 0.0 &&
+           lambda_l1 <= 0.0 &&
+           lambda_l2 <= 0.0 &&
+           path_smooth <= 0.0;
   }
   /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
    *         random_sample (the one rule for every device). labels_differ: targets miss their labels in different rows,

@@ -7,6 +7,7 @@
 #include "cuda_wide_tree_learner.hpp"
 
 #include <Falcata/falcata_plan.h>
+#include <Falcata/network.h>
 #include <Falcata/tree_split_math.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -24,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "cuda_best_split_finder_common.cuh"
 #include "cuda_nonquant_fixed.cuh"
 #include "cuda_round_int.cuh"
 
@@ -209,7 +211,8 @@ __global__ void WideHistAndSplitKernel(
   const double sum_g = active_sum_g[slot];
   const double sum_h = active_sum_h[slot];
   const double sum_h_eps = sum_h + 2.0 * kEpsilon;
-  const double cnt_factor = (sum_h_eps > kEpsilon) ? (static_cast<double>(n_rows) / sum_h_eps) : 0.0;
+  const double cnt_denom = CUDACountDenominator(sum_h_eps);  // as in FeatureHistogram
+  const double cnt_factor = (sum_h_eps > kEpsilon) ? (static_cast<double>(n_rows) / cnt_denom) : 0.0;
   const double parent_out = active_parent_out[slot];
   const double parent_gain = WideLeafGain(sum_g, sum_h_eps, static_cast<int32_t>(n_rows),
                                           lambda_l1, lambda_l2, max_delta_step,
@@ -252,12 +255,12 @@ __global__ void WideHistAndSplitKernel(
   best.threshold = 0u;
   best.default_left = 1u;
 
-  auto eval_split = [&](uint32_t th, double lg, double lh, int32_t lc_eff, int32_t lc_phys, uint8_t dl) {
+  // the scanned side's Hessian is passed as it was summed: total - (total - rh) can differ from rh in the last bits
+  auto eval_split = [&](uint32_t th, double lg, double lh, double rh, int32_t lc_eff, int32_t lc_phys, uint8_t dl) {
     const int32_t rc_eff = static_cast<int32_t>(n_rows) - lc_eff;
     const int32_t rc_phys = static_cast<int32_t>(n_rows) - lc_phys;
     if (lc_eff < min_data_in_leaf || rc_eff < min_data_in_leaf || lc_phys <= 0 || rc_phys <= 0) return;
     const double rg = sum_g - lg;
-    const double rh = sum_h_eps - lh;
     if (lh < min_sum_hessian_in_leaf || rh < min_sum_hessian_in_leaf) return;
     const double raw_gain =
         WideLeafGain(lg, lh, lc_eff, lambda_l1, lambda_l2, max_delta_step, path_smooth, parent_out) +
@@ -271,7 +274,7 @@ __global__ void WideHistAndSplitKernel(
         best.left_sum_g = lg;
         best.left_sum_h = lh - kEpsilon;
         best.right_sum_g = rg;
-        best.right_sum_h = rh - kEpsilon;
+        best.right_sum_h = sum_h_eps - lh - kEpsilon;
         best.left_cnt = lc_eff;
         best.right_cnt = rc_eff;
         best.left_phys_cnt = lc_phys;
@@ -287,108 +290,125 @@ __global__ void WideHistAndSplitKernel(
   if (max_num_bin >= 2u || (has_na_bin && max_num_bin >= 1u && na_cnt > 0)) {
     if (!has_na_bin && meta.missing_type != 1u) {
       // MissingType::None: scan right-to-left (default_left=1), matching FeatureHistogram and
-      // CUDABestSplitFinder's reverse-scan threshold selection and kEpsilon Hessian seeding.
-      double rg = 0.0, rh = kEpsilon;
-      int32_t rc_eff = 0, rc_phys = 0;
+      // CUDABestSplitFinder's reverse-scan threshold selection. The Hessian is summed twice, as the CPU does:
+      // from kEpsilon for the gains, and from 0 for the row counts.
+      double rg = 0.0, rh = kEpsilon, rh_raw = 0.0;
+      int32_t rc_phys = 0;
       for (int32_t b = static_cast<int32_t>(max_num_bin) - 2; b >= 0; --b) {
         const uint32_t ub = static_cast<uint32_t>(b);
         const double bg = s_g[ub + 1u];
         const double bh = s_h[ub + 1u];
         rg += bg;
         rh += bh;
-        if (bg != 0.0 || bh != 0.0) {
-          rc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-        }
+        rh_raw += bh;
+        const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
         rc_phys += s_cnt[ub + 1u];
         if (ub < et_lo || ub > et_hi) continue;
-        eval_split(ub, sum_g - rg, sum_h_eps - rh,
+        eval_split(ub, sum_g - rg, sum_h_eps - rh, rh,
                    static_cast<int32_t>(n_rows) - rc_eff,
                    static_cast<int32_t>(n_rows) - rc_phys, 1u);
       }
+    } else if (has_na_bin && num_bin == 2u) {
+      // one finite bin and the missing values: the CPU sums the side of the missing values
+      const double rh = kEpsilon + s_h[na_bin];
+      const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(s_h[na_bin] * cnt_factor));
+      eval_split(0u, sum_g - s_g[na_bin], sum_h_eps - rh, rh, static_cast<int32_t>(n_rows) - rc_eff,
+                 static_cast<int32_t>(n_rows) - na_cnt, 0u);
     } else if (has_na_bin) {
       // MissingType::NaN: match CUDABestSplitFinder task order (REVERSE/default_left=1 first,
       // then FORWARD/default_left=0 including b == max_num_bin - 1 for finite-vs-NaN splits).
       if (max_num_bin >= 2u) {
-        double rg = 0.0, rh = kEpsilon;
-        int32_t rc_eff = 0, rc_phys = 0;
+        double rg = 0.0, rh = kEpsilon, rh_raw = 0.0;
+        int32_t rc_phys = 0;
         for (int32_t b = static_cast<int32_t>(max_num_bin) - 2; b >= 0; --b) {
           const uint32_t ub = static_cast<uint32_t>(b);
           const double bg = s_g[ub + 1u];
           const double bh = s_h[ub + 1u];
           rg += bg;
           rh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            rc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-          }
+          rh_raw += bh;
+          const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
           rc_phys += s_cnt[ub + 1u];
           if (ub < et_lo || ub > et_hi) continue;
-          eval_split(ub, sum_g - rg, sum_h_eps - rh,
+          eval_split(ub, sum_g - rg, sum_h_eps - rh, rh,
                      static_cast<int32_t>(n_rows) - rc_eff,
                      static_cast<int32_t>(n_rows) - rc_phys, 1u);
         }
       }
-      if (na_cnt > 0) {
-        double lg = 0.0, lh = kEpsilon;
-        int32_t lc_eff = 0, lc_phys = 0;
-        const uint32_t fwd_limit = (extra_trees != 0 && max_num_bin >= 2u) ? (et_hi + 1u) : max_num_bin;
-        for (uint32_t b = 0u; b < max_num_bin; ++b) {
+      // Run FORWARD even when na_cnt == 0 so left-rounded counts match CPU at half-row ties
+      // (b == max_num_bin - 1 is finite-vs-NaN and only valid when na_cnt > 0).
+      {
+        double lg = 0.0, lh = kEpsilon, lh_raw = 0.0;
+        if (meta.offset == 1u) {
+          // the CPU does not store bin 0 of this feature: it takes the parent minus all other bins, in this order
+          lg = sum_g;
+          lh = sum_h_eps - kEpsilon;
+          lh_raw = CUDAUnpadParentHessian(sum_h_eps);
+          for (uint32_t b = 1u; b < num_bin; ++b) {
+            lg -= s_g[b];
+            lh -= s_h[b];
+            lh_raw -= s_h[b];
+          }
+        }
+        int32_t lc_phys = 0;
+        const uint32_t fwd_limit = (extra_trees != 0 && max_num_bin >= 2u)
+            ? (et_hi + 1u)
+            : (na_cnt > 0 ? max_num_bin : (max_num_bin > 0u ? max_num_bin - 1u : 0u));
+        for (uint32_t b = 0u; b < fwd_limit; ++b) {
           const double bg = s_g[b];
           const double bh = s_h[b];
-          lg += bg;
-          lh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
+          if (b > 0u || meta.offset != 1u) {
+            lg += bg;
+            lh += bh;
+            lh_raw += bh;
           }
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
           lc_phys += s_cnt[b];
-          if (extra_trees != 0 && max_num_bin >= 2u && (b < et_lo || b >= fwd_limit)) continue;
-          eval_split(b, lg, lh, lc_eff, lc_phys, 0u);
+          if (extra_trees != 0 && max_num_bin >= 2u && b < et_lo) continue;
+          eval_split(b, lg, lh, sum_h_eps - lh, lc_eff, lc_phys, 0u);
         }
       }
     } else if (max_num_bin >= 2u) {
       // MissingType::Zero fallback (guarded in CanUse, retained for completeness).
       const double def_g = s_g[meta.default_bin];
       const double def_h = s_h[meta.default_bin];
-      const int32_t def_eff = (def_g != 0.0 || def_h != 0.0)
-                                  ? static_cast<int32_t>(CUDARoundInt(def_h * cnt_factor))
-                                  : 0;
       const int32_t def_phys = s_cnt[meta.default_bin];
-      double lg = 0.0, lh = kEpsilon;
-      int32_t lc_eff = 0, lc_phys = 0;
+      double lg = 0.0, lh_raw = 0.0;
+      int32_t lc_phys = 0;
       for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
         const double bg = s_g[b];
         const double bh = s_h[b];
         lg += bg;
-        lh += bh;
-        if (bg != 0.0 || bh != 0.0) {
-          lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-        }
+        lh_raw += bh;
         lc_phys += s_cnt[b];
         if (b < et_lo || b > et_hi) continue;
         if (b >= meta.default_bin) {
-          eval_split(b, lg - def_g, lh - def_h, lc_eff - def_eff, lc_phys - def_phys, 0u);
+          const double lh_eff_raw = lh_raw - def_h;
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_eff_raw * cnt_factor));
+          eval_split(b, lg - def_g, lh_eff_raw + kEpsilon, sum_h_eps - (lh_eff_raw + kEpsilon), lc_eff, lc_phys - def_phys, 0u);
         } else {
-          eval_split(b, lg, lh, lc_eff, lc_phys, 1u);
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
+          eval_split(b, lg, lh_raw + kEpsilon, sum_h_eps - (lh_raw + kEpsilon), lc_eff, lc_phys, 1u);
         }
       }
       if (def_phys > 0) {
         lg = 0.0;
-        lh = kEpsilon;
-        lc_eff = 0;
+        lh_raw = 0.0;
         lc_phys = 0;
         for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
           const double bg = s_g[b];
           const double bh = s_h[b];
           lg += bg;
-          lh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-          }
+          lh_raw += bh;
           lc_phys += s_cnt[b];
           if (b < et_lo || b > et_hi) continue;
           if (b < meta.default_bin) {
-            eval_split(b, lg + def_g, lh + def_h, lc_eff + def_eff, lc_phys + def_phys, 1u);
+            const double lh_eff_raw = lh_raw + def_h;
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_eff_raw * cnt_factor));
+            eval_split(b, lg + def_g, lh_eff_raw + kEpsilon, sum_h_eps - (lh_eff_raw + kEpsilon), lc_eff, lc_phys + def_phys, 1u);
           } else {
-            eval_split(b, lg, lh, lc_eff, lc_phys, 1u);
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
+            eval_split(b, lg, lh_raw + kEpsilon, sum_h_eps - (lh_raw + kEpsilon), lc_eff, lc_phys, 1u);
           }
         }
       }
@@ -720,7 +740,7 @@ void CUDAWideTreeLearner::BuildColumnStorage(const Dataset* train_data,
   if (!streaming_mode_) {
     std::vector<uint8_t> packed(total_bytes, 0u);
     OMP_INIT_EX();
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int f = 0; f < num_features_; ++f) {
       OMP_LOOP_EX_BEGIN();
       std::memcpy(packed.data() + h_feat_meta_[static_cast<size_t>(f)].col_byte_offset,
@@ -828,6 +848,10 @@ Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessia
 
   const data_size_t n_used = has_bag_ ? bag_num_data_ : num_data_;
   if (n_used <= 0) {
+    last_num_leaves_ = 1;
+    h_last_leaf_starts_.assign(1, 0);
+    h_last_leaf_counts_.assign(1, 0);
+    h_last_data_indices_.clear();
     tree->SetLeafOutput(0, 0.0);
     return tree.release();
   }
@@ -1277,6 +1301,158 @@ void CUDAWideTreeLearner::AddPredictionToScore(const Tree* tree, double* out_sco
         out_score[h_last_data_indices_[static_cast<size_t>(st + i)]] += v;
       }
     }
+  }
+}
+
+void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double safe_prior,
+                                            double safe_alpha,
+                                            double inv_sig,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_leaf_values);
+
+void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
+                                                       const label_t* labels,
+                                                       const label_t* weights,
+                                                       const uint8_t* row_mult,
+                                                       const double prior,
+                                                       const double alpha,
+                                                       const double sigmoid,
+                                                       const double label_w_neg,
+                                                       const double label_w_pos,
+                                                       const data_size_t total_num_data,
+                                                       const data_size_t* bag_indices,
+                                                       const data_size_t bag_cnt,
+                                                       const uint8_t* cuda_row_mult,
+                                                       const Metadata* label_metadata) const {
+  if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  const int n_leaves = tree->num_leaves();
+  CHECK_LE(n_leaves, last_num_leaves_);
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+
+  auto matches_meta = [labels, weights](const Metadata* meta) -> bool {
+    return meta != nullptr && labels == meta->label() &&
+           (weights == nullptr || weights == meta->weights());
+  };
+  const Metadata* train_meta = (train_data_ != nullptr) ? &train_data_->metadata() : nullptr;
+  const Metadata* label_meta = nullptr;
+  if (matches_meta(label_metadata)) {
+    label_meta = label_metadata;
+  } else if (matches_meta(train_meta)) {
+    label_meta = train_meta;
+  }
+  const CUDAMetadata* cuda_meta =
+      (label_meta != nullptr) ? label_meta->cuda_metadata() : nullptr;
+  const label_t* d_labels = (cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+  const label_t* d_weights =
+      (weights != nullptr && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+  const bool weights_ready = (weights == nullptr || d_weights != nullptr);
+  const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
+
+  if (d_labels != nullptr && weights_ready && row_mult_ready &&
+      total_num_data == num_data_ && Network::num_machines() <= 1) {
+    SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+    std::vector<data_size_t> h_starts(static_cast<size_t>(n_leaves), 0);
+    std::vector<data_size_t> h_counts(static_cast<size_t>(n_leaves), 0);
+    for (int l = 0; l < n_leaves; ++l) {
+      h_starts[static_cast<size_t>(l)] = static_cast<data_size_t>(h_last_leaf_starts_[static_cast<size_t>(l)]);
+      h_counts[static_cast<size_t>(l)] = static_cast<data_size_t>(h_last_leaf_counts_[static_cast<size_t>(l)]);
+    }
+    if (d_breiman_starts_.Size() < static_cast<size_t>(n_leaves)) {
+      d_breiman_starts_.ResizeDiscard(static_cast<size_t>(n_leaves));
+      d_breiman_counts_.ResizeDiscard(static_cast<size_t>(n_leaves));
+      d_breiman_leaves_.ResizeDiscard(static_cast<size_t>(n_leaves));
+    }
+    CopyFromHostToCUDADevice<data_size_t>(d_breiman_starts_.RawData(), h_starts.data(),
+                                          static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(d_breiman_counts_.RawData(), h_counts.data(),
+                                          static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    LaunchRenewTreeOutputBreimanBinaryCUDA(
+        d_data_indices_.RawDataReadOnly(),
+        d_breiman_starts_.RawDataReadOnly(),
+        d_breiman_counts_.RawDataReadOnly(),
+        d_labels, d_weights, cuda_row_mult, n_leaves,
+        safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos,
+        nullptr, d_breiman_leaves_.RawData());
+    std::vector<double> h_vals(static_cast<size_t>(n_leaves), 0.0);
+    CopyFromCUDADeviceToHost<double>(h_vals.data(), d_breiman_leaves_.RawDataReadOnly(),
+                                     static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    for (int l = 0; l < n_leaves; ++l) {
+      tree->SetLeafOutput(l, h_vals[static_cast<size_t>(l)]);
+    }
+    return;
+  }
+
+  if (!warned_host_breiman_fallback_) {
+    warned_host_breiman_fallback_ = true;
+    Log::Warning("CUDAWideTreeLearner: device metadata unavailable for Breiman leaf renewal; "
+                 "falling back to host reduction.");
+  }
+
+  std::vector<uint8_t> h_row_mult_fallback;
+  if (row_mult == nullptr && cuda_row_mult != nullptr && total_num_data > 0) {
+    h_row_mult_fallback.resize(static_cast<size_t>(total_num_data));
+    CopyFromCUDADeviceToHost<uint8_t>(h_row_mult_fallback.data(), cuda_row_mult,
+                                      static_cast<size_t>(total_num_data), __FILE__, __LINE__);
+    row_mult = h_row_mult_fallback.data();
+  }
+
+  const data_size_t* bag_mapper = nullptr;
+  if (total_num_data != num_data_ && bag_indices != nullptr) {
+    CHECK_EQ(bag_cnt, num_data_);
+    bag_mapper = bag_indices;
+  }
+
+  std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
+  std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int l = 0; l < n_leaves; ++l) {
+    const int32_t st = h_last_leaf_starts_[static_cast<size_t>(l)];
+    const int32_t cnt = h_last_leaf_counts_[static_cast<size_t>(l)];
+    double l_wy = 0.0;
+    double l_w = 0.0;
+    for (int32_t j = 0; j < cnt; ++j) {
+      const data_size_t raw_idx = h_last_data_indices_[static_cast<size_t>(st + j)];
+      const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[raw_idx] : raw_idx;
+      const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+      if (rm == 0u) {
+        continue;
+      }
+      const bool is_pos = (labels[r] > 0);
+      double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+      if (rm > 1u) {
+        w *= static_cast<double>(rm);
+      }
+      w *= is_pos ? label_w_pos : label_w_neg;
+      if (w <= 0.0) {
+        continue;
+      }
+      l_w += w;
+      if (is_pos) {
+        l_wy += w;
+      }
+    }
+    sum_wy[static_cast<size_t>(l)] = l_wy;
+    sum_w[static_cast<size_t>(l)] = l_w;
+  }
+  for (int l = 0; l < n_leaves; ++l) {
+    const double denom = sum_w[static_cast<size_t>(l)] + safe_alpha;
+    const double p_hat =
+        (denom > 0.0) ? ((sum_wy[static_cast<size_t>(l)] + safe_alpha * safe_prior) / denom) : safe_prior;
+    const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
+    tree->SetLeafOutput(l, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
   }
 }
 

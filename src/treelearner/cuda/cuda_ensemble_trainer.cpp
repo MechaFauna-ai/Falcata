@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -193,6 +194,23 @@ bool IsLikelyCUDAMemoryExhaustion(const std::exception& ex) {
          msg.find("cudaErrorMemoryAllocation") != std::string::npos;
 }
 
+bool HasSplit(const std::vector<std::unique_ptr<Tree>>& trees) {
+  return std::any_of(trees.begin(), trees.end(),
+                     [](const std::unique_ptr<Tree>& tree) { return tree->num_leaves() > 1; });
+}
+
+/*! \brief One warning per training, without member numbers: the caller may have reordered the members. */
+void WarnSplitlessMembers(const EnsembleTrainResult& result) {
+  if (result.splitless_warned == 0) {
+    return;
+  }
+  Log::Warning("At least %d of %d ensemble members have no split. Fixed-point quantized training "
+               "(quant_mode=fixedpoint, also chosen by deterministic=true) charges every split a safety term, which "
+               "under very unequal class weights can be more than any split gains. In the returned models, the trees "
+               "of such a member have a single leaf. quant_mode=none trains without the term",
+               result.splitless_warned, static_cast<int>(result.models.size()));
+}
+
 /*!
  * \brief Build a fail-closed canonical key for every parameter that CUDASingleGPUTreeLearner or its
  *        subcomponents could depend on. Only explicitly verified boosting-wrapper-only or
@@ -309,10 +327,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                                          const uint8_t* base_exempt_fold,
                                          const bool is_multigpu_shard,
                                          const int force_constant_hessian,
-                                         const bool is_shared_gpu_shard)
+                                         const bool is_shared_gpu_shard,
+                                         const bool quant_ridge_off)
     : train_data_(train_data),
       base_params_(base_params),
       shared_feature_sampling_(shared_feature_sampling),
+      quant_ridge_off_(quant_ridge_off),
       has_fold_masks_(fold_ids != nullptr),
       has_base_row_mult_(base_row_mult != nullptr),
       has_base_exempt_fold_(base_row_mult != nullptr && fold_ids != nullptr && base_exempt_fold != nullptr),
@@ -490,6 +510,11 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                               : ms.config.bagging_seed;
     ms.needs_serial_multiclass = MemberNeedsSerialMulticlass(ms.config);
     ms.tree_learner_config_key = BuildTreeLearnerConfigKey(m_map, ms.config, k);
+    // as GBDT::SetRidgeFree: without the term the automatic step limit of non-quantized training applies
+    if (quant_ridge_off_ && ms.config.max_delta_step_from_auto) {
+      ms.config.max_delta_step = ms.config.AutoStepLimit();
+      ms.tree_learner_config_key += "\x1f" "max_delta_step=" + std::to_string(ms.config.max_delta_step);
+    }
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
         ms.config.quant_mode != base_config_.quant_mode ||
         ms.config.num_grad_quant_bins != base_config_.num_grad_quant_bins ||
@@ -726,7 +751,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
   // Never throw from a destructor: stack unwinding after an earlier CUDA error must not terminate.
   (void)cudaSetDevice(gpu_device_id_);
-  (void)cudaDeviceSynchronize();
+  (void)SynchronizeCUDADeviceNoThrow();
   for (auto& staging : slot_score_staging_) {
     staging.Release();
   }
@@ -1639,6 +1664,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
     slot0->EnableEnsembleSlot(/*private_column_view=*/true, /*source=*/nullptr);
     slot0->SetMultiGPUEnsembleShard(is_multigpu_shard_, is_shared_gpu_shard_);
     slot0->SetQuantRareClassOverride(members_[slot0_owner]->rare_binary_labels);
+    slot0->SetQuantHessianRidgeOff(quant_ridge_off_);
     slot0->Init(train_data_, is_constant_hessian_);
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
@@ -1752,8 +1778,21 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
   const size_t mc_ef_size = (obj_kind_ == ObjKind::kMulticlass) ? slots_[0]->DiscretizerErrorFeedbackSize() : 0ULL;
   const size_t mc_gh_elems =
       (obj_kind_ == ObjKind::kMulticlass) ? (static_cast<size_t>(num_data_) * static_cast<size_t>(num_class_)) : 0ULL;
-  const size_t mc_one_grad_buf_bytes =
-      (obj_kind_ == ObjKind::kMulticlass && mc_grad_bufs_.empty()) ? (mc_gh_elems * 2 * sizeof(score_t)) : 0ULL;
+  // only members without trees_per_gradient > 1 use the shared gradient pool
+  const int pool_users = static_cast<int>(std::count_if(
+      members_.begin(), members_.end(), [](const auto& mp) { return mp->config.trees_per_gradient <= 1; }));
+  const size_t mc_one_grad_buf_bytes = (obj_kind_ == ObjKind::kMulticlass && mc_grad_bufs_.empty() && pool_users > 0)
+                                           ? (mc_gh_elems * 2 * sizeof(score_t))
+                                           : 0ULL;
+  // the gradients a multiclass member keeps under trees_per_gradient > 1, allocated in its first iteration
+  size_t pending_batch_grad_bytes = 0;
+  if (obj_kind_ == ObjKind::kMulticlass) {
+    for (const auto& mp : members_) {
+      if (mp->config.trees_per_gradient > 1 && mp->batch_grads.Size() < mc_gh_elems) {
+        pending_batch_grad_bytes += mc_gh_elems * 2 * sizeof(score_t);
+      }
+    }
+  }
   // Account for leaf-count growth across normal (<= 256 leaves) heterogeneous members so EnsureSlots()
   // does not underestimate per-slot VRAM when members_[0] is a tiny 31-leaf shallow config. Giant-leaf
   // (> 256 leaves) families are restricted to a bounded subset of slots in the scheduler below.
@@ -1831,7 +1870,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
         (slots_.size() + 1) * (init_est + tree_bytes) + high_card_giant_headroom > kWideSoftSlotBudget) {
       break;
     }
-    size_t pending = pending_ranking_obj_bytes + mc_one_grad_buf_bytes;
+    size_t pending = pending_ranking_obj_bytes + mc_one_grad_buf_bytes + pending_batch_grad_bytes;
     for (const uint8_t trained : slot_trained_) {
       pending += (trained != 0u) ? 0 : tree_bytes;
     }
@@ -1868,6 +1907,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
       slot->EnableEnsembleSlot(/*private_column_view=*/true, slots_[0]);
       slot->SetMultiGPUEnsembleShard(is_multigpu_shard_, is_shared_gpu_shard_);
       slot->SetQuantRareClassOverride(members_[owner]->rare_binary_labels);
+      slot->SetQuantHessianRidgeOff(quant_ridge_off_);
       slot->Init(train_data_, is_constant_hessian_);
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
@@ -1965,17 +2005,23 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
     const size_t per_buf_bytes = mc_gh_elems * 2 * sizeof(score_t);
     size_t f_mc = 0, t_mc = 0;
     CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&f_mc, &t_mc));
-    const size_t grad_budget = std::min<size_t>(
-        t_mc / 8, f_mc > Reserve(t_mc) ? (f_mc - Reserve(t_mc)) / 2 : size_t{0});
-    const int target_bufs = std::max(
-        1, std::min(max_desired, per_buf_bytes > 0 ? static_cast<int>(grad_budget / per_buf_bytes) : max_desired));
+    const size_t taken = Reserve(t_mc) + pending_batch_grad_bytes;
+    const size_t grad_budget = std::min<size_t>(t_mc / 8, f_mc > taken ? (f_mc - taken) / 2 : size_t{0});
+    // one batch position each; a position needs no storage when no member uses the pool
+    const int target_bufs =
+        (pool_users == 0) ? std::max(1, max_desired)
+                          : std::max(1, std::min(max_desired, per_buf_bytes > 0
+                                                                  ? static_cast<int>(grad_budget / per_buf_bytes)
+                                                                  : max_desired));
     mc_grad_ready_events_.reserve(static_cast<size_t>(target_bufs));
     for (int g = 0; g < target_bufs; ++g) {
       try {
         CUDAVector<score_t> gb;
-        gb.Resize(mc_gh_elems);
         CUDAVector<score_t> hb;
-        hb.Resize(mc_gh_elems);
+        if (g < pool_users) {
+          gb.Resize(mc_gh_elems);
+          hb.Resize(mc_gh_elems);
+        }
         CUDAEventGuard ev_gr;
         CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&ev_gr.ev, cudaEventDisableTiming));
         mc_grad_bufs_.emplace_back();
@@ -2284,6 +2330,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
   }
+  // the slots' constant Hessians and the ranking objectives' uploads are written on the default stream, for which the
+  // slots' own streams do not wait
+  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
   const auto t_train_start = std::chrono::steady_clock::now();
 
   EnsembleTrainResult result;
@@ -2431,6 +2480,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     MemberState& m = *members_[k];
     CUDASingleGPUTreeLearner* const slot = slots_[w];
     cudaStream_t exec_stream = slot->multiclass_exec_stream();
+    MaybeStallCUDAStream(nullptr, &FalcataDebug().memberstall_us);  // FALCATA_DEBUG=memberstall=N
 
     if (need_dyn_bag) {
       slot->SetBaggingData(nullptr, m.dyn_bag_indices.RawDataReadOnly(), m.dyn_bag_cnt);
@@ -2459,16 +2509,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       m.batch_grads.Resize(static_cast<size_t>(num_data_));
       m.batch_hess.Resize(static_cast<size_t>(num_data_));
       if (is_constant_hessian_) {
-        CopyFromCUDADeviceToCUDADevice<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
-                                                static_cast<size_t>(num_data_), __FILE__, __LINE__);
+        // on the slot's stream: it does not wait for the default one, and a device copy returns before it is done
+        CopyFromCUDADeviceToCUDADeviceAsync<score_t>(m.batch_hess.RawData(), slot_hess_[w].RawData(),
+                                                     static_cast<size_t>(num_data_), exec_stream, __FILE__, __LINE__);
       }
     }
     CUDAVector<score_t>& grads = batch_size > 1 ? m.batch_grads : slot_grads_[w];
     CUDAVector<score_t>& hess = batch_size > 1 ? m.batch_hess : slot_hess_[w];
     const double* grad_scores = m.is_rf ? nullptr : m.cuda_scores.RawDataReadOnly();
-    const bool reuse_gradients = batch_size > 1 && m.gradient_batch == m.trained_iters / batch_size;
-    m.gradient_batch = m.trained_iters / batch_size;
-    if (reuse_gradients) {
+    if (m.ReuseBatchGradients(1)) {
       // nothing to compute
     } else if (obj_kind_ == ObjKind::kRegressionL2) {
       EnsembleLaunchRegressionL2Gradients(
@@ -2640,7 +2689,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
 
       if (!m.is_rf && is_first_tree && std::fabs(m.init_score) > kEpsilon) {
+        const double prev_shrink = cuda_tree->shrinkage();
         cuda_tree->AddBiasOnStream(m.init_score, exec_stream);
+        if (m.is_dart) {
+          cuda_tree->SetShrinkage(prev_shrink);
+          m.dart_tree0_bias = m.init_score;
+        }
       }
       slot_trained_[w] = 1u;
       m.trees.push_back(std::move(tree));
@@ -2709,6 +2763,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         } else {
           const_val = m.init_score + rf_root_residual;
         }
+      }
+      if (!m.is_rf && is_first_tree && std::fabs(const_val) > kEpsilon) {
+        m.dart_tree0_bias = const_val;
       }
       tree->AsConstantTree(const_val, num_data_);
       if (m.is_rf) {
@@ -3316,10 +3373,15 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         // 3. Enforce strict cross-iteration stream dependency on each member's previous completion event
         //    (safe even when a member moves to a new lead slot s0 after per-fold ES or multi-batch rotation),
         //    run dynamic bagging FIRST, then draw per-member col_samples ONLY for non-skipped members,
-        //    and launch multiclass softmax gradients into mc_grad_bufs_[b].
+        //    and launch multiclass softmax gradients into mc_grad_bufs_[b] (or the member's batch buffers).
         std::vector<bool> need_dyn_bag(static_cast<size_t>(B), false);
         std::vector<bool> launched_dyn_bag(static_cast<size_t>(B), false);
         std::vector<bool> skip_member(static_cast<size_t>(B), false);
+        // what each member's trees read: the batch position's buffers, or the member's own under trees_per_gradient > 1
+        std::vector<const score_t*> member_grads(static_cast<size_t>(B), nullptr);
+        std::vector<const score_t*> member_hess(static_cast<size_t>(B), nullptr);
+        std::vector<int> pool_index(static_cast<size_t>(B), -1);
+        int pool_used = 0;
         for (int b = 0; b < B; ++b) {
           const int k = batch_members[static_cast<size_t>(b)];
           const int s0 = slot_begin[static_cast<size_t>(b)];
@@ -3328,7 +3390,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           if (member_mc_done_recorded[static_cast<size_t>(k)] != 0u) {
             CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(grad_stream, mc_member_done_events_[k], 0));
           }
-          const int prev_buf_owner = mc_grad_buf_last_member[static_cast<size_t>(b)];
+          const bool pooled = m.config.trees_per_gradient <= 1;
+          if (pooled) {
+            pool_index[static_cast<size_t>(b)] = pool_used++;
+          }
+          const int prev_buf_owner =
+              pooled ? mc_grad_buf_last_member[static_cast<size_t>(pool_index[static_cast<size_t>(b)])] : -1;
           if (prev_buf_owner >= 0 && prev_buf_owner != k &&
               member_mc_done_recorded[static_cast<size_t>(prev_buf_owner)] != 0u) {
             CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(grad_stream, mc_member_done_events_[prev_buf_owner], 0));
@@ -3386,10 +3453,22 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             d_rm = need_dyn_bag[static_cast<size_t>(b)] ? m.d_eff_row_mult.RawDataReadOnly() : m.row_mult_ptr;
             first_active = need_dyn_bag[static_cast<size_t>(b)] ? m.dyn_first_active_row : m.first_active_row;
           }
-          EnsembleLaunchMulticlassGradients(
-              m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w, d_rm,
-              first_active, num_class_, num_data_,
-              mc_grad_bufs_[b].RawData(), mc_hess_bufs_[b].RawData(), grad_stream);
+          const bool batched = m.config.trees_per_gradient > 1;
+          const size_t gh_elems = static_cast<size_t>(num_data_) * static_cast<size_t>(num_class_);
+          if (batched && m.batch_grads.Size() < gh_elems) {
+            m.batch_grads.Resize(gh_elems);
+            m.batch_hess.Resize(gh_elems);
+          }
+          const int pb = pool_index[static_cast<size_t>(b)];
+          CUDAVector<score_t>& grads = batched ? m.batch_grads : mc_grad_bufs_[pb];
+          CUDAVector<score_t>& hess = batched ? m.batch_hess : mc_hess_bufs_[pb];
+          member_grads[static_cast<size_t>(b)] = grads.RawData();
+          member_hess[static_cast<size_t>(b)] = hess.RawData();
+          if (!m.ReuseBatchGradients(num_class_)) {
+            EnsembleLaunchMulticlassGradients(
+                m.cuda_scores.RawDataReadOnly(), cuda_labels_.RawDataReadOnly(), d_w, d_rm,
+                first_active, num_class_, num_data_, grads.RawData(), hess.RawData(), grad_stream);
+          }
           if (ns > 1) {
             CUDASUCCESS_OR_FATAL(cudaEventRecord(mc_grad_ready_events_[b], grad_stream));
             for (int r = 1; r < ns; ++r) {
@@ -3461,12 +3540,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
             if (slots_[w]->SlotWillUseLegacyStream0()) {
               std::lock_guard<std::mutex> lk(legacy_stream0_mu);
-              slots_[w]->StartTrainAsync(mc_grad_bufs_[b].RawDataReadOnly() + plane_off,
-                                         mc_hess_bufs_[b].RawDataReadOnly() + plane_off,
+              slots_[w]->StartTrainAsync(member_grads[static_cast<size_t>(b)] + plane_off,
+                                         member_hess[static_cast<size_t>(b)] + plane_off,
                                          is_first_tree, nullptr, 0, &states[static_cast<size_t>(w)]);
             } else {
-              slots_[w]->StartTrainAsync(mc_grad_bufs_[b].RawDataReadOnly() + plane_off,
-                                         mc_hess_bufs_[b].RawDataReadOnly() + plane_off,
+              slots_[w]->StartTrainAsync(member_grads[static_cast<size_t>(b)] + plane_off,
+                                         member_hess[static_cast<size_t>(b)] + plane_off,
                                          is_first_tree, nullptr, 0, &states[static_cast<size_t>(w)]);
             }
             slot_cur_c[static_cast<size_t>(w)] = c;
@@ -3602,7 +3681,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
 
         // 5. Join sibling slots onto member's lead stream s0 (strictly ordering all C score updates and
-        //    mc_grad_bufs_[b] reads before valid-loss evaluation and next-iter gradients).
+        //    gradient reads before valid-loss evaluation and next-iter gradients).
         std::vector<bool> batch_has_metric(static_cast<size_t>(B), false);
         for (int b = 0; b < B; ++b) {
           const int k = batch_members[static_cast<size_t>(b)];
@@ -3645,7 +3724,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           // lead-slot change or multi-batch rotation strictly orders next-iter reads after this iter.
           CUDASUCCESS_OR_FATAL(cudaEventRecord(mc_member_done_events_[k], eval_stream));
           member_mc_done_recorded[static_cast<size_t>(k)] = 1u;
-          mc_grad_buf_last_member[static_cast<size_t>(b)] = k;
+          if (pool_index[static_cast<size_t>(b)] >= 0) {
+            mc_grad_buf_last_member[static_cast<size_t>(pool_index[static_cast<size_t>(b)])] = k;
+          }
         }
         if (!defer_valid_loss_d2h) {
           for (int b = 0; b < B; ++b) {
@@ -3921,10 +4002,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       // Reserve 15% of the wall-clock budget for Phase 2 oblivious members when both Phase 1 and Phase 2 exist.
       const bool reserve_phase2 = has_deadline && !oblivious_members.empty() &&
                                   (static_cast<int>(oblivious_members.size()) < K);
+      // an external deadline can leave less than the full limit (a shard, a second training of members)
+      const double budget_sec =
+          std::min(clamped_limit_sec, std::chrono::duration<double>(train_deadline - t_deadline_start).count());
       const auto phase1_deadline =
           reserve_phase2
               ? (t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                        std::chrono::duration<double>(clamped_limit_sec * 0.85)))
+                                        std::chrono::duration<double>(budget_sec * 0.85)))
               : train_deadline;
       auto is_phase1_deadline_hit = [&]() -> bool {
         if (!has_deadline) return false;
@@ -4360,10 +4444,14 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (ob_workers <= 1) {
           run_ob_worker(0);
         } else {
+          const int saved_omp_threads = OMP_NUM_THREADS();
           std::vector<std::thread> workers;
           workers.reserve(static_cast<size_t>(ob_workers - 1));
           for (int w = 1; w < ob_workers; ++w) {
-            workers.emplace_back(run_ob_worker, w);
+            workers.emplace_back([&, w, saved_omp_threads]() {
+              const ScopedOmpNumThreads omp_guard(saved_omp_threads);
+              run_ob_worker(w);
+            });
           }
           run_ob_worker(0);
           for (auto& th : workers) {
@@ -4751,6 +4839,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   result.stats.train_ms =
       std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
   result.stats.time_limit_reached = time_limit_hit.load(std::memory_order_relaxed);
+  result.deadline = train_deadline;
   result.stats.peak_vram_mb = static_cast<double>(total_vram > min_free_vram ? total_vram - min_free_vram : 0) /
                               (1024.0 * 1024.0);
 
@@ -4796,7 +4885,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const bool apply_softmax = !oof_raw_score;
       for (int k = 0; k < K; ++k) {
         MemberState& m = *members_[k];
-        if (!IsCVMember(m) || m.valid_cnt <= 0) {
+        if (!IsCVMember(m) || m.valid_cnt <= 0 || m.trees.empty()) {
           continue;
         }
         const size_t group_offset =
@@ -4811,7 +4900,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const bool apply_sig = (!oof_raw_score && obj_kind_ == ObjKind::kBinary);
       for (int k = 0; k < K; ++k) {
         MemberState& m = *members_[k];
-        if (!IsCVMember(m) || m.valid_cnt <= 0) {
+        if (!IsCVMember(m) || m.valid_cnt <= 0 || m.trees.empty()) {
           continue;
         }
         const size_t group_offset = static_cast<size_t>(m.spec.oof_group) * static_cast<size_t>(num_data_);
@@ -4824,12 +4913,19 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     CopyFromCUDADeviceToHost<double>(result.oof_predictions.data(), d_oof_all.RawDataReadOnly(),
                                      total_oof, __FILE__, __LINE__);
-    // Ensure unstarted 0-tree CV members report NaN OOF rather than init_score/0.0 so OOF never
-    // disagrees with an empty exported booster or silently corrupts downstream selectors.
+    // The rows of a fold are those of its last member with trees in the group. Without one they are NaN rather than
+    // init_score/0.0, so OOF never disagrees with an empty exported booster or silently corrupts downstream selectors.
+    std::set<std::pair<int, int>> filled;
+    for (int k = 0; k < K; ++k) {
+      const MemberState& m = *members_[k];
+      if (IsCVMember(m) && !m.trees.empty()) {
+        filled.insert({m.spec.oof_group, m.spec.fold_id});
+      }
+    }
     const double kNan = std::numeric_limits<double>::quiet_NaN();
     for (int k = 0; k < K; ++k) {
       MemberState& m = *members_[k];
-      if (!IsCVMember(m) || m.valid_cnt <= 0 || !m.trees.empty()) {
+      if (!IsCVMember(m) || m.valid_cnt <= 0 || filled.count({m.spec.oof_group, m.spec.fold_id}) > 0) {
         continue;
       }
       const auto& v_rows = host_fold_valid_rows_[static_cast<size_t>(m.spec.fold_id)];
@@ -4856,6 +4952,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   result.models.resize(static_cast<size_t>(K));
   result.best_iterations.resize(static_cast<size_t>(K), 0);
   result.member_train_priors.resize(static_cast<size_t>(K), 0.0);
+  result.member_has_split.resize(static_cast<size_t>(K), false);
   result.global_best_iteration = global_best_iter;
   for (int k = 0; k < K; ++k) {
     MemberState& m = *members_[k];
@@ -4877,20 +4974,40 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           const double ratio = m.best_dart_cum_scale[idx] / m.dart_cum_scale[idx];
           if (std::fabs(ratio - 1.0) > 1e-15) {
             m.trees[idx]->Shrinkage(ratio);
+            if (idx == 0 && std::fabs(m.dart_tree0_bias) > kEpsilon) {
+              const double prev_shrink = m.trees[idx]->shrinkage();
+              m.trees[idx]->AddBias(m.dart_tree0_bias * (1.0 - ratio));
+              m.trees[idx]->SetShrinkage(prev_shrink);
+            }
           }
         }
       }
       m.trees.resize(n_restore);
     }
-    // no retry without the ridge here (GBDT::TrainTreeRidgeFallback): say why such a binary member has no split
-    if (obj_kind_ == ObjKind::kBinary && m.config.ResolvedQuantMode() == QuantMode::kFixedPoint &&
-        std::none_of(m.trees.begin(), m.trees.end(),
-                     [](const std::unique_ptr<Tree>& tree) { return tree->num_leaves() > 1; })) {
-      Log::Warning("Ensemble member %d has no split. Fixed-point quantized training (quant_mode=fixedpoint, also "
-                   "chosen by deterministic=true) charges every split a safety term, which under very unequal class "
-                   "weights can be more than any split gains; batched ensemble training does not train without it. "
-                   "quant_mode=none does",
-                   k);
+    result.member_has_split[static_cast<size_t>(k)] = HasSplit(m.trees);
+    // the counterpart of GBDT::TrainTreeRidgeFallback for members, see TrainRetryingSplitless
+    const bool has_labels_to_split =
+        obj_kind_ == ObjKind::kBinary ? m.need_train
+                                      : obj_kind_ == ObjKind::kMulticlass &&
+                                            std::count(m.class_need_train.begin(), m.class_need_train.end(), 1) > 1;
+    if (!quant_ridge_off_ && has_labels_to_split && m.config.ResolvedQuantMode() == QuantMode::kFixedPoint &&
+        !m.trees.empty() && !result.member_has_split[static_cast<size_t>(k)]) {
+      // mean early stopping shares one best round between all members, so one of them is not trained again
+      if (obj_kind_ == ObjKind::kBinary && !soft_labels_ && !use_mean_es &&
+          FalcataPlan::FromConfig(m.config).ridge_retries > 0) {
+        result.splitless_retry_members.push_back(k);
+      } else {
+        ++result.splitless_warned;
+      }
+    }
+    if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary && !soft_labels_ &&
+        m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0 &&
+        m.config.asl_gamma_neg <= 0.0 && m.config.binary_pos_margin <= 0.0) {
+      for (auto& tree : m.trees) {
+        if (tree != nullptr) {
+          tree->RecomputeInternalValuesFromLeaves();
+        }
+      }
     }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
         m.config, *train_data_, member_obj, std::move(m.trees), /*num_tree_per_iteration=*/num_class_);
@@ -4939,6 +5056,15 @@ void CUDAEnsembleTrainer::DartDropForMember(MemberState* m, cudaStream_t stream)
     cached_trees.reserve(m->dart_drop_index.size());
     for (int idx : m->dart_drop_index) {
       Tree* t = m->trees[static_cast<size_t>(idx)].get();
+      if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+        const double prev_shrink = t->shrinkage();
+        if (t->is_cuda_tree()) {
+          static_cast<CUDATree*>(t)->AddBiasOnStream(-m->dart_tree0_bias, stream);
+        } else {
+          t->AddBias(-m->dart_tree0_bias);
+        }
+        t->SetShrinkage(prev_shrink);
+      }
       if (t->is_cuda_tree()) {
         static_cast<CUDATree*>(t)->ShrinkageOnStream(-1.0, stream);
       } else {
@@ -4999,6 +5125,18 @@ void CUDAEnsembleTrainer::DartRestoreDroppedForMember(MemberState* m, cudaStream
   if (!cached_idx.empty()) {
     m->dart_cache->ApplyFusedScoreDelta(cached_idx, cached_trees, m->cuda_scores.RawData(), stream);
   }
+  for (int idx : m->dart_drop_index) {
+    if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+      Tree* t = m->trees[0].get();
+      const double prev_shrink = t->shrinkage();
+      if (t->is_cuda_tree()) {
+        static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
+      } else {
+        t->AddBias(m->dart_tree0_bias);
+      }
+      t->SetShrinkage(prev_shrink);
+    }
+  }
   m->dart_drop_index.clear();
 }
 
@@ -5040,6 +5178,18 @@ void CUDAEnsembleTrainer::DartNormalizeForMember(MemberState* m, cudaStream_t st
     }
     if (!cached_idx.empty()) {
       m->dart_cache->ApplyFusedScoreDelta(cached_idx, cached_trees, m->cuda_scores.RawData(), stream);
+    }
+    for (int idx : m->dart_drop_index) {
+      if (idx == 0 && std::fabs(m->dart_tree0_bias) > kEpsilon) {
+        Tree* t = m->trees[0].get();
+        const double prev_shrink = t->shrinkage();
+        if (t->is_cuda_tree()) {
+          static_cast<CUDATree*>(t)->AddBiasOnStream(m->dart_tree0_bias, stream);
+        } else {
+          t->AddBias(m->dart_tree0_bias);
+        }
+        t->SetShrinkage(prev_shrink);
+      }
     }
   }
   m->dart_cum_scale.push_back(1.0);
@@ -5176,6 +5326,133 @@ std::string RewriteBaseParamsForSingleGPU(const std::string& base_params, const 
   return out;
 }
 
+/*! \brief What one trainer is built from, apart from its members. */
+struct EnsembleTrainerInputs {
+  const Dataset* train_data;
+  const std::string& base_params;
+  const uint8_t* fold_ids;
+  const uint8_t* base_row_mult;
+  const uint8_t* base_exempt_fold;
+  bool is_multigpu_shard;
+  int force_constant_hessian;
+  bool is_shared_gpu_shard;
+};
+
+/*! \brief Replace member `k` of `out` by member `j` of `retry`, with its validation metrics and OOF rows. */
+void TakeRetriedMember(EnsembleTrainResult* out, EnsembleTrainResult* retry, const size_t k, const size_t j,
+                       const bool owns_oof_fold, const EnsembleMemberSpec& spec, const uint8_t* fold_ids,
+                       const data_size_t num_data) {
+  out->models[k] = std::move(retry->models[j]);
+  out->member_has_split[k] = true;
+  out->best_iterations[k] = retry->best_iterations[j];
+  if (!out->valid_metrics.empty() && !retry->valid_metrics.empty()) {
+    const size_t num_members = out->models.size();
+    const size_t num_retried = retry->models.size();
+    const size_t rows = out->valid_metrics.size() / num_members;
+    const size_t retry_rows = retry->valid_metrics.size() / num_retried;
+    // a member that stopped earlier keeps its last value
+    for (size_t it = rows; it < retry_rows; ++it) {
+      for (size_t m = 0; m < num_members; ++m) {
+        const double last = out->valid_metrics[(it - 1) * num_members + m];
+        out->valid_metrics.push_back(last);
+      }
+    }
+    for (size_t it = 0; it < std::max(rows, retry_rows); ++it) {
+      out->valid_metrics[it * num_members + k] =
+          retry->valid_metrics[std::min(it, retry_rows - 1) * num_retried + j];
+    }
+  }
+  if (owns_oof_fold && !out->oof_predictions.empty() && !retry->oof_predictions.empty()) {
+    const size_t offset = static_cast<size_t>(spec.oof_group) * static_cast<size_t>(num_data);
+    for (data_size_t row = 0; row < num_data; ++row) {
+      if (fold_ids[row] == spec.fold_id) {
+        out->oof_predictions[offset + static_cast<size_t>(row)] =
+            retry->oof_predictions[offset + static_cast<size_t>(row)];
+      }
+    }
+  }
+}
+
+/*!
+ * \brief CUDAEnsembleTrainer::Train, followed by one more training of the binary fixed-point members that
+ *        came out without a split, without the mode's safety term (as GBDT::TrainTreeRidgeFallback does for
+ *        a single model). The members keep their folds, rows, sampling and seeds; one that still has no split
+ *        keeps its first model.
+ */
+EnsembleTrainResult TrainRetryingSplitless(
+    const EnsembleTrainerInputs& in, const std::vector<EnsembleMemberSpec>& members,
+    const bool shared_feature_sampling, const int num_iterations, const int early_stopping_rounds,
+    const EnsembleEarlyStoppingMode es_mode, const bool return_oof, const bool oof_raw_score,
+    const EnsembleValidMetricKind valid_metric_kind, const int num_oof_groups, const bool need_valid_metrics,
+    const double time_limit_sec, CUDAEnsembleTrainer::MultiGPUValidMeanBarrier* mean_es_barrier,
+    const int barrier_max_iters,
+    const std::vector<int>* shard_orig_member_ids, const bool has_external_deadline,
+    const std::chrono::steady_clock::time_point external_deadline) {
+  const auto train = [&](const std::vector<EnsembleMemberSpec>& specs, const bool shared_sampling,
+                         const bool ridge_off, const bool external,
+                         const std::chrono::steady_clock::time_point deadline) {
+    CUDAEnsembleTrainer trainer(in.train_data, in.base_params, specs, in.fold_ids, in.base_row_mult,
+                                shared_sampling, in.base_exempt_fold, in.is_multigpu_shard,
+                                in.force_constant_hessian, in.is_shared_gpu_shard, ridge_off);
+    return trainer.Train(num_iterations, early_stopping_rounds, es_mode, return_oof, oof_raw_score,
+                         valid_metric_kind, num_oof_groups, need_valid_metrics, time_limit_sec,
+                         mean_es_barrier, barrier_max_iters, shard_orig_member_ids, external, deadline);
+  };
+  EnsembleTrainResult out =
+      train(members, shared_feature_sampling, /*ridge_off=*/false, has_external_deadline, external_deadline);
+  const std::vector<int> splitless = std::move(out.splitless_retry_members);
+  if (splitless.empty()) {
+    return out;
+  }
+  // the second training ends where the first one's time limit ends
+  const bool has_deadline = has_external_deadline || time_limit_sec > 0.0;
+  if (out.stats.time_limit_reached || (has_deadline && DeadlineNow() >= out.deadline)) {
+    out.stats.time_limit_reached = true;
+    out.splitless_warned += static_cast<int>(splitless.size());
+    return out;
+  }
+  std::vector<EnsembleMemberSpec> specs;
+  specs.reserve(splitless.size());
+  for (const int k : splitless) {
+    specs.push_back(members[static_cast<size_t>(k)]);
+  }
+  EnsembleTrainResult retry =
+      train(specs, out.stats.shared_feature_sampling, /*ridge_off=*/true, has_deadline, out.deadline);
+
+  // the OOF rows of a (group, fold) are those of its last member with trees
+  std::vector<bool> owns_oof_fold(members.size(), false);
+  std::set<std::pair<int, int>> owned;
+  for (size_t k = members.size(); k-- > 0;) {
+    if (members[k].fold_id >= 0 && out.models[k]->NumberOfTotalModel() > 0) {
+      owns_oof_fold[k] = owned.insert({members[k].oof_group, members[k].fold_id}).second;
+    }
+  }
+  int repaired = 0;
+  for (size_t j = 0; j < splitless.size(); ++j) {
+    const size_t k = static_cast<size_t>(splitless[j]);
+    if (!retry.member_has_split[j]) {
+      if (retry.stats.time_limit_reached) {
+        ++out.splitless_warned;
+      }
+      continue;
+    }
+    TakeRetriedMember(&out, &retry, k, j, owns_oof_fold[k], members[k], in.fold_ids, in.train_data->num_data());
+    ++repaired;
+  }
+  if (repaired > 0) {
+    Log::Info("%d ensemble member(s) had no split worth more than the safety term of fixed-point quantized "
+              "training; they are grown without the term", repaired);
+  }
+  out.stats.completed_iterations = std::max(out.stats.completed_iterations, retry.stats.completed_iterations);
+  out.stats.total_trees_trained += retry.stats.total_trees_trained;
+  out.stats.idle_member_steps += retry.stats.idle_member_steps;
+  out.stats.peak_vram_mb = std::max(out.stats.peak_vram_mb, retry.stats.peak_vram_mb);
+  out.stats.slot_init_ms += retry.stats.slot_init_ms;
+  out.stats.train_ms += retry.stats.train_ms;
+  out.stats.time_limit_reached = retry.stats.time_limit_reached;
+  return out;
+}
+
 struct ScopedCUDADeviceRestore {
   int prev_dev = -1;
   bool active = false;
@@ -5237,6 +5514,7 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
     const int num_oof_groups,
     const bool need_valid_metrics,
     const double time_limit_sec) {
+  CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(members, dev);
   ScopedCUDADeviceRestore dev_guard;
   SetCUDADevice(dev, __FILE__, __LINE__);
   const int parent_dev = train_data->gpu_device_id();
@@ -5254,13 +5532,47 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
     owned_ds->CopySubrowToDevice(train_data, all_rows.data(), num_data, true, dev);
     target_ds = owned_ds.get();
   }
-  CUDAEnsembleTrainer trainer(target_ds, single_params, members, fold_ids, base_row_mult,
-                              shared_feature_sampling, base_exempt_fold);
-  return trainer.Train(num_iterations, early_stopping_rounds, es_mode, return_oof, oof_raw_score,
-                       valid_metric_kind, num_oof_groups, need_valid_metrics, time_limit_sec);
+  const EnsembleTrainerInputs inputs{target_ds, single_params, fold_ids, base_row_mult, base_exempt_fold,
+                                     /*is_multigpu_shard=*/false, /*force_constant_hessian=*/-1,
+                                     /*is_shared_gpu_shard=*/false};
+  EnsembleTrainResult out = TrainRetryingSplitless(
+      inputs, members, shared_feature_sampling, num_iterations, early_stopping_rounds, es_mode, return_oof,
+      oof_raw_score, valid_metric_kind, num_oof_groups, need_valid_metrics, time_limit_sec,
+      /*mean_es_barrier=*/nullptr, /*barrier_max_iters=*/0, /*shard_orig_member_ids=*/nullptr,
+      /*has_external_deadline=*/false, std::chrono::steady_clock::time_point());
+  WarnSplitlessMembers(out);
+  return out;
 }
 
 }  // namespace
+
+void CUDAEnsembleTrainer::ValidateSingleGPUMemberDevices(const std::vector<EnsembleMemberSpec>& members,
+                                                         const int dev) {
+  for (size_t k = 0; k < members.size(); ++k) {
+    if (members[k].param_overrides.empty()) continue;
+    auto ov = Config::Str2Map(members[k].param_overrides.c_str());
+    ParameterAlias::KeyAliasTransform(&ov);
+    const auto id = ov.find("gpu_device_id");
+    if (id != ov.end()) {
+      // an empty value leaves the member's config at the default, which like any negative id means card 0
+      int member_dev = -1;
+      (void)Config::GetInt(ov, "gpu_device_id", &member_dev);
+      if (std::max(0, member_dev) != dev) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu (in training order) sets gpu_device_id=%s, but the ensemble "
+                   "trains on device %d.", k, id->second.c_str(), dev);
+      }
+    }
+    const auto list = ov.find("gpu_device_id_list");
+    if (list == ov.end()) continue;
+    for (const std::string& token : Common::Split(list->second.c_str(), ',')) {
+      int listed = -1;
+      if (!Common::AtoiAndCheck(token.c_str(), &listed) || listed != dev) {
+        Log::Fatal("CUDAEnsembleTrainer: member %zu (in training order) sets gpu_device_id_list=%s, but the "
+                   "ensemble trains on device %d.", k, list->second.c_str(), dev);
+      }
+    }
+  }
+}
 
 EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPU(
     const Dataset* train_data,
@@ -5401,16 +5713,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
       IsRegressionL2Objective(base_cfg.objective) &&
       (train_data->metadata().weights() == nullptr) && !any_mult_gt1;
 
-  // Initialize process-global CUDA plan, FP32 flags, saturation floor, current_device, and
+  // Initialize process-global CUDA plan, saturation floor, current_device, and
   // ranking DCG tables ONCE on the caller thread before launching concurrent GPU workers.
   if (FLC_config_::current_device != lgbm_device_cuda) {
     FLC_config_::current_device = lgbm_device_cuda;
   }
   FalcataPlan::ResolveFromConfig(base_cfg);
   {
-    const bool fp32 = (base_cfg.ResolvedCudaPrecision() == CudaPrecision::kFP32);
-    FalcataFP32HistRequestedFlag() = fp32;
-    FalcataFP32GainEnabledFlag() = fp32;
     int min_sm = std::numeric_limits<int>::max();
     for (int g = 0; g < G; ++g) {
       const int dev_id = gpu_ids[static_cast<size_t>(g)];
@@ -5482,6 +5791,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   std::exception_ptr first_any_error;
   const LogLevel saved_log_level = Log::CurrentLevel();
   const Log::Callback saved_log_cb = Log::CurrentCallBack();
+  const int saved_omp_threads = OMP_NUM_THREADS();
 
   std::vector<std::thread> workers;
   workers.reserve(static_cast<size_t>(G));
@@ -5504,6 +5814,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
     workers.emplace_back([&, g]() {
       Log::ResetLogLevel(saved_log_level);
       Log::ResetCallBack(saved_log_cb);
+      const ScopedOmpNumThreads omp_guard(saved_omp_threads);
       try {
         const int dev = gpu_ids[static_cast<size_t>(g)];
         SetCUDADevice(dev, __FILE__, __LINE__);
@@ -5524,14 +5835,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
         }
         const std::string shard_params = RewriteBaseParamsForSingleGPU(base_params, dev);
         const bool is_shared_gpu = (dev_use_count[static_cast<size_t>(g)] > 1);
-        CUDAEnsembleTrainer trainer(shard_ds, shard_params, shard_specs, fold_ids, base_row_mult,
-                                    eff_shared_feature_sampling, base_exempt_fold,
-                                    /*is_multigpu_shard=*/true,
-                                    /*force_constant_hessian=*/global_is_const_hess ? 1 : 0,
-                                    /*is_shared_gpu_shard=*/is_shared_gpu);
-        shard_results[static_cast<size_t>(g)] = trainer.Train(
-            num_iterations, early_stopping_rounds, es_mode, return_oof, oof_raw_score,
-            valid_metric_kind, eff_oof_groups, need_valid_metrics, time_limit_sec,
+        const EnsembleTrainerInputs inputs{shard_ds, shard_params, fold_ids, base_row_mult, base_exempt_fold,
+                                           /*is_multigpu_shard=*/true,
+                                           /*force_constant_hessian=*/global_is_const_hess ? 1 : 0, is_shared_gpu};
+        shard_results[static_cast<size_t>(g)] = TrainRetryingSplitless(
+            inputs, shard_specs, eff_shared_feature_sampling, num_iterations, early_stopping_rounds, es_mode,
+            return_oof, oof_raw_score, valid_metric_kind, eff_oof_groups, need_valid_metrics, time_limit_sec,
             mean_barrier.get(), use_mean_barrier ? global_max_iters : 0,
             &shards[static_cast<size_t>(g)], has_deadline, shared_deadline);
       } catch (const MultiGPUValidMeanBarrierAborted&) {
@@ -5572,6 +5881,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   merged.models.resize(static_cast<size_t>(K));
   merged.best_iterations.assign(static_cast<size_t>(K), 0);
   merged.member_train_priors.assign(static_cast<size_t>(K), 0.0);
+  merged.member_has_split.assign(static_cast<size_t>(K), false);
   merged.global_best_iteration = use_mean_barrier ? mean_barrier->best_iter() : shard_results[0].global_best_iteration;
 
   int max_completed_iters = 0;
@@ -5627,6 +5937,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
     merged.models[static_cast<size_t>(orig_k)] = std::move(sr.models[static_cast<size_t>(j)]);
     merged.best_iterations[static_cast<size_t>(orig_k)] = sr.best_iterations[static_cast<size_t>(j)];
     merged.member_train_priors[static_cast<size_t>(orig_k)] = sr.member_train_priors[static_cast<size_t>(j)];
+    merged.member_has_split[static_cast<size_t>(orig_k)] = sr.member_has_split[static_cast<size_t>(j)];
 
     if (!merged.valid_metrics.empty() && !sr.valid_metrics.empty() && shard_iters > 0) {
       double last_val = 0.0;
@@ -5688,6 +5999,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   merged.stats.slot_init_ms = max_slot_init_ms;
   merged.stats.train_ms = std::chrono::duration<double, std::milli>(t_wall_end - t_wall_start).count();
   merged.stats.time_limit_reached = any_timeout;
+  for (const EnsembleTrainResult& sr : shard_results) {
+    merged.splitless_warned += sr.splitless_warned;
+  }
+  WarnSplitlessMembers(merged);
   return merged;
 }
 

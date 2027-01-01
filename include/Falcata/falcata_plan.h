@@ -1281,6 +1281,10 @@ struct FalcataPlan {
   FALCATA_EXPORT static bool ReadUnifiedMemory();
   /*! \brief Thread-safe read of the process-global zerocopy_cols policy synchronized with ResolveFromConfig(). */
   FALCATA_EXPORT static int ReadZeroCopyCols();
+  /*! \brief Thread-safe read of the process-global efb_precheck flag synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static bool ReadEFBPrecheck();
+  /*! \brief Thread-safe read of the process-global pin_bins policy synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static int ReadPinBins();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from
@@ -1323,6 +1327,12 @@ FALCATA_EXPORT bool FalcataVerifyEnabled();
  *  - ``smsites=M``  bit mask of the sites ``smcount`` applies to (FalcataSMSite in
  *    Falcata/cuda/cuda_device_sm.hpp; default all; bisects which launch-shape
  *    decision changes a result). The first override at each site is logged.
+ *  - ``treestall=N`` test hook: the CUDA tree's stream pauses N microseconds (at most 100000) before every
+ *    split-by-split tree kernel, so that work which does not wait for that kernel overtakes it; does not change
+ *    any result
+ *  - ``memberstall=N`` test hook: the default CUDA stream pauses N microseconds (at most 100000) before every tree
+ *    of a batched ensemble member, so that a tree which does not wait for work it needs from the default stream
+ *    overtakes it; does not change any result
  *  - ``bynode``     per-split stderr line ``BYNODE`` with the split leaf, its
  *    inner feature and the per-node feature mask that leaf was searched with
  *    (feature_fraction_bynode < 1 or interaction constraints; per-split loop
@@ -1370,6 +1380,8 @@ struct FalcataDebugOptions {
   bool r3fault = false;
   bool r3rebuild = false;
   int64_t vramfree_mib = -1;  // -1 = the real free memory
+  int treestall_us = 0;  // 0 = no pause
+  int memberstall_us = 0;  // 0 = no pause
   int smcount = -1;  // -1 = the device's real multiprocessor count
   unsigned smsites = ~0u;  // the sites smcount applies to (FalcataSMSite)
   std::string predict_kernel;       // "" = the CUDA predictor's own plan

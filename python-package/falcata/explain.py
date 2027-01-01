@@ -26,6 +26,7 @@ from .basic import (
     _c_str,
     _canonical_sparse,
     _data_from_pandas,
+    _is_higher_better,
     _param_dict_to_str,
     _safe_call,
 )
@@ -165,6 +166,8 @@ def partial_dependence(
     raw_score : bool, optional
         If True, compute PDP in raw margin space; if False, apply model output transform
         (e.g. probability, exp rate). Defaults to True for ``'recursion'`` and False for ``'brute'``.
+        For random forests, raw scores are the average over the trees with ``'recursion'``, and their sum with
+        ``'brute'``, as in ``predict(raw_score=True)``.
     sample_weight : array-like of shape (n_samples,), optional
         Non-negative observation weights for ``method='brute'``.
     start_iteration : int, default=0
@@ -551,9 +554,9 @@ def gbm_step(
     """Cross-validated step-wise tree-count selection mirroring R ``dismo::gbm.step`` (Elith et al. 2008).
 
     Evaluates ``n_folds``-fold cross-validation using Falcata's native batched CV engine (CPU or CUDA),
-    tracks mean CV deviance and fold standard error at ``step_size`` milestones from ``init_trees`` up to
-    ``max_trees``, stops when CV loss ceases to improve past ``tolerance``, and refits a single final
-    ``Booster`` on the full dataset with ``best_iteration`` trees.
+    tracks the mean CV metric and its fold standard error at ``step_size`` milestones from ``init_trees`` up to
+    ``max_trees``, stops when the metric ceases to improve (up for metrics such as AUC, down for losses), and
+    refits a single final ``Booster`` on the full dataset with ``best_iteration`` trees.
     """
     if n_folds < 2:
         raise ValueError(f"n_folds must be >= 2, got {n_folds}.")
@@ -640,27 +643,31 @@ def gbm_step(
     cv_std = all_std[step_idx]
     cv_se = cv_std / np.sqrt(float(n_folds))
 
-    # Apply dismo tolerance rule along milestones (lower metric is better for deviance/loss metrics)
-    tol_val = (float(tolerance) * abs(float(cv_mean[0]))) if tolerance_method == "auto" else float(tolerance)
+    # Compare the steps by a loss: the metric itself, or its negative where a higher value is better
+    higher_better = _is_higher_better(metric_name.split(" ", 1)[-1])
+    cv_loss = -cv_mean if higher_better else cv_mean
+
+    # Apply dismo tolerance rule along milestones
+    tol_val = (float(tolerance) * abs(float(cv_loss[0]))) if tolerance_method == "auto" else float(tolerance)
     best_step = 0
-    for s in range(1, len(cv_mean)):
-        if cv_mean[s] < cv_mean[best_step] - tol_val:
+    for s in range(1, len(cv_loss)):
+        if cv_loss[s] < cv_loss[best_step] - tol_val:
             best_step = s
-        elif cv_mean[s] < cv_mean[best_step]:
+        elif cv_loss[s] < cv_loss[best_step]:
             best_step = s
         else:
             # First step that worsens relative to running minimum ends step-wise expansion if followed by non-improvement
             if s >= best_step + 2:
                 break
 
-    # Refine to exact best iteration within [1, cv_trees[best_step]] (or global min across evaluated milestones)
-    global_best_step = int(np.argmin(cv_mean))
+    # Refine to exact best iteration within [1, cv_trees[best_step]] (or global best across evaluated milestones)
+    global_best_step = int(np.argmin(cv_loss))
     best_iter = int(cv_trees[global_best_step])
     best_score = float(cv_mean[global_best_step])
     best_se = float(cv_se[global_best_step])
 
-    # 1-SE rule: smallest milestone whose mean CV loss is <= best_score + best_se
-    within_1se = np.where(cv_mean <= best_score + best_se)[0]
+    # 1-SE rule: smallest milestone whose mean CV metric is within best_se of the best one
+    within_1se = np.where(cv_loss <= cv_loss[global_best_step] + best_se)[0]
     one_se_iter = int(cv_trees[int(within_1se[0])]) if within_1se.size > 0 else best_iter
 
     # Refit single final model on the full dataset with best_iter trees

@@ -229,6 +229,10 @@ class FalcataError(Exception):
 LightGBMError = FalcataError
 
 
+class _LabelColumnChanged(FalcataError):
+    """Restoring saved labels would expose the original target as a feature."""
+
+
 def _is_zero(x: float) -> bool:
     return -ZERO_THRESHOLD <= x <= ZERO_THRESHOLD
 
@@ -633,6 +637,11 @@ def _is_2d_collection(data: Any) -> bool:
     return _is_numpy_2d_array(data) or _is_2d_list(data) or isinstance(data, pd_DataFrame)
 
 
+def _arrow_label_columns(frame: Any) -> List[Any]:
+    """Return the columns of a Polars frame or an Arrow table."""
+    return frame.get_columns() if hasattr(frame, "get_columns") else frame.columns
+
+
 def _label_matrix_to_numpy(label: Any, dtype: "np.typing.DTypeLike" = np.float32) -> Optional[np.ndarray]:
     """Return a label with several columns as a 2-D array [n_samples, n_targets], and None for any other label.
 
@@ -652,10 +661,9 @@ def _label_matrix_to_numpy(label: Any, dtype: "np.typing.DTypeLike" = np.float32
         shape = _arrow_dataframe_shape(label)
         if shape is None or shape[1] <= 1:
             return None
-        frame: Any = label
         # column by column: the to_numpy() of polars Series and pyarrow ChunkedArrays turns nulls into NaN (None in an
         # object array) and needs neither pandas nor pyarrow
-        columns = frame.get_columns() if hasattr(frame, "get_columns") else frame.columns
+        columns = _arrow_label_columns(label)
         matrix = np.column_stack([np.asarray(column.to_numpy(), dtype=dtype) for column in columns])
     elif isinstance(label, list) and len(label) > 0 and isinstance(label[0], (list, tuple, np.ndarray)):
         matrix = np.asarray(label)
@@ -725,6 +733,13 @@ def _cint64_array_to_numpy(*, cptr: "ctypes._Pointer", length: int) -> np.ndarra
         return np.ctypeslib.as_array(cptr, shape=(length,)).copy()
     else:
         raise RuntimeError("Expected int64 pointer")
+
+
+def _is_higher_better(metric_name: str) -> bool:
+    """Whether a higher value of a built-in metric is better."""
+    return metric_name in ("r2", "pearson") or metric_name.startswith(
+        ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
+    )
 
 
 def _c_str(string: str) -> ctypes.c_char_p:
@@ -1064,6 +1079,7 @@ def _validate_int32_id_array(data: Any, name: str) -> None:
 
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
+    "_label_index": _C_API_DTYPE_INT32,
     "label": _C_API_DTYPE_FLOAT32,
     "label_matrix": _C_API_DTYPE_FLOAT32,
     "label_upper_bound": _C_API_DTYPE_FLOAT32,
@@ -2923,7 +2939,7 @@ class Dataset:
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
-        self.label = label
+        self._label: Optional[_FALCATA_LabelType] = label
         self._raw_label: Optional[_FALCATA_LabelType] = label
         self.reference = reference
         self.weight = weight
@@ -2953,6 +2969,7 @@ class Dataset:
         self._params_back_up: Optional[Dict[str, Any]] = None
         self.version = 0
         self._label_matrix_cache: Optional[Tuple[int, int, Optional[np.ndarray]]] = None
+        self._file_label_index: Optional[int] = None
         self._start_row = 0  # Used when pushing rows one by one.
         # By default, Falcata assigns features names like Column_0, Column_1, etc.
         # These may be overridden during construction if that raw training data is in a format
@@ -2967,6 +2984,32 @@ class Dataset:
             self._free_handle()
         except AttributeError:
             pass
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        """Accept unconstructed datasets pickled with a public label field."""
+        if "label" in state:
+            state["_label"] = state.pop("label")
+        if "_raw_label" not in state:
+            Dataset.__init__(self, data=state["data"], label=state.get("_label"))
+        state.setdefault("_file_label_index", None)
+        self.__dict__.update(state)
+
+    @property
+    def label(self) -> Optional[_FALCATA_LabelType]:
+        """The input before construction, then a detached copy of the native first target on demand."""
+        if self._label is None:
+            if self._handle is not None:
+                self._label = self.get_field("label")
+            elif isinstance(self._raw_label, np.ndarray):
+                # Between freeing the handle and rebuilding, expose the same first target as get_field("label").
+                raw = self._raw_label
+                first = raw[:, 0] if raw.ndim == 2 else raw
+                self._label = np.nan_to_num(first, posinf=1e38, neginf=-1e38)
+        return self._label
+
+    @label.setter
+    def label(self, value: Optional[_FALCATA_LabelType]) -> None:
+        self._label = value
 
     def _create_sample_indices(self, *, total_nrow: int) -> np.ndarray:
         """Get an array of randomly chosen indices from this ``Dataset``.
@@ -3330,6 +3373,7 @@ class Dataset:
         _validate_params_if_strict(params)
         params_str = _param_dict_to_str(params)
         self.params = params
+        file_index = self._file_label_index
         # process for reference dataset
         ref_dataset = None
         if isinstance(reference, Dataset):
@@ -3351,6 +3395,15 @@ class Dataset:
                     ctypes.byref(self._handle),
                 )
             )
+            if label is None or file_index is not None:
+                idx = self.get_field("_label_index")
+                assert idx is not None
+                actual_index = int(idx[0])
+                # A binary cache selects no text column. Keep the original position across cache loads.
+                if file_index is None:
+                    file_index = actual_index
+                elif actual_index >= 0 and actual_index != file_index:
+                    raise _LabelColumnChanged("Cannot change label_column on rebuild. Create a new Dataset instead.")
         elif _is_scipy_csr(data_obj):
             self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
         elif _is_scipy_csc(data_obj):
@@ -3384,7 +3437,8 @@ class Dataset:
                 raise TypeError(f"Cannot initialize Dataset from {type(data_obj).__name__}") from err
         if label is not None:
             self.set_label(label)
-        if self.get_label() is None:
+        self._file_label_index = file_index
+        if self._field_length("label") == 0:
             raise ValueError("Label should not be None")
         if weight is not None:
             self.set_weight(weight)
@@ -3889,7 +3943,7 @@ class Dataset:
             return self
         saved_state = (
             self.data,
-            self.label,
+            self._label,
             self._raw_label,
             self.weight,
             self.group,
@@ -3912,10 +3966,11 @@ class Dataset:
             self._need_slice,
             self.version,
             self._start_row,
+            self._file_label_index,
         )
         try:
             return self._construct()
-        except BaseException:
+        except BaseException as error:
             # Free any incomplete native handle created before a later step (such as a wrong-length
             # field) failed, and restore Python-side state so retries fail consistently or succeed
             # cleanly once the bad field/parameter is fixed.
@@ -3929,7 +3984,7 @@ class Dataset:
                 self._handle = None
                 (
                     self.data,
-                    self.label,
+                    self._label,
                     self._raw_label,
                     self.weight,
                     self.group,
@@ -3952,7 +4007,11 @@ class Dataset:
                     self._need_slice,
                     self.version,
                     self._start_row,
+                    self._file_label_index,
                 ) = saved_state
+                if isinstance(error, _LabelColumnChanged):
+                    # Direct construction and cv() have no train() cleanup to undo the parameter update.
+                    self._reverse_update_params()
             raise
 
     def _construct(self) -> "Dataset":
@@ -4042,7 +4101,7 @@ class Dataset:
                         self.set_weight(self.weight)
                     elif self._weight_cleared:
                         self.set_field("weight", None)
-                    if self.get_label() is None:
+                    if self._field_length("label") == 0:
                         raise ValueError("Label should not be None.")
                     if (
                         isinstance(self._predictor, _InnerPredictor)
@@ -4074,6 +4133,7 @@ class Dataset:
                 self.data = None
                 self._raw_label = None
             self.feature_name = self.get_feature_name()
+            self._params_back_up = None
         return self
 
     def create_valid(
@@ -4211,15 +4271,16 @@ class Dataset:
         return self._label_matrix_cache[2]
 
     def _free_handle_to_rebuild(self) -> "Dataset":
-        """Free the handle of a Dataset that is constructed again from its raw data, keeping all of its labels.
-
-        ``self._raw_label`` holds them if the user gave them. If they came from a file or from the Dataset that this one
-        is a subset of, ``self.label`` has only the first target, without its NaNs.
-        """
-        if self._handle is not None and self._raw_label is None and self.label is not None:
-            label_matrix = self.get_field("label_matrix")
-            if label_matrix is not None and (label_matrix.ndim > 1 or np.isnan(label_matrix).any()):
-                self._raw_label = label_matrix
+        """Keep the native labels for reconstruction, including all targets and missing values."""
+        if self._handle is not None:
+            labels = self.get_field("label_matrix")
+            if labels is not None:
+                # Restore infinities for native validation. Finite labels at the clamp limit are
+                # indistinguishable from infinities and face the same checks after a rebuild.
+                limit = np.float32(1e38)
+                labels[labels >= limit] = np.inf
+                labels[labels <= -limit] = -np.inf
+            self._raw_label = labels
         return self._free_handle()
 
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
@@ -4230,10 +4291,10 @@ class Dataset:
             return self
 
         def update() -> None:
+            self._params_back_up = deepcopy(self.params) or {}
             if not self.params:
                 self.params = params
             else:
-                self._params_back_up = deepcopy(self.params)
                 self.params.update(params)
 
         if self._handle is None:
@@ -4253,10 +4314,17 @@ class Dataset:
         return self
 
     def _reverse_update_params(self) -> "Dataset":
-        if self._handle is None:
-            self.params = deepcopy(self._params_back_up)
+        if self._handle is None and self._params_back_up is not None:
+            self.params = self._params_back_up
             self._params_back_up = None
         return self
+
+    def _field_updated(self, field_name: str) -> None:
+        self.version += 1
+        if field_name.strip() in {"label", "target"}:
+            self._file_label_index = None
+            self._label = None
+            self._raw_label = None
 
     def set_field(
         self,
@@ -4279,6 +4347,8 @@ class Dataset:
         """
         if self._handle is None:
             raise Exception(f"Cannot set {field_name} before construct dataset")
+        if field_name == "_label_index":
+            raise FalcataError("_label_index is read-only")
         if data is None:
             # set to None
             _safe_call(
@@ -4302,7 +4372,7 @@ class Dataset:
                     _extract_arrow_stream_capsule_pointer(pycapsule),
                 )
             )
-            self.version += 1
+            self._field_updated(field_name)
             return self
 
         dtype: "np.typing.DTypeLike"
@@ -4356,7 +4426,7 @@ class Dataset:
                 ctypes.c_int(type_data),
             )
         )
-        self.version += 1
+        self._field_updated(field_name)
         return self
 
     def get_field(self, field_name: str) -> Optional[np.ndarray]:
@@ -4585,14 +4655,18 @@ class Dataset:
                 label_array = np.ravel(label_matrix, order="F")
             elif isinstance(label, pd_DataFrame):
                 label_array = np.ravel(_pandas_to_numpy(label, target_dtype=np.float32))
+            elif _is_arrow_dataframe(label):
+                columns = _arrow_label_columns(label)
+                if len(columns) != 1:
+                    raise ValueError("Expected at least one label column")
+                label_array = np.asarray(columns[0].to_numpy(), dtype=np.float32)
             elif _is_arrow_object(label):
                 label_array = label
             else:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
             self.set_field("label", label_array)
-            self.label = self.get_field("label")  # original values can be modified at cpp side
-            self._raw_label = None if self.free_raw_data else label
         else:
+            self._file_label_index = None
             self.label = label
             self._raw_label = label
         return self
@@ -4956,9 +5030,10 @@ class Dataset:
             For a constructed ``Dataset``, this will only return a numpy array. For multi-target labels it holds the
             first target only: ``get_field("label_matrix")`` returns all of them, with NaN for missing labels.
         """
-        if self.label is None:
-            self.label = self.get_field("label")
-        return self.label
+        label = self.label
+        if label is None and self._handle is None:
+            raise Exception("Cannot get label before construct Dataset")
+        return label
 
     def get_weight(self) -> Optional[_FALCATA_WeightType]:
         """Get the weight of the Dataset.
@@ -7672,6 +7747,10 @@ class Booster:
         ``leaf_value`` nodes; multi-column pools and sparse oblique splits emit
         complete ``falcata_preprocessing`` tables.
 
+        A split that only separates missing values has the threshold ``+inf``, which JSON cannot
+        hold. It is written as the largest double, so only an input of ``+inf`` can be routed
+        differently.
+
         Parameters
         ----------
         filename : str, pathlib.Path, or None, optional (default=None)
@@ -7727,6 +7806,10 @@ class Booster:
         or for :meth:`export_treelite_json`). Raises ``ValueError`` if the exported model
         still requires external ``falcata_preprocessing`` (use :meth:`export_onnx` for
         self-contained multi-column pool inference).
+
+        A split that only separates missing values has the threshold ``+inf``, which JSON cannot
+        hold. It is written as the largest double, so only an input of ``+inf`` can be routed
+        differently.
 
         Parameters
         ----------
@@ -11323,6 +11406,9 @@ class Booster:
         new_params.update(dataset_params or {})
         # refit grows no trees that could stop; dropped before the Dataset checks it against the other parameters
         new_params.pop("oob_early_stopping_window", None)
+        if not out_is_linear.value and str(new_params["linear_tree"]).strip().lower() in ("false", "-", "0"):
+            # a linear_split_gain model without any split has no linear leaves
+            new_params.pop("linear_split_gain", None)
 
         # 'categorical_feature' can end up in self.params when a Booster
         # is created from a model string or file... pre-process to ensure it's passed
@@ -12957,13 +13043,7 @@ class Booster:
                         )
                     )
                 self.__name_inner_eval = [string_buffers[i].value.decode("utf-8") for i in range(self.__num_inner_eval)]
-                self.__higher_better_inner_eval = [
-                    name in ("r2", "pearson")
-                    or name.startswith(
-                        ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
-                    )
-                    for name in self.__name_inner_eval
-                ]
+                self.__higher_better_inner_eval = [_is_higher_better(name) for name in self.__name_inner_eval]
 
 
 def predict_many(

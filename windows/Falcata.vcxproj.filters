@@ -78,6 +78,9 @@
     <ClInclude Include="..\src\io\sparse_bin.hpp">
       <Filter>src\io</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\io\worker_sample_check.hpp">
+      <Filter>src\io</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\metric\binary_metric.hpp">
       <Filter>src\metric</Filter>
     </ClInclude>
@@ -339,6 +342,9 @@
       <Filter>src\io</Filter>
     </ClCompile>
     <ClCompile Include="..\src\io\sparse_bin.cpp">
+      <Filter>src\io</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\io\worker_sample_check.cpp">
       <Filter>src\io</Filter>
     </ClCompile>
     <ClCompile Include="..\src\io\tree.cpp">

@@ -126,7 +126,7 @@ struct EmbeddedFeatureTransform {
     const int32_t aug_f = augmented_num_features;
     out_aug->resize(static_cast<size_t>(num_rows) * static_cast<size_t>(aug_f));
     float* dst = out_aug->data();
-    const int n_threads = (num_rows >= 256) ? (num_threads > 0 ? num_threads : OMP_NUM_THREADS()) : 1;
+    const int n_threads = (num_rows >= 256) ? OMP_RESOLVE_THREADS(num_threads) : 1;
     if (n_threads <= 1) {
       for (int64_t r = 0; r < num_rows; ++r) {
         ExpandRowFloat(in_data + r * static_cast<int64_t>(num_cols),
@@ -151,7 +151,7 @@ struct EmbeddedFeatureTransform {
     const int32_t aug_f = augmented_num_features;
     out_aug->resize(static_cast<size_t>(num_rows) * static_cast<size_t>(aug_f));
     double* dst = out_aug->data();
-    const int n_threads = (num_rows >= 256) ? (num_threads > 0 ? num_threads : OMP_NUM_THREADS()) : 1;
+    const int n_threads = (num_rows >= 256) ? OMP_RESOLVE_THREADS(num_threads) : 1;
     if (n_threads <= 1) {
       for (int64_t r = 0; r < num_rows; ++r) {
         ExpandRowDouble(in_data + r * static_cast<int64_t>(num_cols),

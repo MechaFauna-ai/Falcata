@@ -719,6 +719,11 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if (renew_it != params.end() && !renew_it->second.empty()) {
     quant_train_renew_leaf_from_auto = false;
   }
+  const auto breiman_it = params.find("rf_breiman_leaves");
+  if (breiman_it != params.end() && !breiman_it->second.empty()) {
+    rf_breiman_leaves_from_auto = false;
+    rf_breiman_leaves_inherit_mode = 0;
+  }
   ResolveFalcataParams();
 
   GetAucMuWeights();
@@ -752,13 +757,20 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if (max_delta_step_from_auto) {
     max_delta_step = use_quantized_grad ? 0.0 : AutoStepLimit();
   }
+  if (rf_breiman_leaves_from_auto) {
+    rf_breiman_leaves = CanAutoEnableBreimanBinaryRF();
+  } else if (rf_breiman_leaves_inherit_mode == 1 && rf_breiman_leaves && !CanAutoEnableBreimanBinaryRF()) {
+    rf_breiman_leaves = false;
+  } else if (rf_breiman_leaves_inherit_mode == 2 && rf_breiman_leaves && !CanUseBreimanBinaryRF()) {
+    rf_breiman_leaves = false;
+  }
 }
 
 double Config::AutoStepLimit() const {
   const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm" ||
                                  objective == "ordinal_cdf";
-  const bool classification = sigmoid_objective || objective == "multiclass";
-  if (!classification || (boosting != "gbdt" && boosting != "dart")) {
+  const bool auto_capped = sigmoid_objective || objective == "multiclass" || objective == "survival_cox";
+  if (!auto_capped || (boosting != "gbdt" && boosting != "dart")) {
     return 0.0;
   }
   // Bound the applied score step, rather than imposing the same raw leaf
@@ -1406,7 +1418,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (lambda_l1 > 0.0 || path_smooth > 0.0 || (max_delta_step > 0.0 && !max_delta_step_from_auto) ||
           feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0 || extra_trees) {
         Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support lambda_l1, path_smooth, "
-                   "max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
+                   "explicit max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
                    era_split_mode.c_str());
       }
       // named here as well when the general checks of tree_mode=vector_leaf refuse them: those may be lifted for the
@@ -1877,8 +1889,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (zero_as_missing) {
       Log::Fatal("zero_as_missing must be false when fitting linear trees.");
     }
-    if (objective == std::string("regression_l1")) {
-      Log::Fatal("Cannot use regression_l1 objective when fitting linear trees.");
+    // these replace leaf outputs by residual percentiles, which linear leaves do not predict with (#1555). Only for
+    // fitting tasks, so a training config can be reused to predict; GBDT checks the objective it actually trains.
+    if ((task == TaskType::kTrain || task == TaskType::KRefitTree) &&
+        (objective == std::string("regression_l1") || objective == std::string("quantile") ||
+         objective == std::string("mape") || objective == std::string("multi_quantile"))) {
+      Log::Fatal("Cannot use %s objective when fitting linear trees.", objective.c_str());
     }
   }
   if (feature_fraction_bylevel < 1.0 && (!split_select_weights.empty() || !always_split_variables.empty() ||
@@ -1912,6 +1928,20 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     // split initially, then the sampling needs to be recorded or done once again, which is currently not supported
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints with feature fraction different from 1, auto set monotone constraints to \"basic\" method.");
     monotone_constraints_method = "basic";
+  }
+  if (HasMonotoneConstraint() && monotone_constraints_method != std::string("basic") &&
+      (!split_select_weights.empty() || !always_split_variables.empty() || !feature_groups.empty() ||
+       !feature_group_weights.empty())) {
+    // these sample the features of every node too, as feature_fraction_bynode does
+    Log::Warning("Cannot use \"%s\" monotone constraints with split_select_weights, always_split_variables, feature_groups "
+                 "or feature_group_weights, auto set to \"basic\" method.", monotone_constraints_method.c_str());
+    monotone_constraints_method = "basic";
+  }
+  if (histogram_pool_size > 0 && HasMonotoneConstraint() && monotone_constraints_method != std::string("basic")) {
+    // these methods revise the best split of older leaves, which needs the histograms of all leaves
+    Log::Warning("histogram_pool_size=%g is ignored with monotone_constraints_method=%s, which needs the histograms of "
+                 "all leaves to keep the constraints", histogram_pool_size, monotone_constraints_method.c_str());
+    histogram_pool_size = -1;
   }
   if (post_prune_gamma > 0.0 && !monotone_constraints.empty() && monotone_constraints_method != std::string("basic")) {
     // intermediate/advanced fit other leaves against the outputs of a subtree's leaves, so collapsing that subtree to

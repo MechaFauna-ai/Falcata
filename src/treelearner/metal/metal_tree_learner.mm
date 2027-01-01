@@ -6623,9 +6623,10 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       EnsureRootIndicesMaterialized();
       EnsureObliviousIndicesMaterialized(tree_ptr->num_leaves());
       const bool skip_first_linear = is_first_tree && !config_->linear_split_gain;
-      adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*is_refit=*/false,
+      adv_->FitLinearLeaves(tree_ptr, train_data_, config_, /*old_tree=*/nullptr,
                             gradients, hessians, skip_first_linear,
-                            metal_->indices_ptr, leaf_begin_, leaf_count_);
+                            metal_->indices_ptr, leaf_begin_, leaf_count_,
+                            is_constant_hessian_);
     }
   };
 
@@ -7341,6 +7342,9 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     EnsureRootIndicesMaterialized();
     EnsureObliviousIndicesMaterialized(tree->num_leaves());
@@ -7441,7 +7445,7 @@ void MetalTreeLearner::RenewTreeOutputForClass(
     // Skip for RF (which subtracts init_scores_[class] in residual_getter rather than running train_score)
     // and for reg_sqrt=true (which operates on signed-sqrt transformed labels inside the objective).
     if (leaf_ops_ != nullptr && train_score != nullptr && train_data_ != nullptr &&
-        config_->boosting != std::string("rf") && !config_->reg_sqrt) {
+        config_->boosting != std::string("rf") && !config_->reg_sqrt && renewal_host_row_mult_ == nullptr) {
       const char* oname = obj->GetName();
       const bool is_l1 = (oname != nullptr && std::strcmp(oname, "regression_l1") == 0);
       const bool is_q = (oname != nullptr && std::strcmp(oname, "quantile") == 0);
@@ -7479,7 +7483,7 @@ void MetalTreeLearner::RenewTreeOutputForClass(
           for (int i = 0; i < n_leaves; ++i) {
             if (leaf_count_[i] > 0) {
               tree->SetLeafOutput(i, renewed_vals[static_cast<size_t>(i)]);
-            } else if (config_->tree_growth != std::string("oblivious")) {
+            } else if (allow_empty_leaf_renewal_ || config_->tree_growth != std::string("oblivious")) {
               tree->SetLeafOutput(i, 0.0);
             }
           }
@@ -7488,15 +7492,29 @@ void MetalTreeLearner::RenewTreeOutputForClass(
       }
     }
 
+    const uint8_t* row_mask = renewal_host_row_mult_;
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int i = 0; i < n_leaves; ++i) {
       const double output = static_cast<double>(tree->LeafOutput(i));
-      const data_size_t cnt = leaf_count_[i];
-      if (cnt > 0) {
+      const data_size_t* leaf_idx = indices + leaf_begin_[i];
+      data_size_t cnt = leaf_count_[i];
+      std::vector<data_size_t> masked_indices;
+      if (row_mask != nullptr && cnt > 0) {
+        masked_indices.reserve(static_cast<size_t>(cnt));
+        for (data_size_t j = 0; j < cnt; ++j) {
+          const data_size_t row = (bag_mapper != nullptr) ? bag_mapper[leaf_idx[j]] : leaf_idx[j];
+          if (row_mask[row] != 0u) {
+            masked_indices.push_back(leaf_idx[j]);
+          }
+        }
+        leaf_idx = masked_indices.data();
+        cnt = static_cast<data_size_t>(masked_indices.size());
+      }
+      if (cnt > 0 && (!allow_empty_leaf_renewal_ || obj->HasLabelledRow(leaf_idx, bag_mapper, cnt))) {
         const double new_output = obj->RenewTreeOutputForClass(
-            class_id, output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
+            class_id, output, residual_getter, leaf_idx, bag_mapper, cnt);
         tree->SetLeafOutput(i, new_output);
-      } else if (config_->tree_growth != std::string("oblivious")) {
+      } else if (allow_empty_leaf_renewal_ || config_->tree_growth != std::string("oblivious")) {
         tree->SetLeafOutput(i, 0.0);
       }
     }
@@ -7515,8 +7533,15 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                     const data_size_t total_num_data,
                                                     const data_size_t* bag_indices,
                                                     const data_size_t bag_cnt,
-                                                    const uint8_t* /*cuda_row_mult*/) const {
+                                                    const uint8_t* /*cuda_row_mult*/,
+                                                    const Metadata* /*label_meta_override*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  if (wide_learner_ != nullptr) {
+    wide_learner_->RenewTreeOutputBreimanBinary(
+        tree, labels, weights, row_mult, prior, alpha, sigmoid,
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, leaf_ops_.get());
     return;
   }
   EnsureRootIndicesMaterialized();
@@ -7726,9 +7751,10 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
   }
   SetRefitLeafOutputs(tree.get(), leaf_sum_grad, leaf_sum_hess, leaf_cnt);
   if (old_tree->is_linear() && adv_ != nullptr) {
-    adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
+    adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                           gradients, hessians, /*is_first_tree=*/false,
-                          metal_->indices_ptr, leaf_begin_, leaf_count_);
+                          metal_->indices_ptr, leaf_begin_, leaf_count_,
+                          is_constant_hessian_, refit_ignore_auto_max_delta_step_);
   }
   return tree.release();
 }
@@ -7779,9 +7805,10 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
     for (int l = 0; l < num_leaves; ++l) leaf_cnt[l] = leaf_count_[l];
     SetRefitLeafOutputs(tree.get(), leaf_sum_grad, leaf_sum_hess, leaf_cnt);
     if (old_tree->is_linear() && adv_ != nullptr) {
-      adv_->FitLinearLeaves(tree.get(), train_data_, config_, /*is_refit=*/true,
+      adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                             gradients, hessians, /*is_first_tree=*/false,
-                            metal_->indices_ptr, leaf_begin_, leaf_count_);
+                            metal_->indices_ptr, leaf_begin_, leaf_count_,
+                            is_constant_hessian_, refit_ignore_auto_max_delta_step_);
     }
     return tree.release();
   }

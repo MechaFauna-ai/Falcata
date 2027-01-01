@@ -8,6 +8,7 @@
 
 #include <Falcata/meta.h>
 #include <Falcata/metric.h>
+#include <Falcata/network.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/threading.h>
@@ -100,7 +101,7 @@ class CrossEntropyMetric : public Metric {
     }
 
     // check weight sum (may fail to be zero)
-    if (sum_weights_ <= 0.0f) {
+    if (sum_weights_ <= 0.0f && Network::num_machines() <= 1) {  // one of several machines can hold only zero weights
       Log::Fatal("[%s:%s]: sum-of-weights = %f is non-positive", GetName()[0].c_str(), __func__, sum_weights_);
     }
     Log::Info("[%s:%s]: sum-of-weights = %f", GetName()[0].c_str(), __func__, sum_weights_);
@@ -277,7 +278,7 @@ class KullbackLeiblerDivergence : public Metric {
     }
 
     // check weight sum
-    if (sum_weights_ <= 0.0f) {
+    if (sum_weights_ <= 0.0f && Network::num_machines() <= 1) {  // one of several machines can hold only zero weights
       Log::Fatal("[%s:%s]: sum-of-weights = %f is non-positive", GetName()[0].c_str(), __func__, sum_weights_);
     }
 

@@ -155,3 +155,37 @@ def test_subsample_bagging_freq_gt_1_and_determinism(device):
     assert counts[2] == counts[3]
     np.testing.assert_array_equal(e1.boosters_[0].predict(X), e2.boosters_[0].predict(X))
     assert not np.allclose(e1.boosters_[0].predict(X), e3.boosters_[0].predict(X))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "bagging", [{"bagging_fraction": 0.5}, {"pos_bagging_fraction": 0.5, "neg_bagging_fraction": 0.4}]
+)
+def test_relabelled_forest_ignores_previous_bag(bagging, device):
+    """The new gradients of rows outside the previous bag were those of another row."""
+    x = np.arange(4096) % 2.0
+    balanced = "pos_bagging_fraction" in bagging
+    params = {
+        "objective": "binary" if balanced else "regression",
+        "boosting": "rf",
+        "bagging_freq": 1,
+        "device_type": device,
+        "deterministic": True,
+        "num_leaves": 2,
+        "min_data_in_leaf": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "verbosity": -1,
+        **({"rf_breiman_leaves": False} if balanced else {}),
+        **bagging,
+    }
+    train = flc.Dataset(x[:, None], label=1.0 - x, params=params, free_raw_data=False)
+    booster = flc.Booster(params, train)
+    booster.set_row_mult(np.ones(len(x), dtype=np.uint8))
+    booster.update()
+    train.set_label(x)
+    for _ in range(3):
+        booster.update()
+    for i in range(1, 4):
+        pred = booster.predict(x[:, None], start_iteration=i, num_iteration=1, raw_score=True)
+        # labels 0 and 1: residuals of -0.5 and 0.5 around the average, a Newton step of 2 for binary
+        np.testing.assert_allclose(pred, 4.0 * x - 2.0 if balanced else x, rtol=0, atol=1e-3)

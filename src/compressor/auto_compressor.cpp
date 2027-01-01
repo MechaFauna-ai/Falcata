@@ -746,18 +746,26 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
     bcfg.objective = (prof.num_trees <= 15 && prof.max_depth <= 4)
                          ? BornAgainObjective::kDepthLeaves
                          : BornAgainObjective::kHeuristic;
+    bool hit_leaf_limit = false;
     try {
       BornAgainStats bst;
       auto born_again_gbdt = CompressBornAgain(*gbdt, bcfg, &bst);
+      hit_leaf_limit = !bst.lossless;
+      if (hit_leaf_limit) {
+        throw std::runtime_error("Born-Again stopped at max_leaves");
+      }
       born_again_booster_.reset(new Booster(std::move(born_again_gbdt)));
       compressed_size_bytes_ = static_cast<int64_t>(
           born_again_booster_->SaveModelToBinary(0, -1, 0, false, false, false, 6).size());
       return;
     } catch (...) {
-      // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits.
-      // Fall back cleanly to sign-mode ADD (when applicable) or native CPU.
+      // Born-Again rejects models with zero_as_missing or incompatible NaN default_left splits, and its tree is wrong
+      // once it reaches max_leaves.
+      // Fall back cleanly to sign-mode ADD (when applicable) or native CPU. ADD does not apply embedded feature pools.
       born_again_booster_.reset();
-      if (sign_only_ && prof.is_binary) {
+      const bool has_pools = gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
+                             gbdt->GetObliquePool() != nullptr;
+      if (sign_only_ && prof.is_binary && !hit_leaf_limit && !has_pools) {
         try {
           AddConfig acfg;
           acfg.mode = AddMode::kSign;
@@ -1876,7 +1884,7 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
         model->cpu_kind_ = CpuBackendKind::kBornAgain;
         reason = "goal='interpretability': single-tree Born-Again compression.";
       } else if (prof.IsSingleOutputAxisAligned() && cfg.sign_only &&
-                 prof.is_binary && prof.num_trees <= 50) {
+                 prof.is_binary && prof.num_trees <= 50 && !has_embedded_pools) {  // ADD does not apply pools
         model->cpu_kind_ = CpuBackendKind::kAdd;
         reason = "goal='interpretability': binary sign ADD collapse.";
       } else {
@@ -1922,7 +1930,11 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
       }
     }
 
+    const CpuBackendKind planned_kind = model->cpu_kind_;
     model->BuildCpuBackendLocked();
+    if (planned_kind == CpuBackendKind::kBornAgain && model->cpu_kind_ != planned_kind) {
+      reason = "Born-Again gives no exact single tree for this model; another method is used.";
+    }
     model->gpu_kind_ = SelectGpuKind(prof, cfg.device_policy, cfg.gpu_backend, cfg.goal);
     if (model->gpu_kind_ != GpuBackendKind::kNone &&
         (cfg.eager_gpu || cfg.device_policy == AutoDevicePolicy::kCuda)) {
@@ -2039,7 +2051,9 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
     if (prof.IsSingleOutputAxisAligned()) {
       if (cfg.sign_only && prof.is_binary && prof.num_trees <= 20 && prof.max_depth <= 4) {
         cands.push_back({CpuBackendKind::kBornAgain, 1, "born-again"});
-        cands.push_back({CpuBackendKind::kAdd, 1, "add"});
+        if (!has_embedded_pools) {
+          cands.push_back({CpuBackendKind::kAdd, 1, "add"});
+        }
       }
       if (prof.num_trees_gt_64 == 0) {
         cands.push_back({CpuBackendKind::kVQuickScorer, 1, "v-quickscorer"});

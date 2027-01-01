@@ -327,6 +327,8 @@ class CUDARegressionNegBinLoss : public CUDARegressionObjectiveInterface<Regress
 
   double LaunchCalcInitScoreKernel(const int class_id) const override;
 
+  void SumOverShards(double* values, int count) const override;
+
   double EstimateProfileMLEDispersionCUDA(const double* score, double init_r) const;
 
   mutable CUDAVector<double> cuda_mle_block_buf_;

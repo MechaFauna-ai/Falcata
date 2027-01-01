@@ -26,7 +26,7 @@ HEADER = """/*!
  * \\brief Backwards-compatibility aliases for the historical ``LGBM_*`` C API.
  *
  * Falcata's exported C API is ``FLC_*``. This header keeps the pre-rename
- * ``LGBM_*`` spellings working as inline forwarders (zero runtime cost, no
+ * ``LGBM_*`` spellings working as static inline forwarders (zero runtime cost, no
  * extra exported symbols) so language bindings and externally linked
  * consumers written against the old names keep compiling.
  *
@@ -97,7 +97,7 @@ def main():
         old = "LGBM_" + name[len("FLC_") :]
         call = f"{name}({', '.join(arg_names(args))})"
         ret_kw = "" if ret == "void" else "return "
-        lines.append(f"inline {ret} {old}({compact_args}) {{ {ret_kw}{call}; }}")
+        lines.append(f"static inline {ret} {old}({compact_args}) {{ {ret_kw}{call}; }}")
 
     OUT.write_text(HEADER + "\n".join(lines) + "\n\n#endif  /* FALCATA_C_API_COMPAT_H_ */\n")
     print(f"{OUT.relative_to(REPO)}: {len(lines)} aliases")

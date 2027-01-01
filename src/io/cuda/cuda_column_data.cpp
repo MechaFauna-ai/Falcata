@@ -174,7 +174,7 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
     }
   }
   if (device_scratch.Size() > 0 || had_pending) {
-    const cudaError_t sync_err = used_custom_stream ? cudaDeviceSynchronize() : cudaStreamSynchronize(nullptr);
+    const cudaError_t sync_err = used_custom_stream ? SynchronizeCUDADeviceNoThrow() : cudaStreamSynchronize(nullptr);
     if (sync_err != cudaSuccess) {
       drained = false;
       CUDA_CLEANUP_NOTHROW(sync_err);

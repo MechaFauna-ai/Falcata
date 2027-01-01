@@ -391,10 +391,7 @@ void ObliqueTransformTyped(const InT* src,
     }
   };
 
-  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
-    max_threads = FLC_MAX_NUM_THREADS;
-  }
+  int max_threads = OMP_RESOLVE_THREADS(num_threads);
   if (max_threads < 1) {
     max_threads = 1;
   }
@@ -1370,10 +1367,7 @@ void ComputeMissingSummaryTyped(const InT* src,
   const int32_t out_cols = 1 + na_blocks;
   const ptrdiff_t r_stride = static_cast<ptrdiff_t>(row_stride);
   const ptrdiff_t c_stride = static_cast<ptrdiff_t>(col_stride);
-  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
-    max_threads = FLC_MAX_NUM_THREADS;
-  }
+  int max_threads = OMP_RESOLVE_THREADS(num_threads);
   if (max_threads < 1) {
     max_threads = 1;
   }
@@ -1616,10 +1610,7 @@ inline void ObliquePoolFitRankGauss(const void* data,
     std::sort(sampled_indices.begin(), sampled_indices.end());
   }
 
-  int max_threads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0 && max_threads > FLC_MAX_NUM_THREADS) {
-    max_threads = FLC_MAX_NUM_THREADS;
-  }
+  int max_threads = OMP_RESOLVE_THREADS(num_threads);
   if (max_threads < 1) {
     max_threads = 1;
   }

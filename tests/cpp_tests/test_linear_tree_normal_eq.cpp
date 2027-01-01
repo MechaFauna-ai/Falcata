@@ -45,10 +45,11 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
                               const Falcata::score_t* gradients,
                               const Falcata::score_t* hessians,
                               double linear_lambda,
-                              bool is_refit,
+                              const Falcata::Tree* old_tree,
                               double decay_rate,
                               bool deterministic,
                               int num_threads) {
+  const bool is_refit = old_tree != nullptr;
   tree->SetIsLinear(true);
   const int num_leaves = tree->num_leaves();
   const int num_data = dataset->num_data();
@@ -125,33 +126,58 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
     }
   }
 
+  std::vector<std::vector<double>> leaf_xthx(num_leaves);
+  std::vector<std::vector<double>> leaf_xtg(num_leaves);
+  std::vector<int> leaf_nz(num_leaves, 0);
+  double sum_h_all = 0.0;
+  int64_t cnt_all = 0;
   for (int l = 0; l < num_leaves; ++l) {
     const int nf = static_cast<int>(leaf_features[l].size());
-    std::vector<double> xthx((nf + 1) * (nf + 2) / 2, 0.0);
-    std::vector<double> xtg(nf + 1, 0.0);
+    leaf_xthx[l].assign((nf + 1) * (nf + 2) / 2, 0.0);
+    leaf_xtg[l].assign(nf + 1, 0.0);
     int total_nz = 0;
     for (int t = 0; t < num_threads; ++t) {
-      for (size_t j = 0; j < xthx.size(); ++j) xthx[j] += xthx_t[t][l][j];
-      for (size_t j = 0; j < xtg.size(); ++j) xtg[j] += xtg_t[t][l][j];
+      for (size_t j = 0; j < leaf_xthx[l].size(); ++j) leaf_xthx[l][j] += xthx_t[t][l][j];
+      for (size_t j = 0; j < leaf_xtg[l].size(); ++j) leaf_xtg[l][j] += xtg_t[t][l][j];
       if constexpr (HAS_NAN) total_nz += nonzero_t[t][l];
     }
     if constexpr (!HAS_NAN) total_nz = leaf_counts[l];
+    leaf_nz[l] = total_nz;
+    if (total_nz > 0) {
+      const double leaf_h = leaf_xthx[l].back();
+      if (std::isfinite(leaf_h) && leaf_h > 0.0) {
+        sum_h_all += leaf_h;
+        cnt_all += total_nz;
+      }
+    }
+  }
+  const double tree_mean_h = (cnt_all > 0) ? (sum_h_all / static_cast<double>(cnt_all)) : 0.0;
 
-    if (total_nz < nf + 1) {
+  const bool plain_leaves_constant = Falcata::LinearLeafSolver::PlainLeavesKeepConstant(old_tree, 0.0);
+  for (int l = 0; l < num_leaves; ++l) {
+    const int nf = static_cast<int>(leaf_features[l].size());
+    const int total_nz = leaf_nz[l];
+    if (Falcata::LinearLeafSolver::KeepsConstant(nf, total_nz, 1, old_tree, l, plain_leaves_constant)) {
       if (is_refit) {
-        const double old_const = tree->LeafConst(l);
-        tree->SetLeafConst(l, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(l) * tree->shrinkage());
-        tree->SetLeafCoeffs(l, std::vector<double>(nf, 0.0));
-        tree->SetLeafFeaturesInner(l, leaf_features[l]);
+        Falcata::LinearLeafSolver::StoreRefitConstant(tree, *old_tree, l, leaf_features[l], leaf_old_coeff_idx[l],
+                                                       dataset, decay_rate);
       } else {
         tree->SetLeafConst(l, tree->LeafOutput(l));
       }
       continue;
     }
+    Falcata::LinearLeafSolver::SolveOptions solve_opts;
+    solve_opts.stabilize = true;
+    solve_opts.use_hessian_prior = false;
+    solve_opts.leaf_count = total_nz;
+    solve_opts.tree_mean_h = tree_mean_h;
+    solve_opts.max_delta_step = 0.0;
+    solve_opts.old_tree = old_tree;
     Falcata::LinearLeafSolver::SolveAndStore(
-        tree, l, nf, xthx.data(), xtg.data(),
+        tree, l, nf, leaf_xthx[l].data(), leaf_xtg[l].data(),
         leaf_features[l], dataset, linear_lambda,
-        is_refit, decay_rate, tree->shrinkage(), leaf_old_coeff_idx[l]);
+        is_refit, decay_rate, tree->shrinkage(), leaf_old_coeff_idx[l],
+        solve_opts);
   }
 }
 
@@ -265,17 +291,18 @@ TEST(LinearTreeNormalEq, ParallelReductionAndStackOverflowScratchBitIdentical) {
         learner.SetLeafMapForTest(leaf_map, num_leaves);
 
         // Pass 1: HAS_NAN = true
-        learner.CalculateLinear<true>(actual_tree.get(), false, grads.data(), hess.data(), false);
+        learner.CalculateLinear<true>(actual_tree.get(), nullptr, grads.data(), hess.data(), false);
         ReferenceCalculateLinear<true>(
             ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-            config.linear_lambda, false, config.refit_decay_rate, deterministic, num_threads);
+            config.linear_lambda, nullptr, config.refit_decay_rate, deterministic, num_threads);
         AssertTreesBitIdentical(*actual_tree, *ref_tree);
 
-        // Pass 2: is_refit = true on the fitted tree
-        learner.CalculateLinear<true>(actual_tree.get(), true, grads.data(), hess.data(), false);
+        // Pass 2: refit of the fitted tree
+        const Falcata::Tree old_tree(*actual_tree);
+        learner.CalculateLinear<true>(actual_tree.get(), &old_tree, grads.data(), hess.data(), false);
         ReferenceCalculateLinear<true>(
             ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-            config.linear_lambda, true, config.refit_decay_rate, deterministic, num_threads);
+            config.linear_lambda, &old_tree, config.refit_decay_rate, deterministic, num_threads);
         AssertTreesBitIdentical(*actual_tree, *ref_tree);
       }
     }
@@ -328,9 +355,9 @@ TEST(LinearTreeNormalEq, NoNanMultiThreadMatchesReference) {
   }
   learner.SetLeafMapForTest(leaf_map, num_leaves);
 
-  learner.CalculateLinear<false>(actual_tree.get(), false, grads.data(), hess.data(), false);
+  learner.CalculateLinear<false>(actual_tree.get(), nullptr, grads.data(), hess.data(), false);
   ReferenceCalculateLinear<false>(
       ref_tree.get(), dataset, leaf_map, leaf_counts, grads.data(), hess.data(),
-      config.linear_lambda, false, config.refit_decay_rate, false, 4);
+      config.linear_lambda, nullptr, config.refit_decay_rate, false, 4);
   AssertTreesBitIdentical(*actual_tree, *ref_tree);
 }

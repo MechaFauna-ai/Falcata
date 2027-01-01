@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -100,6 +101,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                data_size_t total_num_data, const data_size_t* bag_indices,
                                data_size_t bag_cnt, const double* train_score) const override;
 
+  void SetRenewalRowMask(const uint8_t* host_row_mult, const uint8_t* cuda_row_mult) const override {
+    renewal_host_row_mult_ = host_row_mult;
+    renewal_cuda_row_mult_ = cuda_row_mult;
+  }
+
+  void SetSkipRenewalHostSync(bool skip) const override {
+    skip_renewal_host_sync_ = skip;
+  }
+
   void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                              const double* train_score) const override;
 
@@ -115,7 +125,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
                                     data_size_t bag_cnt,
-                                    const uint8_t* cuda_row_mult = nullptr) const override;
+                                    const uint8_t* cuda_row_mult = nullptr,
+                                    const Metadata* label_meta_override = nullptr) const override;
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
@@ -379,7 +390,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_data_partition_->EnsureLevelPartitioned();
       cuda_data_partition_->SetLeafMapZeroDead(false);
     }
+    const Config* prev_config = config_;
+    std::unique_ptr<Config> old_rare_holder = std::move(rare_step_config_);
+    base_config_ = config;
     config_ = config;
+    SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/true,
+                                  prev_config);
     col_sampler_.SetConfig(config_);
   }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
@@ -736,8 +752,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void PrepareResetByLeafPred() const;
 
-  void RefitLinearCUDA(CUDATree* tree, const std::vector<int>& leaf_pred, const score_t* gradients,
-                       const score_t* hessians) const;
+  void RefitLinearCUDA(CUDATree* tree, const Tree& old_tree, const std::vector<int>& leaf_pred,
+                       const score_t* gradients, const score_t* hessians) const;
   // Leaf windows for the gram reduction in place of the data partition's: device row indices grouped by leaf,
   // and per leaf its first position and row count in them.
   struct LinearGramWindows {
@@ -961,6 +977,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void MaybeInjectTreeFailure(int num_leaves);
   // ResetConfig / ResetTrainingData: drop the cached device level graphs and the per-learner device level decisions
   void ReleaseDeviceLevelGraphs();
+  // Lazily create dedicated cudaStreamNonBlocking streams used exclusively for CUDA graph capture
+  // so concurrent threads submitting work on legacy stream 0 never hit cudaErrorStreamCaptureImplicit (#1534).
+  void EnsureDeviceLevelCaptureStreams();
   // ---- cuda_plan key device_levels (cuda_device_levels.hpp) ----
   /*! \brief cuda_plan key device_tree (with device_levels): the complete device tree runs for this config, i.e. its
    *  depth bound holds (positive max_depth and 2^max_depth <= num_leaves + 1) */
@@ -1120,7 +1139,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     bool selected;          // in the current greedy selection (scratch)
     double gain;
     data_size_t data_start;  // the split node's window in the main index array
-    data_size_t num_data;
+    data_size_t num_data;    // this rank's rows
+    data_size_t global_num_data;  // the rows of all ranks (num_data on a single GPU)
     // captured host copy of the device CUDASplitInfo at apply time (categorical
     // pointers scrubbed by SyncAllLeafBestSplitsToHost)
     CUDASplitInfo info;
@@ -1149,10 +1169,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   const char* VectorHistFP64Cause() const;
   // Whether the budget-limited selective mode governs this tree's growth.
   bool UseSelectiveGrowth() const;
-  // Exact host replica of FindBestFromAllSplitsKernel's equal-gain tie-break:
-  // the winner among equal-gain candidates is decided by the kernel's
-  // strided per-thread scan + shuffle-down reductions (keep-current-on-tie),
-  // NOT by the smallest leaf index. Returns the winning classic leaf index.
+  // The equal-gain tie-break of FindBestFromAllSplitsKernel and of the CPU's scan: the lowest classic leaf index.
   int SelectiveTieBreak(const std::vector<int>& tied_classic_leaves) const;
   // Enqueue the root level's batched search of the single-sync flow (descriptor
   // with device-derived gating, exact host-known construct grid). Shared by the
@@ -1567,6 +1584,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief resolve effective_quant_bins_, fixedpoint_robust_scale_, and effective_quant_train_renew_leaf_
    *  for quantized training using the lazy rare_binary_labels_ cache. */
   void ResolveQuantBins(bool is_constant_hessian);
+  void OnRareBinaryStepLimitConfigChanged(const Config* old_config) override;
   // Root init of the plane structs (BeforeTrain tail).
   void VectorInitRootPlanes(const data_size_t* leaf_splits_init_indices,
                             const data_size_t root_num_data);
@@ -1653,6 +1671,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Resolved exact leaf renewal flag (config_->quant_train_renew_leaf, or
   // auto-enabled on rare binary fixedpoint data when not set explicitly).
   bool effective_quant_train_renew_leaf_ = false;
+  // True when at least one #1245 rare-class override (bins, robust_scale, or leaf renewal) is active.
+  bool rare_binary_override_active_ = false;
   // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
   // Invalidated on Init / ResetTrainingData / in-place field or objective changes.
   int8_t rare_binary_labels_ = -1;
@@ -1847,6 +1867,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   cudaEvent_t bynode_fork_event_ = nullptr;
   cudaEvent_t bynode_join_event_ = nullptr;
   bool bynode_join_pending_ = false;
+  // dedicated non-blocking streams for device_level_graph capture (#1534): graphs are captured on
+  // these streams (so sibling threads on legacy stream 0 never depend on a capturing blocking stream)
+  // and launched on find_stream.
+  cudaStream_t device_level_capture_stream_ = nullptr;
+  cudaStream_t device_level_capture_tree_stream_ = nullptr;
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
   std::vector<SelectiveApplied> sel_applied_;
   std::vector<SelectiveFrontier> sel_frontier_;
@@ -1984,7 +2009,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // A completed, narrowly gated whole tree may omit host child statistics and discretizer bit updates.
   // These caches then cannot feed host growth/CPU renewal. BeforeTrain rebuilds the active root before
   // clearing this flag; subsequent ordinary splits populate every newly active child before it is read.
-  bool whole_host_leaf_cache_stale_ = false;
+  mutable bool whole_host_leaf_cache_stale_ = false;
   // host-side per-leaf monotone constraints (basic method). [-DBL_MAX, +DBL_MAX]
   // means unconstrained. Empty/unused when monotone_constraints is not set.
   std::vector<double> leaf_constraint_min_;
@@ -2041,8 +2066,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<ExactSumDigit> cuda_refit_exact_buffer_;
   mutable CUDAVector<unsigned int> cuda_refit_nonfin_buffer_;
   mutable data_size_t refit_num_data_ = 0;
-  uint32_t* cuda_bitset_;
-  size_t cuda_bitset_len_;
+  CUDAVector<uint32_t> cuda_bitset_;
+  size_t cuda_bitset_len_ = 0;
   /*! \brief level-batched categorical bitset construction: per-split slab
    *  strides (words) + device staging; ONE kernel + ONE length readback per
    *  level replaces the per-split 4-kernel/2-sync construction swarm */
@@ -2061,11 +2086,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  the journal record slot) of the level's c-th categorical split (CUDADeviceLevelCatConfig::{split_index,record_index}) */
   CUDAVector<int> cuda_device_tree_cat_split_index_;
   CUDAVector<int> cuda_device_tree_cat_record_index_;
-  uint32_t* cuda_bitset_inner_;
-  size_t cuda_bitset_inner_len_;
-  size_t* cuda_block_bitset_len_buffer_;
-  int* cuda_categorical_bin_to_value_;
-  int* cuda_categorical_bin_offsets_;
+  CUDAVector<uint32_t> cuda_bitset_inner_;
+  size_t cuda_bitset_inner_len_ = 0;
+  CUDAVector<size_t> cuda_block_bitset_len_buffer_;
+  CUDAVector<int> cuda_categorical_bin_to_value_;
+  CUDAVector<int> cuda_categorical_bin_offsets_;
 
   /*! \brief gradients on CUDA */
   CUDAVector<score_t> cuda_gradients_;
@@ -2159,6 +2184,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int8_t> linear_contains_nan_;
   // per numeric column (cuda_raw_data_ slot) whether its raw values hold a NaN
   std::vector<int8_t> linear_col_contains_nan_;
+  // cached per-inner-feature robust scales for stabilized leaf fits
+  std::vector<double> linear_feature_scales_;
   // grow-only scratch for Ozaki II INT8 Tensor Core wide-leaf Gram computation (allocated lazily)
   mutable std::unique_ptr<CUDALinearGramOzaki2Workspace> cuda_linear_ozaki2_ws_;
   // device copies of the fitted per-leaf linear model, used by the score kernel.
@@ -2187,6 +2214,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   uint64_t cuda_honest_tree_counter_ = 0;
   mutable bool cuda_honest_est_active_ = false;
   bool cuda_honest_struct_active_ = false;
+  mutable const uint8_t* renewal_cuda_row_mult_ = nullptr;
+  mutable bool skip_renewal_host_sync_ = false;
 };
 
 }  // namespace Falcata

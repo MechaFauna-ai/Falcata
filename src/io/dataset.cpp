@@ -829,7 +829,7 @@ std::vector<std::vector<int>> FastFeatureBundling(
   Common::FunctionTimer fun_timer("Dataset::FastFeatureBundling", global_timer);
   const int num_sample_col = sample.num_sample_col();
   const int* num_per_col = sample.num_per_col();
-  const bool precheck_enabled = FalcataPlan::Get().efb_precheck;
+  const bool precheck_enabled = FalcataPlan::ReadEFBPrecheck();
   const bool precheck_verify = FalcataVerifyEnabled();
   // O(F) count-only fast path: if Gate 1 alone blocks every pair of features,
   // skip BuildEffectiveRowSets and the pairwise bitmap scan completely.
@@ -1019,7 +1019,7 @@ namespace {
 // therefore page-locks only when num_groups < 4 (where TryInitDenseColumnBatches
 // skips batching) and total size <= kCUDAPerColumnMaxBytes.
 inline bool ShouldPinHostBins(size_t num_groups, data_size_t num_data) {
-  const int pin_bins = FalcataPlan::Get().pin_bins;
+  const int pin_bins = FalcataPlan::ReadPinBins();
   return pin_bins == FalcataPlan::kPinBinsAlways ||
          (pin_bins == FalcataPlan::kPinBinsAuto &&
           num_groups < 4 &&
@@ -1166,6 +1166,8 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   // creating the groups zero-fills (and on CUDA page-locks) the full bin
   // storage; do it in parallel, the groups are independent
+  num_threads_ = io_config.num_threads;
+  const ScopedOmpPinCurrent pin_guard;
   feature_groups_ = std::vector<std::unique_ptr<FeatureGroup>>(num_groups_);
   const int outer_num_threads = OMP_NUM_THREADS();
 #ifdef USE_CUDA
@@ -1401,7 +1403,11 @@ void Dataset::PushDenseFloatRows(const T* data, int32_t nrow, int32_t ncol,
     }
   }
 
+  const ScopedOmpPinCurrent pin_guard;
   const int num_threads = OMP_NUM_THREADS();
+  if (streaming_num_threads_ == 0) {
+    ReservePushThreads(num_threads);
+  }
   const int64_t nrow64 = static_cast<int64_t>(nrow);
   const int64_t target_tiles = static_cast<int64_t>(num_threads) * 4;
   if (is_row_major) {
@@ -1969,9 +1975,10 @@ void PushDataToMultiValBin(
     MultiValBin* ret) {
   Common::FunctionTimer fun_time("Dataset::PushDataToMultiValBin",
                                  global_timer);
+  const int num_threads = std::max<int>(1, static_cast<int>(iters->size()));
   if (ret->IsSparse()) {
-    Threading::For<data_size_t>(
-        0, num_data, 1024, [&](int tid, data_size_t start, data_size_t end) {
+    Threading::ForWithNumThreads<data_size_t>(
+        num_threads, 0, num_data, 1024, [&](int tid, data_size_t start, data_size_t end) {
           std::vector<uint32_t> cur_data;
           cur_data.reserve(most_freq_bins.size());
           for (size_t j = 0; j < most_freq_bins.size(); ++j) {
@@ -1995,8 +2002,8 @@ void PushDataToMultiValBin(
           }
         });
   } else {
-    Threading::For<data_size_t>(
-        0, num_data, 1024, [&](int tid, data_size_t start, data_size_t end) {
+    Threading::ForWithNumThreads<data_size_t>(
+        num_threads, 0, num_data, 1024, [&](int tid, data_size_t start, data_size_t end) {
           std::vector<uint32_t> cur_data(most_freq_bins.size(), 0);
           for (size_t j = 0; j < most_freq_bins.size(); ++j) {
             (*iters)[tid][j]->Reset(start);
@@ -2049,13 +2056,14 @@ MultiValBin* Dataset::GetMultiBinFromSparseFeatures(const std::vector<uint32_t>&
     return nullptr;
   }
   const int num_feature = feature_groups_[multi_group_id]->num_feature_;
-  int num_threads = OMP_NUM_THREADS();
+  const ScopedOmpPinCurrent pin_guard;
+  const int num_threads = OMP_NUM_THREADS();
 
   std::vector<std::vector<std::unique_ptr<BinIterator>>> iters(num_threads);
   std::vector<uint32_t> most_freq_bins;
   double sum_sparse_rate = 0;
   for (int i = 0; i < num_feature; ++i) {
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
     for (int tid = 0; tid < num_threads; ++tid) {
       iters[tid].emplace_back(
           feature_groups_[multi_group_id]->SubFeatureIterator(i));
@@ -2081,7 +2089,8 @@ MultiValBin* Dataset::GetMultiBinFromAllFeatures(const std::vector<uint32_t>& of
                                                  double sparse_threshold) const {
   Common::FunctionTimer fun_time("Dataset::GetMultiBinFromAllFeatures",
                                  global_timer);
-  int num_threads = OMP_NUM_THREADS();
+  const ScopedOmpPinCurrent pin_guard;
+  const int num_threads = OMP_NUM_THREADS();
   double sum_dense_ratio = 0;
 
   std::unique_ptr<MultiValBin> ret;
@@ -2105,7 +2114,7 @@ MultiValBin* Dataset::GetMultiBinFromAllFeatures(const std::vector<uint32_t>& of
       for (int fid = 0; fid < feature_groups_[gid]->num_feature_; ++fid) {
         const auto& bin_mapper = feature_groups_[gid]->bin_mappers_[fid];
         most_freq_bins.push_back(bin_mapper->GetMostFreqBin());
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
         for (int tid = 0; tid < num_threads; ++tid) {
           iters[tid].emplace_back(
               feature_groups_[gid]->SubFeatureIterator(fid));
@@ -2475,9 +2484,10 @@ void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
     const bool should_pin = ShouldPinHostBins(old_count, target_rows);
     const bool use_parallel_alloc =
         !(FLC_config_::current_device == lgbm_device_cuda && should_pin);
+    const int outer_num_threads = OMP_NUM_THREADS();
     replacement_groups.resize(old_count);
     OMP_INIT_EX();
-#pragma omp parallel num_threads(OMP_NUM_THREADS()) if (use_parallel_alloc)
+#pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
     {
       FLC_config_::ScopedPinHostAllocs pin_guard(should_pin);
 #pragma omp for schedule(static)
@@ -2486,6 +2496,7 @@ void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
         const FeatureGroup* old_fg = feature_groups_[static_cast<size_t>(g)].get();
         replacement_groups[static_cast<size_t>(g)].reset(
             new FeatureGroup(*old_fg, target_rows, /*zero_init=*/preserve_prefix_rows));
+        replacement_groups[static_cast<size_t>(g)]->ReservePushThreads(outer_num_threads);
         if (keep_rows > 0) {
           replacement_groups[static_cast<size_t>(g)]->CopySubrow(old_fg, prefix_indices.data(), keep_rows);
         }
@@ -2532,6 +2543,8 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   // numeric_feature_map_ is not copied here: CopySubrow/CopySubrowToDevice,
   // which every caller runs next, copy it with the rows.
   // copy feature bin mapper data (CopySubrow/CopySubrowToDevice overwrites all dense bins next)
+  num_threads_ = dataset->num_threads();
+  const ScopedOmpPinCurrent pin_guard;
   feature_groups_.resize(num_groups_);
   const int outer_num_threads = OMP_NUM_THREADS();
   [[maybe_unused]] bool use_parallel_alloc = true;
@@ -2607,6 +2620,8 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense, int zerocopy
   group_bin_boundaries_.push_back(num_total_bin);
   group_feature_start_.resize(num_groups_);
   group_feature_cnt_.resize(num_groups_);
+  num_threads_ = dataset->num_threads();
+  const ScopedOmpPinCurrent pin_guard;
   feature_groups_.resize(num_features_);
   const int outer_num_threads = OMP_NUM_THREADS();
   [[maybe_unused]] bool use_parallel_alloc = true;
@@ -3062,6 +3077,9 @@ bool Dataset::GetIntField(const char* field_name, data_size_t* out_len,
   } else if (name == std::string("constraint_group")) {
     *out_ptr = metadata_.constraint_groups();
     *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
+  } else if (name == "_label_index") {
+    *out_ptr = &file_label_idx_;
+    *out_len = 1;
   } else {
     return false;
   }

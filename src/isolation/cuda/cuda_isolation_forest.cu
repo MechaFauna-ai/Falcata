@@ -1494,7 +1494,7 @@ void FitIsolationForestCUDA(const float* data_row_major,
     bool synced = false;
     ~DeviceDrainOnError() noexcept {
       if (!synced) {
-        (void)cudaDeviceSynchronize();
+        (void)Falcata::SynchronizeCUDADeviceNoThrow();
       }
     }
   } fit_drain;

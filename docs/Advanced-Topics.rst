@@ -79,6 +79,12 @@ GPU Support
 
 -  For GPU training use the CUDA backend (``device_type=cuda``); see the `Installation Guide <./Installation-Guide.rst#build-cuda-version>`__.
 
+Multiprocessing and ``fork``
+----------------------------
+
+-  When using Python's ``multiprocessing`` on Linux/macOS, prefer the ``"spawn"`` start method (for example, ``multiprocessing.set_start_method("spawn")`` or ``multiprocessing.get_context("spawn")``) whenever worker processes train or predict with Falcata.
+-  POSIX ``fork()`` does not preserve an OpenMP worker thread pool (such as GNU ``libgomp``) or an initialized CUDA context across processes. If the parent process has already run multi-threaded CPU training or prediction before calling ``fork()``, Falcata detects the forked child process and automatically falls back to 1 OpenMP thread (with a warning) to avoid deadlocking on the inherited OpenMP barrier. Using ``"spawn"`` starts a fresh OpenMP runtime and allows full multi-threaded (and CUDA) execution in every child process.
+
 Support for Position Bias Treatment
 ------------------------------------
 

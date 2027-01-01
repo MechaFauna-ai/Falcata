@@ -29,7 +29,9 @@ producing **leaf-wise-identical trees**: while the leaf budget cannot bind,
 every positive-gain frontier leaf would be split by leaf-wise growth
 eventually, so batching a level changes the order of work, not the result.
 In depth-limited configurations (``2^max_depth <= num_leaves + 1``) the
-batched prefix is exact all the way down. In budget-limited configurations
+batched prefix is exact all the way down, except that with
+``num_leaves = 2^max_depth - 1`` the last level leaves out its smallest gain
+instead of the split that leaf-wise growth would reach last. In budget-limited configurations
 (``num_leaves`` well below ``2^max_depth``) the *selective* grow-then-prune
 mode preserves exact leaf-wise equivalence: levels are grown speculatively
 and splits that global greedy ordering would not have taken are collapsed

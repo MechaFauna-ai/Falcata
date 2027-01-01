@@ -1022,7 +1022,7 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
       slot_key.Upload(key_host.data(), slots);
       LoadKernel<<<count, 256>>>(v, staged.p, slot_of_dev.p, keep);
       CUDASUCCESS_OR_FATAL(cudaGetLastError());
-      CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+      SynchronizeCUDADevice(__FILE__, __LINE__);
       next_target += count;
       done += count;
       running += count;
@@ -1118,7 +1118,7 @@ void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, 
       if (any) {
         active.Upload(fresh.data(), slots);
         RootKernel<<<slot_blocks, 256>>>(v, oob_mean.p);
-        CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+        SynchronizeCUDADevice(__FILE__, __LINE__);
         active.Upload(active_host.data(), slots);
       }
     }

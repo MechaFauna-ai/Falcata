@@ -288,3 +288,246 @@ def test_multigpu_bagging_by_query_parity(tree_learner, objective):
     p1, p2 = m1.predict(X_va), m2.predict(X_va)
     assert np.all(np.isfinite(p2))
     np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("objective", ["poisson", "tweedie"])
+def test_shard_whose_labels_are_all_zero_trains(objective):
+    """Sorted count data leaves one GPU with only zero labels: legal, as the sum over all rows is positive."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((4000, 5))
+    y = np.sort(rng.poisson(0.3, size=4000)).astype(np.float64)
+    assert y[:2000].sum() == 0
+    assert y.sum() > 0
+    params = {
+        "objective": objective,
+        "device_type": "cuda",
+        "num_leaves": 15,
+        "min_data_in_leaf": 20,
+        "deterministic": True,
+        "seed": 3,
+        "verbose": -1,
+    }
+    one = flc.train(params, flc.Dataset(X, label=y), num_boost_round=5)
+    two = flc.train({**params, "num_gpu": 2}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+def test_all_zero_labels_are_still_refused_on_two_gpus():
+    X = np.random.default_rng(5).standard_normal((400, 3))
+    params = {"objective": "poisson", "device_type": "cuda", "num_gpu": 2, "verbose": -1}
+    with pytest.raises(flc.basic.FalcataError, match="sum of labels is zero"):
+        flc.train(params, flc.Dataset(X, label=np.zeros(400)), num_boost_round=2)
+
+
+def test_shard_whose_weights_are_all_zero_trains():
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((4000, 5))
+    y = rng.uniform(size=4000)
+    w = np.r_[np.zeros(2000), np.ones(2000)]
+    params = {
+        "objective": "cross_entropy",
+        "device_type": "cuda",
+        "deterministic": True,
+        "num_leaves": 15,
+        "verbose": -1,
+    }
+    one = flc.train(params, flc.Dataset(X, label=y, weight=w), num_boost_round=5)
+    two = flc.train({**params, "num_gpu": 2}, flc.Dataset(X, label=y, weight=w), num_boost_round=5)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+def _negbin_data():
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(8000, 6))
+    mu = np.exp(0.6 * X[:, 0] + 0.3 * X[:, 1])
+    y = np.sort(rng.negative_binomial(1.7, 1.7 / (1.7 + mu))).astype(np.float64)  # the GPUs hold different labels
+    return X, y
+
+
+def _dispersion(booster):
+    line = next(s for s in booster.model_to_string().splitlines() if s.startswith("objective="))
+    return float(line.split("dispersion:")[1])
+
+
+_NEGBIN = {
+    "objective": "negative_binomial",
+    "negbin_estimate_dispersion": True,
+    "device_type": "cuda",
+    "num_leaves": 15,
+    "deterministic": True,
+    "verbose": -1,
+}
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize(
+    "extra", [{}, {"boosting": "dart", "drop_rate": 0.3}, {"boosting": "dart", "skip_drop": 1.0}, {"nesterov": True}]
+)
+def test_negative_binomial_dispersion_is_estimated_over_all_gpus(tree_learner, extra):
+    """Each GPU estimated the dispersion of its own rows, and the saved model kept the first estimate."""
+    X, y = _negbin_data()
+    params = {**_NEGBIN, **extra}
+    one = flc.train(params, flc.Dataset(X, label=y), num_boost_round=25)
+    two = flc.train({**params, "num_gpu": 2, "tree_learner": tree_learner}, flc.Dataset(X, label=y), num_boost_round=25)
+    assert _dispersion(two) == pytest.approx(_dispersion(one), rel=1e-8)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+def test_negative_binomial_dispersion_follows_the_booster_on_two_gpus():
+    """Rollback, new labels, a retained first stump and estimation switched on late: as on one GPU."""
+    X, y = _negbin_data()
+
+    def run(num_gpu):
+        out = []
+        params = {**_NEGBIN, "num_gpu": num_gpu}
+        train = flc.Dataset(X, label=y, params=params, free_raw_data=False)
+        booster = flc.Booster(params, train)
+
+        def record():
+            out.append((_dispersion(booster), booster.predict(X)))
+
+        for _ in range(12):
+            booster.update()
+        for _ in range(4):
+            booster.rollback_one_iter()
+        record()
+        train.set_label(y[::-1].copy())
+        booster.update()
+        record()
+        booster.rollback_one_iter()
+        record()
+
+        booster = flc.Booster({**params, "negbin_estimate_dispersion": False}, flc.Dataset(X, label=y, params=params))
+        for _ in range(3):
+            booster.update()
+        booster.reset_parameter({"negbin_estimate_dispersion": True})
+        for _ in range(9):
+            booster.update()
+        record()
+
+        booster = flc.Booster({**params, "min_gain_to_split": 1e9}, flc.Dataset(X, label=y, params=params))
+        booster.update()
+        booster.reset_parameter({"min_gain_to_split": 0.0})
+        for _ in range(11):
+            booster.update()
+        record()
+        return out
+
+    for step, ((disp_one, pred_one), (disp_two, pred_two)) in enumerate(zip(run(1), run(2), strict=True)):
+        assert disp_two == pytest.approx(disp_one, rel=1e-8), step
+        np.testing.assert_allclose(pred_two, pred_one, rtol=1e-6, err_msg=str(step))
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+def test_random_forest_follows_new_labels_on_two_gpus(tree_learner):
+    """The forest kept the gradients of the old labels on the GPUs."""
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(6000, 5))
+    y = X[:, 0] + rng.normal(size=6000) * 0.1
+
+    def fit(num_gpu):
+        params = {
+            "objective": "regression",
+            "boosting": "rf",
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "deterministic": True,
+            "verbosity": -1,
+            "num_gpu": num_gpu,
+        }
+        if num_gpu > 1:
+            params["tree_learner"] = tree_learner
+        train = flc.Dataset(X, label=y, params=params, free_raw_data=False)
+        booster = flc.Booster(params, train)
+        for _ in range(3):
+            booster.update()
+        train.set_label(3.0 - y)
+        for _ in range(3):
+            booster.update()
+        return booster.predict(X)
+
+    np.testing.assert_allclose(fit(2), fit(1), rtol=0, atol=1e-5)
+
+
+def _relabelled_forest(X, y, new_y, num_rounds, group=None, row_mult=None, **params):
+    params = {
+        "boosting": "rf",
+        "device_type": "cuda",
+        "deterministic": True,
+        "min_data_in_leaf": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "verbosity": -1,
+        **params,
+    }
+    train = flc.Dataset(X, label=y, group=group, params=params, free_raw_data=False)
+    booster = flc.Booster(params, train)
+    if row_mult is not None:
+        booster.set_row_mult(row_mult)
+    booster.update()
+    train.set_label(new_y)
+    for _ in range(num_rounds):
+        booster.update()
+    return booster
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "feature"])
+def test_relabelled_forest_with_row_mult_on_two_gpus(tree_learner):
+    """The new gradients of rows outside the previous bag were those of another row."""
+    x = np.arange(4096) % 2.0
+    booster = _relabelled_forest(
+        x[:, None],
+        1.0 - x,
+        x,
+        3,
+        row_mult=np.ones(len(x), dtype=np.uint8),
+        objective="regression",
+        bagging_fraction=0.5,
+        bagging_freq=1,
+        num_leaves=2,
+        num_gpu=2,
+        tree_learner=tree_learner,
+    )
+    for i in range(1, 4):
+        pred = booster.predict(x[:, None], start_iteration=i, num_iteration=1)
+        np.testing.assert_allclose(pred, x, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "feature"])
+def test_relabelled_forest_drops_cached_gradient_codes_on_two_gpus(tree_learner):
+    """Feature-parallel learners kept histogram codes of the old gradients, which are at the same address."""
+    X = np.stack(np.meshgrid(np.arange(64.0), np.arange(64.0)), axis=-1).reshape(-1, 2)
+    booster = _relabelled_forest(
+        X,
+        (X[:, 0] >= 32).astype(np.float64),
+        (X[:, 1] >= 32).astype(np.float64),
+        1,
+        objective="binary",
+        quant_mode="none",
+        bagging_fraction=0.9999,
+        bagging_freq=1,
+        num_leaves=2,
+        num_gpu=2,
+        tree_learner=tree_learner,
+    )
+    assert [t["tree_structure"]["split_feature"] for t in booster.dump_model()["tree_info"]] == [0, 1]
+
+
+def test_relabelled_goss_forest_keeps_objective_draws_on_two_gpus():
+    """The gradients were computed once more than on one GPU, which advanced the random numbers of the objective."""
+    X = np.random.default_rng(1).normal(size=(256, 3))
+    y = np.tile([0.0, 1.0], 128)
+    params = {
+        "group": [2] * 128,
+        "objective": "rank_xendcg",
+        "data_sample_strategy": "goss",
+        "objective_seed": 5,
+        "learning_rate": 0.1,
+        "num_leaves": 7,
+    }
+    one = _relabelled_forest(X, y, 1.0 - y, 1, **params)
+    two = _relabelled_forest(X, y, 1.0 - y, 1, num_gpu=2, tree_learner="feature", **params)
+    # only the tree after the new labels: several GPUs draw again for every tree, one GPU does not
+    pred_one, pred_two = (b.predict(X, start_iteration=1, num_iteration=1) for b in (one, two))
+    np.testing.assert_allclose(pred_two, pred_one, rtol=0, atol=0.02)

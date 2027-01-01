@@ -19,7 +19,10 @@ and needs an NVIDIA driver that supports CUDA 13 (R580 or newer). Older GPUs
 with CUDA 12.x for those.
 
 Everywhere else (and with ``pip install --no-binary falcata falcata``), pip
-builds the CUDA library from source, so it needs the CUDA toolkit (>= 11.0),
+builds the CUDA library from source, so it needs the CUDA toolkit (>= 11.0;
+for CUDA 13 builds **CUDA >= 13.3** is recommended, CMake refuses 13.0 due to
+a compiler fault that crashes training on ``sm_120``, and warns that 13.1 and
+13.2 are not tested for this crash),
 CMake >= 3.28, a C++17 compiler and Python >= 3.10. The source distribution
 vendors every dependency, so there is no ``git clone`` and no submodule step.
 
@@ -29,12 +32,14 @@ compile for GPUs below sm_75, so it skips such a GPU with a warning, and the
 build fails if no detected GPU is left (use CUDA 12.x for them). When no GPU is
 visible at build time (docker build stages, CPU-only CI), it compiles for every
 architecture the toolkit supports instead, which takes several times longer.
-To build for a different card, or to choose explicitly:
+To build for a different card, or to choose explicitly (``--no-binary falcata``
+makes ``pip`` build from source; without it, ``pip`` takes the prebuilt wheel on
+Linux x86_64 and ignores the setting):
 
 .. code:: sh
 
    # RTX 5090 = 120, RTX 4090 = 89, A100 = 80, T4 = 75
-   pip install falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
+   pip install falcata --no-binary falcata --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=89
 
 The same applies to ``cmake`` builds (``-DCMAKE_CUDA_ARCHITECTURES=...``) and to
 ``build-python.sh`` (``CUDAARCHS=...``). The release wheels are built by
@@ -46,7 +51,7 @@ default. A CPU-only build exists, but it is not what the project is for:
 
 .. code:: sh
 
-   pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
+   pip install falcata --no-binary falcata --config-settings=cmake.define.USE_CUDA=OFF
 
 The rest of this page covers building the CLI, the R package and the language
 bindings from a checkout, plus the CPU and MPI configurations.

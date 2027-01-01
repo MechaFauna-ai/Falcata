@@ -1180,7 +1180,7 @@ class _ExtraTreesBase(_RangerBase):
         )
 
 
-_EXTRA_TREES_DOC = """Extremely randomized trees {kind} with scikit-learn's parameters and defaults (CPU & CUDA).
+_EXTRA_TREES_DOC = """Extremely randomized trees {kind} with scikit-learn's parameters and defaults (CPU, CUDA & Metal).
 
     A replacement for ``sklearn.ensemble.ExtraTrees{cls}``. Every tree sees every row; at each node, each of
     ``max_features`` random features gets one random threshold, and the best of these splits is taken. The CPU and CUDA
@@ -1383,7 +1383,7 @@ def ranger(
     num_threads: int = 0,
     device: str = "auto",
 ) -> Union[FalcataRandomForestRegressor, FalcataRandomForestClassifier]:
-    """Drop-in Python mirror of R's ``ranger::ranger()`` function backed by Falcata CPU/CUDA."""
+    """Drop-in Python mirror of R's ``ranger::ranger()`` function backed by Falcata (CPU, CUDA & Metal)."""
     y_arr = np.asarray(y).ravel()
     if classification is None:
         is_cls = probability or (y_arr.dtype.kind in ("U", "S", "O", "b"))

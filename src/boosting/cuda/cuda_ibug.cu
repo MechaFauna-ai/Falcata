@@ -409,7 +409,7 @@ void IBUGIndex::ComputeTopKCUDA(const int32_t* query_leaves,
           d_out_rows.data(), d_out_keys.data());
     }
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
 
     CUDASUCCESS_OR_FATAL(cudaMemcpy(
         out_rows + q0 * static_cast<int64_t>(k),

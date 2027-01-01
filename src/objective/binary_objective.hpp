@@ -36,7 +36,8 @@ class BinaryLogloss: public ObjectiveFunction {
     focal_alpha_ = static_cast<double>(config.focal_alpha);
     asl_gamma_neg_ = static_cast<double>(config.asl_gamma_neg);
     binary_pos_margin_ = static_cast<double>(config.binary_pos_margin);
-    max_delta_step_zero_ = config.max_delta_step <= 0.0;
+    max_delta_step_zero_ =
+        config.max_delta_step <= 0.0 && !(config.boosting == std::string("rf") && config.rf_breiman_leaves);
     if (!std::isfinite(focal_gamma_) || focal_gamma_ < 0.0 || focal_gamma_ > 50.0) {
       Log::Fatal("focal_gamma %f should be finite and in [0, 50]", focal_gamma_);
     }

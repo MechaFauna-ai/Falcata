@@ -5,8 +5,126 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
-## Unreleased
+## [1.5.0] - RELEASE DATE NOT SET
 
+- Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
+  default on macOS `arm64` with AppleClang (`USE_METAL=ON`), covering training, batched ensembles/CV, standalone
+  estimators, Metal TreeSHAP, and zero-copy `MTLBuffer` inference (#837, #1354, #1358, #1368, #1374, #1376).
+- Added: **single-node multi-GPU scaling (Linux only)** across 2–8 NVIDIA GPUs (`num_gpu > 1`, row-split NCCL
+  or feature-split) with near-complete single-GPU CUDA feature parity (#1076, #1156, #1167, #1172, #1180, #1195; see
+  `MULTI_GPU.md` for the remaining single-GPU-only exceptions; Windows CUDA builds remain single-GPU for single-booster
+  training).
+- Added: new modules for many outputs and bioinformatics on CPU, CUDA, and Apple Silicon Metal (`fit_many`,
+  `falcata.grn`, `falcata.select`, `falcata.irf`, `falcata.impute`, `falcata.multilabel`), readers for PLINK and
+  packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,
+  `feature_fraction_bylevel`, `gbm_step`, `strict_params`, and `get_version_info()`. Retained `FitManyModelSet` objects
+  and fitted estimators serialize cleanly via `pickle` and `copy.deepcopy` (`FLFM v1`, #1492, #1516).
+- Added: `Dataset` and `predict` take AnnData objects and SciPy's sparse arrays directly in Python, and the R package takes
+  `SummarizedExperiment`. On CUDA, `cuda_compressed_sparse_columns=true` keeps sparse columns compressed on the GPU; it is
+  off by default (#1112).
+- Added: `falcata.xgbtrain` and `falcata.use_in_scDblFinder()` in the R package run scDblFinder on Falcata (#1114).
+- Added: `RandomSurvivalForest` has the split rules `cindex` and `maxstat` and feature blocks as in blockForest, on CPU and
+  CUDA, and there are `uno_concordance_index` and Breslow survival curves for boosted Cox models (#1113).
+- Added: `Ensemble` trains ranking objectives on the CPU, and `predict_many` works without a GPU (#1242).
+- Added: batched `cv` and `Ensemble` on CUDA spread folds and members over several GPUs with `num_gpu > 1` (#1085).
+- Added: the CUDA predictor takes models with sparse oblique splits (#1258), and the standalone functions that fit ensemble
+  weights and group-balanced blends can run on CUDA (#1481).
+- Added: `l2_eval_mode="nested"` of `DiverseEnsemble` decides whether to keep the residual stacker
+  (`meta_learner="gbdt_residual"` or `"auto"`) on folds that its first level has not seen. The default is still `"fast"`
+  (#1144).
+- Added: portable ARM64 source builds include code for Jetson Thor (`sm_110`) if the compiler supports it (#1189, #1212). On
+  integrated GPUs that can read ordinary host memory, such as Thor, dense data is binned in place (#1187), and GPU memory
+  limits follow the free memory of the machine (#1236). CPU histograms on ARM64 use NEON (#1193, #1231).
+- Faster: default (non-quantized) CUDA training on dense matrices with many zeros uses dense rows up to an average bin
+  sparsity of 65% (25% before) if they fit in a quarter of the GPU memory, and validation matrices with sparse columns are
+  binned on the GPU too. On 2.4 million rows with 366 features, a round took 4.1 ms instead of 7.1 ms (#1161).
+- Faster: CPU prediction with `compress("auto")` models on float64 input, NumPy's default, was 4.7 times as fast as before in
+  a test with 1,000 trees. Predictions are unchanged (#1223).
+- Fixed (**models change**): with missing values, `monotone_constraints_method=intermediate` and `advanced` could break a
+  constraint on the CPU. In a test, 40 of 80 models of 1.4.0 did, and none do now (#1526).
+- Fixed: training in a forked process (the default start method of `multiprocessing` on Linux up to Python 3.13) hung if the
+  parent had trained with several threads before and GNU OpenMP is used, as in the Linux wheels (#1541).
+- Fixed: continuing `gbdt` or `dart` training from a random forest (`init_model`) added up the forest's trees instead of
+  averaging them: with labels around 50, a model predicted 611 on average. `task=refit` of a random forest on the
+  command line treated it as a boosted model (#1482).
+- Fixed: trainings in several threads of one process shared `num_threads`, which could crash with different values (#1539),
+  the label gains of ranking objectives and NDCG (#1242), and `cuda_precision` (#1540). Each now has its own. Concurrent
+  CUDA trainings could also stop with stream capture errors (#1542).
+- Changed: `linear_tree=true` with several machines is an error. Each machine trained alone on its own rows before, in some
+  cases without a warning (#1504).
+- Fixed: `refit` of models trained with `bagging_by_query=true` and active bagging (`bagging_fraction < 1` and
+  `bagging_freq > 0`) failed or used the gradients of a part of the rows (#1498).
+- Fixed: a text model cut off in its header loaded as a model without trees; it is now an error (#1541).
+- Fixed: `Dataset` takes a list of arrays of type float16, int8, uint8, int16 or uint16 (#1225).
+- Fixed: running out of memory in an aligned allocation on the CPU raises an error instead of crashing (#1297).
+- Changed: training on several GPUs without a depth limit now grows a whole level of the tree at a time, as one GPU
+  already does, with the same trees as before. On 2 L40S GPUs, 100 trees on 3 million rows take 0.56 s instead of
+  3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
+  With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
+  from run to run; `deterministic=true` prevents it.
+- Fixed: CUDA training kept a histogram per leaf in host memory that nothing read, which took gigabytes on data with
+  many features and leaves. They are no longer allocated.
+- Fixed: `Booster.update(train_set=...)` and `Booster.add_valid(...)` with data built without `reference=` could crash
+  (a numeric column in one dataset and categorical in the other) or take data that uses other columns; both now refuse
+  such data with "different bin mappers". On CPU, data it rightly takes whose columns have another most frequent bin could
+  overflow memory or silently train a different model. On the card, data built without `reference=` can be refused even
+  if its bins are the same, because the order of the feature groups depends on the number of rows. 1.4.0 took such data
+  on the card and trained a different model without a message.
+- Fixed: after `Booster.update(train_set=...)`, `tree_learner=data` and `tree_learner=voting` kept buffers and feature
+  metadata of the old data, which could overflow memory or train a wrong model.
+- Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
+  `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
+  The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or
+  `feature_group_weights`; these now use the `basic` method, as `feature_fraction_bynode` does.
+- Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
+  rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
+  same for zero weights.
+- **Models change:** plain binary random forests (`boosting=rf`, `objective=binary`, `data_sample_strategy=bagging`,
+  without `honest`, `linear_tree`, `monotone_constraints`, focal/ASL/margin terms, or explicit leaf regularizers
+  `lambda_l1`/`lambda_l2`/`path_smooth`/positive `max_delta_step`) now enable `rf_breiman_leaves=true` by default
+  (#1594). Previously, 1-step Newton leaves scaled as `(q - p) / (p (1 - p))`, saturating probabilities to `1.0` / `0.0`
+  on rare classes and losing their ranking order (PR-AUC). Pass `rf_breiman_leaves=false` to keep 1-step Newton leaves;
+  existing saved models and pickles keep their original leaf type across `refit` / `refit_many` / CLI continuation.
+  CUDA and Metal wide learners (`wide_bynode_histograms` and custom per-node sampling) now support `rf_breiman_leaves`
+  natively on device.
+- Fixed: after training data is released, `reset_parameter` keeps the model's other settings. Copies and saved
+  models retain their objective and boosting type, and refitting a binary forest keeps its leaf type (#1609, #1610).
+- **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
+  each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
+  34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on
+  several GPUs also use the refined dispersion instead of the first estimate, and `boosting=dart` on several GPUs
+  refines it at all.
+- **Models change:** `poisson`, `gamma`, `tweedie` and `negative_binomial` with an `offset` or `exposure` on several
+  machines started from the average of the machines' own starting scores instead of the score of all rows.
+- **Models change:** when two leaves have exactly the same gain, leaf-wise growth on CUDA splits the one with the lower
+  index first, as the CPU does. It could take the other one, which changes the tree if `num_leaves` is reached first.
+- **Models change:** with row weights or a non-constant Hessian (binary, multiclass, ranking), the number of rows in each child
+  of a candidate split is an estimate from the Hessians. `min_data_in_leaf` is compared with it. The estimate is now rounded
+  once instead of once per bin, on all devices (#1557). With uneven weights this avoids the smallest leaves: in a test with
+  Poisson(1) weights and `min_data_in_leaf=20`, the smallest leaf had 9 rows instead of 1. It is still an estimate, so leaves
+  can have fewer rows than `min_data_in_leaf`.
+- Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on
+  the data, and with 65,536 leaves or more it stopped with "invalid argument".
+- Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`
+  (`device_mode=1` of `FLC_CatCTRTransformEx` and `FLC_FeaturePoolTransformEx`) (#1544).
+- Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).
+- Fixed: `boosting=rf` on several GPUs kept growing trees for the old labels after `Dataset.set_label` during training.
+- Fixed: `boosting=rf` with `row_mult` gave rows outside the previous bag the gradient of another row after `Dataset.set_label` during training, on all devices.
+- Changed: `linear_tree=true` with `objective=quantile`, `mape` or `multi_quantile` is now an error, as with
+  `regression_l1`. Linear leaves did not use the leaf outputs these objectives renew, so the models predicted
+  clearly worse without saying so (#1555). `refit` of linear trees with these objectives is refused too, also
+  after continued training; existing models still load and predict.
+- Fixed: `linear_tree=true` could diverge with row weights or other varying Hessians, mostly with quantized gradients: a
+  leaf can hold fewer rows than `min_data_in_leaf`, because the split search only estimates the counts. A leaf with fewer
+  complete rows than that now keeps its constant output, on the CPU, CUDA and Metal (#1548).
+- Fixed: `refit` of `linear_tree=true` models started from zero instead of the average of the labels, so that a refit on
+  the training data moved the predictions far away, and applied the learning rate twice to leaves without a linear model
+  when the data has missing values. Merged models with linear trees are fixed too.
+- Fixed: `refit` with an `init_score` ignored the learning rate in the first tree; `refit` on data without a usable
+  feature started from the average for models trained with `boost_from_average=false`; and `refit` of merged models used
+  the average and the last learning rate of `boosting=dart` members instead of their own start.
+- Fixed: `refit` gave NaN when all weights are 0; it ignored that training starts from the average on top of an
+  `exposure`; and it did not set a first tree without splits to the average with `boost_from_average=false`.
 - Fixed: CUDA learner, trainer, objective, and container destructors
   (`CUDAHistogramConstructor`, `CUDABestSplitFinder`, `CUDADataPartition`,
   `PrefillMetaBatch`, `CUDAMulticlassTrainer`, `CUDAEnsembleTrainer`,
@@ -20,6 +138,25 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `CUDABestSplitFinder`, `CUDADataPartition`, `PrefillMetaBatch`, `CUDATree`,
   and `CUDADenseBinnerCtx` assigns member handles only after `cudaSuccess`
   (#1513).
+- Fixed: `gbm_step` returned the worst number of trees for metrics where a
+  higher value is better, such as `auc`. It now follows the direction of the
+  metric; results for losses do not change. `FalcataIsolationForest.fit` now
+  warns that it ignores `sample_weight`, like `IsolationForest` (#1522).
+- Fixed: text models of LightGBM 2.1, which have no `end of trees` line, load again.
+- Fixed: `read_plink_bed` and `read_plink_pgen` dropped the last part of a file prefix
+  with a dot, so `study.v1` loaded the files of `study` (#1537). `read_plink_pgen`
+  named every variant `0` with a `.bim` file, and refused files whose first family ID
+  starts with `FID` or `IID` or whose first chromosome starts with `CHROM`.
+- Fixed: `to_treelite()`, `export_treelite_json()` and `export_pmml()` refused models with a split that only separates
+  missing values ("cannot serialize non-finite floating-point value"), which is common for data with NaN. For
+  Treelite such a threshold is the largest double, so only an input of `+inf` can go another way there.
+- Fixed: PMML files of models with an embedded `FeaturePool` treated a missing interaction feature as a very large
+  value, and ONNX files sent an input of `+inf` left at splits with a very large finite threshold.
+- Fixed: `compress("born-again")` returned a tree with wrong predictions without a word when it reached `max_leaves`
+  (1,000,000 by default). It now warns, and `compress("auto")` falls back to another method.
+- Fixed: models with sparse oblique splits saved as text now load exactly; weights could be off by the last bit. Binary
+  `.falb` files were always exact.
+- Fixed: `Falcata/c_api_compat.h` (the old `LGBM_*` names) did not link from C code built without optimization.
 - Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
   `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
   and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted
@@ -34,16 +171,20 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `multiclassova` / forest blends merge natively via
   `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
   `merge_boosters(..., softmax_output=True)` (#1462).
-
-## [1.5.0] - RELEASE DATE NOT SET
-
-- New modules for many outputs and bioinformatics on CPU and CUDA: `falcata.grn` (GRNBoost2, GENIE3), `falcata.select`
-  (Boruta, Altmann, Vita), `falcata.irf` (iterative random forests), `falcata.impute` (missForest), `falcata.multilabel`,
-  and readers for PLINK and packed-bit files. Also new: `objective=negative_binomial`, `gbm_step`, `strict_params` and
-  `get_version_info()`. Several fitted objects of these modules cannot be pickled yet; see the release notes.
+- Changed: `DiverseEnsemble.predict`, `transform_features` and `shap_explanation` put the columns of a DataFrame in
+  training order. Before, trees read them by
+  position and RFF and neural members by name, so reordered columns gave wrong predictions without an error.
+- Added: `DiverseEnsemble.expand_datetimes(X)`. The `Booster` of `to_booster()` expects date columns that
+  `parse_datetimes` found replaced by their numeric features; `to_booster()` now warns about it.
+- Fixed: `CatCTRPool.save` and `to_string` lost the pandas categories, so a loaded pool could encode data with another
+  category list wrongly. `FeaturePool.save` now takes date categories.
+- Fixed: `fit_many(tasks="binary")`, `MultiOutputFalcataClassifier`, `FalcataClassifierChain` and
+  `IterativeRandomForest` accepted binary labels other than 0 and 1 and predicted one class for every row. They are now
+  an error.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
-  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435). Known issue: this training takes
-  1.6 to 6.6 times the CPU time of 1.4.0 (#1520).
+  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
+  The rows are counted only for the features that can still win a level, which keeps training close to the 1.4.0 speed,
+  except with `path_smooth > 0`, where every feature is still counted (#1520).
 - Changed: multiclass training on CUDA grows up to 16 class trees at the same time, now also with default settings and
   with bagging. It is faster, with the same models, but
   uses 2 to 6 times the GPU memory if that is free. `cuda_plan="auto,multiclass_concurrent:off"` turns it off (#1087).
@@ -59,6 +200,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: early stopping on `metric=r2` in Python used the wrong direction (#1082), and `cv` and `Dataset.subset` dropped
   ranking positions (#920).
 - Fixed: `rollback_one_iter` with `boosting=dart` did not restore the earlier model (#1436).
+- **Refitted probabilities change:** `refit` of an ordinary binary random forest starts from the positive rate in the
+  refit data when `boost_from_average=true`. In 1.4.0 it started from 50%, so the difference can be large for rare
+  classes (#1406). Loading a saved model without refitting it gives the same probabilities.
 - Fixed: `refit` replaced the leaves of `rf_breiman_leaves` forests by ordinary leaves (#1435). `refit` of a boosted model
   whose first tree holds no average (for example trained on exactly 50% positives) can change too (#1468).
 - Fixed: `refit` of a `linear_tree` model on data in which a feature of the model is constant could leave coefficients on
@@ -66,6 +210,24 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   same defect.
 - Changed: `random_local_imputation` can choose other splits on data with NaN, on CPU and CUDA (#1460).
 - Changed: text models with `split_axis=sparse_oblique` do not load in Falcata 1.4.0 (#1213).
+- Changed: stock LightGBM now refuses text models of multiclass random forests. It loaded them and predicted wrong
+  probabilities. Falcata 1.4.0 refuses the new text too, but still reads `.falb` files; 1.5.0 still
+  reads the old text (#1575).
+- **Models change:** `boosting=dart` no longer drops the starting score together with the first tree, which gave poor models
+  for labels far from 0 (#1574).
+- Fixed: `refit` with `quantile`, `mape` and `regression_l1` renews the leaf values as training does (#1574).
+- Fixed: binary Dataset files keep every target of a 2-D label, and `DiverseEnsemble.fit` takes sparse data with missing
+  values (#1574).
+- Fixed: rebuilding a Python `Dataset` with `free_raw_data=False` keeps the labels it was built with even if the caller
+  edits the original array. Only development versions after 1.4.0 were affected (#1612).
+- Changed: a rebuilt subset keeps its own labels even if its parent received new labels through `set_label` (#1612).
+- Fixed: Python `Dataset.get_label()` and `Dataset.label` reflect replacements made with `set_field("label", ...)`.
+  Python copies the labels from the native dataset on first access (#1583). Editing the array returned by
+  `get_label()` leaves the dataset's labels unchanged, even on a rebuild. In 1.4.0 a rebuild used those edits.
+  Use `set_label()` to replace the labels.
+- Fixed: Python accepts a single-column PyArrow table or Polars frame as a label.
+- Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
+  (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
 - Fixed: labels of rows masked out with `set_row_mult` (`row_mult == 0`) could
   still affect `is_unbalance` class weights (binary and one-vs-all), Nesterov
@@ -149,10 +311,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from the first tree on). With a constant label and `boost_from_average=false`, such a
   model returned the exact average before; it can now split and predict less exactly, as
   non-quantized training can.
-  Not repaired: multiclass, where a warning names the cause and `quant_mode=none`;
-  binary members of batched ensemble training on CUDA (`Ensemble`, batched `cv`),
-  which warn the same way; multiclass members of batched ensemble training, which
-  keep the term and give no warning. A model whose first three trees find no split
+  A `binary` member of batched ensemble training on CUDA (`Ensemble`, batched `cv`)
+  without a split is trained once more without the term, with the same rows,
+  features and seeds, except when mean early stopping is active.
+  Not repaired: multiclass, alone or in an ensemble, `cross_entropy` ensemble members
+  and binary ones when mean early stopping is active: a warning names the cause and
+  `quant_mode=none`. A model whose first three trees find no split
   without the term either is not tried again (a random forest warns once). A model
   loaded from a file starts with the term.
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
@@ -164,10 +328,21 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   tree depth on CPU, CUDA, and Apple Silicon Metal. The samples nest as in XGBoost:
   by tree, by level, by node. The default of 1.0 leaves the trees of a model
   unchanged.
+- Fixed: `Ensemble` on CUDA with `trees_per_gradient` above 1 and a constant Hessian (for example unweighted
+  `regression`) could now and then give a member wrong trees on a busy card, also in 1.4.0. The first tree could read
+  the Hessians before they were written.
+- Fixed: `Ensemble` on CUDA with `time_limit` returned NaN for all out-of-fold rows of a fold when one of its members
+  had not started yet, although others had trained. The rows are now those of the fold's last member with trees.
+- Fixed: multiclass `Ensemble` on CUDA applied only half of `trees_per_gradient` above 1: members had the lower
+  learning rate but took new gradients in every round. A member now shares gradients between rounds as it does alone,
+  so such ensembles give different models.
 - Fixed: two identical CUDA ensemble fits could give different models. The
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that
   find no split can now stop earlier than in 1.4.0.
+- CUDA `Ensemble` on one card now refuses a member whose `gpu_device_id` or `gpu_device_id_list` names another card
+  than the ensemble's. A conflicting `gpu_device_id` put that member's learner on another card than the data; a list
+  alone never moved a learner and is refused as a contradiction.
 - Fixed: CUDA ensemble fits with non-integer row weights could differ in the last
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
   Weighted ensemble fits can change in the last digits, and so can Breiman forest
@@ -438,8 +613,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
   auto CPU calibration, and CPU parity for previously CUDA-only Ensemble flags,
-  `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` remains
-  CUDA-only).
+  `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` needs
+  CUDA or Metal).
 - `tree_mode=vector_leaf` multi-target training supports `lambda_l1`,
   `max_delta_step`, `path_smooth`, `extra_trees`, `feature_fraction_bynode` and
   `post_prune_gamma` on CPU and CUDA (part of #1075). On CPU it now
@@ -471,7 +646,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   RF/multiclass trainers now enforce allowed-feature masks (#965); `num_gpu > 1`
   now runs RF/DART via NCCL, enables NCCL P2P by default, activates previously
   ignored NCCL GBDT row bagging, fixes NCCL validation double bias (#964), and
-  reaches full single-GPU CUDA feature parity across data-parallel NCCL and
+  expands to near-complete single-GPU CUDA feature parity across data-parallel NCCL and
   single-node feature-parallel modes (including `goss`, `mvs`,
   `rf_breiman_leaves`, `bagging_by_query`, `mape`/leaf renewal, `oblivious`,
   `honest`, `distributional`, `fairgbm`, `era_*`, `feature_neutral_lambda`,
@@ -485,11 +660,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   robust-scale histograms, multi-GPU quantized scaling, `honest=true,
   deterministic=true` ordered leaf reduction, and `boost_from_average=false`
   constant-first-tree bias changed (#957). Of 148 committed CUDA golden MD5
-  fingerprints (152 lattice cells total; 4 metric-only), 130 are unchanged. Of
-  the other 18, 15 are models that changed (10 quantized with categorical
-  features or `path_smooth`, #1379; 2 with GOSS, #1145; 1 with forced splits,
-  #1167; 2 above 256 bins with missing values, #972), and 3 predict the same
-  (`route/r14a-sparse`, #926; 2 stored in level-wise order, #972).
+  fingerprints (152 lattice cells total; 4 metric-only), 110 are unchanged. The
+  release notes list the other 38 by cause.
   Non-quantized CUDA training above 256 bins with missing
   values can choose another split among equal-gain ones (threshold, missing
   direction, occasionally the feature) and so predict unseen rows differently; depth-limited non-quantized
@@ -499,6 +671,16 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `falcata.set_pickle_format("text")` for 1.4.0 readers); models with
   `feature_pool`, `CompositeBoosting` (`FLCC`), new FALB capability flags, or
   `cat_ctr_pool` v2/v3 / `oblique_pool` v2 require Falcata 1.5.0+.
+- Fixed: a parameter reset of a CUDA random forest that grows several trees at once no longer reads the freed old
+  configuration. If such a reset fails part-way, the booster still predicts and saves but refuses further
+  training and model changes.
+- Added: distributed training (several machines, with Dask, the C API or the command line) logs one warning when the
+  machines' samples of a feature differ strongly, as with rows sorted or grouped by a feature. It names the features
+  and asks for shuffled rows: the bins of a feature come from the rows of one machine only, so sorted data can cost
+  much accuracy (RMSE 0.52 instead of 0.13 in a test, GitHub issue 1441). Bins and models do not change. The check
+  runs once per dataset. In socket tests on a loaded machine, the time spent in it was 0.6 to 44 ms (median time of its
+  computation plus median time of its exchange): 0.2% to 1.3% of the construction of the dataset with 2 machines, and
+  0.4% to 11.5% with 3 machines, the most with 20,000 rows per machine.
 
 ## [1.4.0] - 2026-12-19
 

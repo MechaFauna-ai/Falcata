@@ -147,6 +147,7 @@ def test_survival_cox_exact_analytical_breslow_leaves():
                 "min_data_in_leaf": 1,
                 "min_sum_hessian_in_leaf": 0.0,
                 "lambda_l2": 0.0,
+                "max_delta_step": 0.0,
                 "learning_rate": 1.0,
                 "verbose": -1,
             },
@@ -154,7 +155,15 @@ def test_survival_cox_exact_analytical_breslow_leaves():
             num_boost_round=1,
         )
         log_pred = np.log(m.predict(X))
-        np.testing.assert_allclose(log_pred, [4.0, -0.43373494, -0.43373494, -0.43373494], rtol=1e-5, atol=1e-5)
+        # With round-once count estimation, row 0 alone (h=3/16 vs mean 23/48) estimates 0 rows
+        # (< min_data_in_leaf=1), so both CPU and CUDA split {0,1} vs {2,3} with exact Breslow
+        # Newton steps 84/43 and -84/95.
+        np.testing.assert_allclose(
+            log_pred,
+            [84.0 / 43.0, 84.0 / 43.0, -84.0 / 95.0, -84.0 / 95.0],
+            rtol=1e-5,
+            atol=1e-5,
+        )
 
 
 def test_cuda_cox_shift_invariance_and_boundary_sizes():
@@ -177,6 +186,7 @@ def test_cuda_cox_shift_invariance_and_boundary_sizes():
                 "min_data_in_leaf": 1,
                 "min_sum_hessian_in_leaf": 0.0,
                 "lambda_l2": 0.0,
+                "max_delta_step": 0.0,
                 "learning_rate": 1.0,
                 "verbose": -1,
             },

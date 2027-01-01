@@ -312,6 +312,12 @@ class SerialTreeLearner: public TreeLearner {
                                data_size_t total_num_data, const data_size_t* bag_indices,
                                data_size_t bag_cnt, const double* train_score) const override;
 
+  void SetAllowEmptyLeafRenewal(bool allow) override { allow_empty_leaf_renewal_ = allow; }
+
+  void SetRenewalRowMask(const uint8_t* host_row_mult, const uint8_t* /*cuda_row_mult*/) const override {
+    renewal_host_row_mult_ = host_row_mult;
+  }
+
   void RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                              const double* train_score) const override;
 
@@ -327,7 +333,8 @@ class SerialTreeLearner: public TreeLearner {
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
                                     data_size_t bag_cnt,
-                                    const uint8_t* cuda_row_mult = nullptr) const override;
+                                    const uint8_t* cuda_row_mult = nullptr,
+                                    const Metadata* label_meta_override = nullptr) const override;
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
@@ -417,6 +424,11 @@ class SerialTreeLearner: public TreeLearner {
 
   /*! \brief Whether this configuration and dataset can use SmallNodeSearch */
   bool SmallNodeSearchEligible();
+  /*! \brief Entries of the host histogram cache */
+  int HostHistogramCacheSize() const;
+  /*! \brief Whether the host histogram cache allocates an entry only when first asked for it. The CUDA learner keeps
+   *  its histograms on the device, where a host copy per leaf would only waste memory (gigabytes on wide data). */
+  bool HostHistogramsOnDemand();
 
   /*! \brief Whether SmallNodeSearch can handle the dataset's bins; sets small_node_max_bin_ */
   bool SmallNodeSearchHandlesBins();
@@ -484,6 +496,9 @@ class SerialTreeLearner: public TreeLearner {
   data_size_t num_data_;
   /*! \brief monotonic oblivious tree counter for stateless deterministic RNG (extra_trees / cat_random_search) */
   uint64_t oblivious_tree_counter_ = 0;
+  /*! \brief Rows of train_data_ in each bin of a categorical feature (by inner feature, empty: not counted yet),
+   *  for the oblivious search. Cleared whenever the rows of train_data_ can have changed. */
+  std::vector<std::vector<data_size_t>> oblivious_cat_bin_counts_;
   uint64_t sparse_oblique_tree_counter_ = 0;
   /*! \brief number of features */
   int num_features_;
@@ -528,8 +543,12 @@ class SerialTreeLearner: public TreeLearner {
 #endif
   /*! \brief used to cache historical histogram to speed up*/
   HistogramPool histogram_pool_;
-  /*! \brief config of tree learner*/
+  /*! \brief config of tree learner (may point to rare_step_config_ when rare-class auto step limit applies)*/
   const Config* config_;
+  /*! \brief caller-supplied config before any rare-class auto max_delta_step override */
+  const Config* base_config_ = nullptr;
+  /*! \brief effective config copy holding AutoStepLimit() while the rare-class override is active */
+  std::unique_ptr<Config> rare_step_config_;
   ColSampler col_sampler_;
   // nullptr until SetForcedSplit provides one. Must be initialized here: the
   // NCCL per-device components create learners that never receive the
@@ -559,6 +578,16 @@ class SerialTreeLearner: public TreeLearner {
   SmallNodeSearch small_node_search_;
   /*! \brief SmallNodeSearch may be used in this tree */
   bool small_nodes_enabled_ = false;
+  /*! \brief True if row Hessians vary across this tree (uses sound child-splittable bound for parent-feature pruning) */
+  bool has_varying_hessian_ = false;
+  /*! \brief Lower bound on row Hessians per leaf (or -1 if negative/non-finite/multi-machine), for sound pruning */
+  std::vector<double> leaf_min_hessian_;
+  /*! \brief Compute exact minimum non-negative effective row Hessian over a leaf's rows (or -1 if unsafe) */
+  double ComputeLeafMinHessian(const data_size_t* indices, data_size_t cnt) const;
+  /*! \brief Allow empty/unlabelled leaves during refit leaf renewal */
+  mutable bool allow_empty_leaf_renewal_ = false;
+  /*! \brief Optional host row mask (0 = excluded) during refit leaf renewal */
+  mutable const uint8_t* renewal_host_row_mult_ = nullptr;
   /*! \brief SmallNodeSearchHandlesBins, once known for the training data; -1 before */
   int small_node_bins_ok_ = -1;
   /*! \brief Largest number of bins of a feature */
@@ -639,7 +668,10 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
   void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false,
-                             bool rescan_labels = true);
+                             bool rescan_labels = true, bool refresh_subcomponents = true);
+  bool SyncRareBinaryStepLimitConfig(bool rare_override_active, bool refresh_subcomponents,
+                                     const Config* prev_config_override = nullptr);
+  virtual void OnRareBinaryStepLimitConfigChanged(const Config* old_config);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact);
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;

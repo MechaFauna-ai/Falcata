@@ -159,21 +159,6 @@ inline PairJointMarginalDesc MakePairJointMarginalDesc(const uint16_t joint_cell
       global_hist_pos};
 }
 
-/*! \brief fp32-pair global histogram storage for the non-quantized CUDA path
- *  (config cuda_precision=fp32 requests; default fp64 = hist_t/double pairs,
- *  the historical behavior). The actual engagement additionally requires the
- *  dense shared-memory layout (see CUDAHistogramConstructor::Init) and is
- *  exposed via hist_fp32(). Halves global histogram bandwidth (construct
- *  merge, fix, subtract, find reads); results are quality-gated, not
- *  bit-identical. Process-global, set from Config by the tree learner's Init
- *  before any consumer reads it (concurrent in-process boosters with
- *  different precisions are unsupported, same as the env var this replaced). */
-inline bool& FalcataFP32HistRequestedFlag() {
-  static bool requested = false;
-  return requested;
-}
-inline bool FalcataFP32HistRequested() { return FalcataFP32HistRequestedFlag(); }
-
 /*! \brief y-grid sizing formula of the batched per-level construct kernel,
  *  shared verbatim by the host launch sizing (CalcConstructHistogramBatchedKernelDim)
  *  and the device row-grouping replica used by the speculative single-sync flow
@@ -372,7 +357,8 @@ class CUDAHistogramConstructor {
     const bool gpu_use_dp,
     const bool use_discretized_grad,
     const int grad_discretized_bins,
-    const double feature_fraction);
+    const double feature_fraction,
+    const bool fp32_hist_requested = false);
 
   ~CUDAHistogramConstructor();
 
@@ -1199,6 +1185,7 @@ class CUDAHistogramConstructor {
    *  leading half of each leaf's hist_t slot (FALCATA_FP32_HIST; slot strides
    *  and the leaf histogram pool arithmetic are unchanged) */
   bool hist_fp32() const { return hist_fp32_; }
+  bool fp32_hist_requested() const { return fp32_hist_requested_; }
 
   /*! \brief consumers the fp32 layout does not cover (large-bin global-memory
    *  find, forced splits, NCCL) make the tree learner fall back to fp64 */
@@ -1599,6 +1586,10 @@ class CUDAHistogramConstructor {
    *  disables the fp32 histogram mode) */
   bool has_categorical_feature_ = false;
   bool has_missing_numerical_feature_ = false;
+  /*! \brief whether this constructor was originally created with cuda_precision=fp32 (allows rollback/re-enable) */
+  const bool constructed_fp32_hist_requested_ = false;
+  /*! \brief whether config cuda_precision=fp32 currently requests fp32 global histograms for this learner */
+  bool fp32_hist_requested_ = false;
   /*! \brief non-quantized global histograms stored as float pairs (see hist_fp32()) */
   bool hist_fp32_ = false;
   /*! \brief true when missing_value_policy != default_direction (requires fp64 histograms) */
@@ -2086,7 +2077,7 @@ class CUDAHistogramConstructor {
   CUDAVector<uint32_t> d_sb_col_hist_off_;
   CUDAVector<uint32_t> d_sb_col_num_bin_;
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
-  void DecideNonquantHistograms();
+  void DecideNonquantHistograms(const FalcataPlan* plan_override = nullptr);
   // widest partition's bin count and per-instance dynamic shared-memory opt-in records (NqBatchedSmem),
   // cleared on InitNonquantFixed so context resets never see stale process-wide opt-in entries
   uint32_t nq_max_partition_bins_ = 0;

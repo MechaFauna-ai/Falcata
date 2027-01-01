@@ -14,6 +14,19 @@ def _c_str(s: str) -> ctypes.c_char_p:
     return ctypes.c_char_p(s.encode("utf-8"))
 
 
+def _split_plink_path(prefix_or_file: Union[str, Path], suffix: str) -> Tuple[str, str]:
+    """Return the path of the genotype file and its prefix, which may contain dots (``study.v1``)."""
+    path = str(Path(prefix_or_file))
+    if path.lower().endswith(suffix):
+        return path, path[: -len(suffix)]
+    return path + suffix, path
+
+
+def _find_companion(prefix: str, *suffixes: str) -> Optional[str]:
+    """Return the first existing file with this prefix and one of the suffixes."""
+    return next((prefix + suffix for suffix in suffixes if Path(prefix + suffix).exists()), None)
+
+
 def _wrap_dataset_handle(
     handle: ctypes.c_void_p,
     *,
@@ -102,19 +115,17 @@ def read_plink_bed(
     Reads 2-bit genotypes directly into Falcata's 2-bit (or 1-bit for biallelic 0/1) packed
     columns without ever expanding genotypes to bytes on the host.
     """
-    p = Path(prefix_or_bed)
-    bed = p if p.suffix == ".bed" else p.with_suffix(".bed")
-    stem = bed.with_suffix("")
-    if bim_path is None and stem.with_suffix(".bim").exists():
-        bim_path = stem.with_suffix(".bim")
-    if fam_path is None and stem.with_suffix(".fam").exists():
-        fam_path = stem.with_suffix(".fam")
+    bed, prefix = _split_plink_path(prefix_or_bed, ".bed")
+    if bim_path is None:
+        bim_path = _find_companion(prefix, ".bim")
+    if fam_path is None:
+        fam_path = _find_companion(prefix, ".fam")
 
     param_str = _param_dict_to_str(params)
     handle = ctypes.c_void_p()
     _safe_call(
         _LIB.FLC_DatasetCreateFromPlinkBed(
-            _c_str(str(bed)),
+            _c_str(bed),
             _c_str(str(bim_path)) if bim_path is not None else None,
             _c_str(str(fam_path)) if fam_path is not None else None,
             ctypes.c_int32(int(n_samples)),
@@ -141,33 +152,22 @@ def read_plink_pgen(
 ) -> Dataset:
     """Create a ``falcata.Dataset`` directly from PLINK 2 ``.pgen`` (+ ``.pvar``/``.psam``).
 
-    Supports modes ``0x02``, ``0x03``, and ``0x10`` (2-bit raw, 1-bit biallelic, LD-compressed,
-    and sparse difflist variants) directly into 1-bit/2-bit packed columns without byte expansion.
-
-    .. warning::
-        Valid ``.pgen`` files can load with wrong genotypes and no error; others are rejected
-        (https://github.com/MechaFauna-ai/Falcata/issues/1521). Convert them with ``plink2 --make-bed``
-        and use ``read_plink_bed(..., a1_dosage=True)``, which then counts ALT alleles as a ``.pgen`` file does.
+    Supports PLINK 2 unphased biallelic hardcall modes ``0x02``, ``0x10``, and ``0x11``
+    (2-bit raw, 1-bit + difflist, LD-compressed, all-zero, and sparse difflist variants) directly
+    into 1-bit/2-bit packed columns without byte expansion. Auxiliary tracks (multiallelic,
+    phased hardcalls, and dosages) and fixed-width dosage modes ``0x03``/``0x04`` are rejected.
     """
-    p = Path(prefix_or_pgen)
-    pgen = p if p.suffix == ".pgen" else p.with_suffix(".pgen")
-    stem = pgen.with_suffix("")
+    pgen, prefix = _split_plink_path(prefix_or_pgen, ".pgen")
     if pvar_path is None:
-        if stem.with_suffix(".pvar").exists():
-            pvar_path = stem.with_suffix(".pvar")
-        elif stem.with_suffix(".bim").exists():
-            pvar_path = stem.with_suffix(".bim")
+        pvar_path = _find_companion(prefix, ".pvar", ".bim")
     if psam_path is None:
-        if stem.with_suffix(".psam").exists():
-            psam_path = stem.with_suffix(".psam")
-        elif stem.with_suffix(".fam").exists():
-            psam_path = stem.with_suffix(".fam")
+        psam_path = _find_companion(prefix, ".psam", ".fam")
 
     param_str = _param_dict_to_str(params)
     handle = ctypes.c_void_p()
     _safe_call(
         _LIB.FLC_DatasetCreateFromPlinkPgen(
-            _c_str(str(pgen)),
+            _c_str(pgen),
             _c_str(str(pvar_path)) if pvar_path is not None else None,
             _c_str(str(psam_path)) if psam_path is not None else None,
             ctypes.c_int32(int(n_samples)),

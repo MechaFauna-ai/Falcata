@@ -324,7 +324,7 @@ falcata.DiverseEnsemble(
     meta_learner=None,                     # None ("auto" on max/tabarena when compression=None, "linear" otherwise) | "linear" | "gbdt_residual" | "auto"
     l2_eval_mode="fast",                   # "fast" (shared-L1 OOF gate) | "nested" (strictly outer-label-isolated nested CV gate, ~(nfold+1)x cost)
     batch_mode="all_at_once",              # "all_at_once" | "by_family"
-    device_type="cuda",
+    device_type=None,                      # None (picks a usable GPU, else the CPU) | "cuda" | "metal" | "cpu"
     seed=42,
     compression=None,
     compression_kwargs=None,
@@ -586,6 +586,8 @@ ctr.save(path)                # or ctr.to_string()
 ctr = falcata.CatCTRPool.load(path)  # or falcata.CatCTRPool.from_string(text)
 ```
 
+`transform` also takes `device="cpu"`, `"cuda"`, `"metal"` or `"auto"`, and `gpu_device_id`. By default a pool fitted with `device="cuda"` transforms on the CPU, so that it also works on a machine without a GPU; pass `device="cuda"` to use the GPU. `"auto"` chooses between CPU and Metal. On an RTX 5090, CUDA was faster than a 24-thread CPU from about 100,000 rows.
+
 Embed directly inside a `Booster` via `booster.set_cat_ctr_pool(ctr)`. See [CatBoost-Style Categorical CTR Pools](../guides/advanced-features.md#catboost-style-categorical-ctr-pools-catctrpool).
 
 ### `falcata.FeaturePool`
@@ -620,6 +622,8 @@ if fp.is_fitted_:
     fp.save(path)             # or fp.to_string()
     fp = falcata.FeaturePool.load(path)  # or falcata.FeaturePool.from_string(text)
 ```
+
+`transform` also takes `device="cpu"`, `"cuda"`, `"metal"` or `"auto"`, and `gpu_device_id`. By default a pool fitted with `device="cuda"` transforms on the CPU, so that it also works on a machine without a GPU; pass `device="cuda"` to use the GPU. `"auto"` chooses between CPU and Metal. On an RTX 5090, CUDA was about as fast as a 24-thread CPU for large tables, and slower for small ones.
 
 Embed directly inside a `Booster` via `booster.set_feature_pool(fp)` (when `fp.is_fitted_` is `True`). See [Native Feature Engineering Pool](../guides/advanced-features.md#native-feature-engineering-pool-featurepool-and-multi-scale-rff-kernel-rffkernelmodel).
 
@@ -701,7 +705,7 @@ See [GPU-Native Isolation Forests](../guides/advanced-features.md#7-gpu-native-i
 
 ### `falcata.FalcataIsolationForest`
 
-The same forest as a scikit-learn estimator, for use in a `Pipeline` or `GridSearchCV` (requires `falcata[scikit-learn]`). It takes the parameters of `sklearn.ensemble.IsolationForest` plus `max_depth`, `min_samples_leaf`, `split_axis`, `oblique_num_features`, `device_type` (default `"cpu"`) and `gpu_device_id`. `fit` accepts `sample_weight` but does not use it.
+The same forest as a scikit-learn estimator, for use in a `Pipeline` or `GridSearchCV` (requires `falcata[scikit-learn]`). It takes the parameters of `sklearn.ensemble.IsolationForest` plus `max_depth`, `min_samples_leaf`, `split_axis`, `oblique_num_features`, `device_type` (default `"cpu"`) and `gpu_device_id`. `fit` accepts `sample_weight` but ignores it, with a warning.
 
 ```python
 import numpy as np
@@ -720,6 +724,25 @@ scores = model.decision_function(X)  # negative for outliers
 ---
 
 ## Specialized Native Models & Uncertainty Quantification
+
+### Random Forests & Extra Trees (`FalcataRandomForestClassifier`, `FalcataExtraTreesClassifier` & `ranger`)
+
+`FalcataRandomForestClassifier`, `FalcataRandomForestRegressor`, `FalcataExtraTreesClassifier` and `FalcataExtraTreesRegressor` replace the scikit-learn classes `RandomForest*` and `ExtraTrees*`, with the same defaults for the size and shape of the trees. They take one target, and `criterion`, `oob_score`, `warm_start` and some others are not available. `n_jobs=None` uses all threads. Features are binned first (`max_bin=254`), and `random_state=None` is a fixed seed. The docstrings list more differences. Training runs on CPU, CUDA and Metal; models trained with Metal predict on the CPU.
+
+`falcata.ranger(X, y, *, num_trees=500, mtry=None, ...)` follows the function `ranger()` of the R package ranger, with its parameter names and split rules. It returns a fitted `FalcataRandomForestRegressor`, or a `FalcataRandomForestClassifier` for text or boolean labels. For numeric class labels, set `classification=True` or `probability=True`. With `replace=False`, set `sample_fraction` yourself: it stays 1.0, while R uses 0.632.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 5))
+y = (X[:, 0] + X[:, 1] > 0).astype(int)
+forest = falcata.FalcataRandomForestClassifier(n_estimators=200, random_state=0).fit(X, y)
+proba = forest.predict_proba(X)
+rf = falcata.ranger(X, X[:, 0] + X[:, 1], num_trees=200, importance="permutation")
+print(rf.oob_prediction_error_, rf.feature_importances_)
+```
 
 ### Glass-Box Explainable Boosting (`EBMRegressor` & `EBMClassifier`)
 
@@ -902,7 +925,7 @@ See [Comparing Two Sets of Predictions](../guides/advanced-features.md#28-compar
 
 ---
 
-## Many Small Models & Bioinformatics
+## Many Small Models and Bioinformatics
 
 ### `falcata.fit_many`, `FitManyBinnedMatrix` & `FitManyResult`
 
@@ -927,9 +950,64 @@ result.close()
 binned.close()
 ```
 
+### Importances for Many Targets (`many_target_importance`)
+
+`many_target_importance(X, Y, params=None, self_feature=None)` fits small models for each column of `Y` and returns only `(importance, n_trees)`. `importance` holds split gains, with one row per target and one column per feature: each row sums to 1 for `"rf"` and to the number of trees for `"gbdt"`, averaged over the repeats (a target without any split, such as a constant one, has zeros). `n_trees` is the number of trees of each target, summed over the repeats. `params` takes, among others, `boosting` (`"gbdt"` or `"rf"`), `device_type`, `num_iterations` and `num_repeats`; unknown names are rejected. If targets are also columns of `X`, give `self_feature`, one column index per target (-1 for none), so that no target explains itself. For gene networks, `falcata.grn` below is easier to use.
+
+### Imputation (`falcata.impute`)
+
+`impute.missforest(X, *, mode="jacobi", pmm_k=0, n_imputations=1, device="auto", ...)` predicts the missing values of each column from the other columns with random forests, like the R packages missForest and missRanger. It returns a `MissForestResult` with `X_imputed`, the out-of-bag errors `oob_nrmse` (numeric columns) and `oob_pfc` (categorical columns), `n_iter` and the fitted `imputer`. With `n_imputations` above 1 it returns a list of results. `impute.MissForestImputer` is the estimator form; its `transform` fills new rows. A column without missing values in `fit` gets no forest, so `transform` fills it with its mean or most frequent value.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(300, 4))
+X[:, 3] = X[:, 0] + X[:, 1]
+X[rng.random(X.shape) < 0.1] = np.nan
+result = falcata.impute.missforest(X, n_estimators=50)
+print(result.oob_nrmse, np.isnan(result.X_imputed).sum())
+```
+
+### Multi-Label & Multi-Output Models (`falcata.multilabel`)
+
+- `MultiOutputFalcataClassifier` and `MultiOutputFalcataRegressor` train one independent model per output, all in one `fit_many` call.
+- `FalcataClassifierChain` lets each label use the labels before it as features; `FalcataClassifierChainEnsemble` averages `n_chains` chains with random label orders.
+- `VectorLeafMultiLabelClassifier` trains one model whose leaves hold a value for every label.
+
+```python
+import numpy as np
+from falcata.multilabel import MultiOutputFalcataClassifier
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(400, 6))
+Y = np.column_stack([X[:, 0] > 0, X[:, 1] + X[:, 2] > 0]).astype(int)
+model = MultiOutputFalcataClassifier(n_estimators=50).fit(X, Y)
+labels = model.predict(X)  # shape (400, 2)
+```
+
+### Feature Selection (`falcata.select`)
+
+Each function trains random forests with `fit_many` and compares the importance of the features with that of noise. `task` is `"auto"`, or name it yourself.
+
+- `select.boruta(X, y, ...)` compares each feature with shuffled copies of the features. The `BorutaResult` has `support_` (confirmed features), `support_weak_`, `ranking_` and `decision`. It needs `scipy`.
+- `select.altmann(X, y, *, n_permutations=100, ...)` repeats the fit with shuffled labels, and `select.vita(X, y, *, n_folds=2, ...)` uses the features with an importance of zero or less as noise. Both return a `SelectionPValuesResult` with `importance`, `pvalue` and `pvalue_bh` (adjusted for the number of features).
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 8))
+y = X[:, 0] + X[:, 1] + 0.5 * rng.normal(size=500)
+found = falcata.select.boruta(X, y, max_runs=20, n_estimators=100)
+print(np.flatnonzero(found.support_))
+```
+
 ### `falcata.gbm_step` & `GbmStepResult`
 
-`gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. The metric must be one where lower is better.
+`gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. It takes the best value of the metric: the highest for metrics such as `auc`, the lowest for losses.
 
 `GbmStepResult` holds the final `booster`, its `best_iteration`, `best_cv_score` and `best_cv_se`, and `one_se_iteration`, the first evaluated step within one standard error of the best score. `cv_trees`, `cv_mean`, `cv_std` and `cv_se` hold the evaluated steps: `init_trees`, then every `step_size` trees, and the last iteration (only that one if early stopping leaves fewer than `init_trees`).
 
@@ -952,7 +1030,7 @@ Both modules train with `fit_many`.
 
 `falcata.grn` infers which regulators drive which genes. `grnboost2(expression_data, ...)`, `genie3(expression_data, ...)` and `diy(expression_data, regressor_type=..., ...)` take the arguments of arboreto and return a `pandas.DataFrame` with the columns `TF`, `target` and `importance`. `region_to_gene(region_data, gene_data, ...)` scores regions for each gene, as SCENIC+ does. Give `region_coords` and `gene_coords` to use only the regions near a gene, or `region_masks` to choose them yourself; without them every region is a candidate for every gene.
 
-`falcata.irf` finds features that act together, with iterative random forests. `irf.irf(X, y, *, task="binary", ...)` returns an `IRFResult` with `interactions`, `feature_importances_`, `predict(X)` and `to_records()`. `irf.IterativeRandomForest` is the estimator form, and `irf.export_decision_paths` and `irf.generalized_rit` are the single steps.
+`falcata.irf` finds features that act together, with iterative random forests. `irf.irf(X, y, *, task="binary", ...)` returns an `IRFResult` with `interactions` (a list of `InteractionResult`), `feature_importances_`, `predict(X)` and `to_records()`. `irf.IterativeRandomForest` is the estimator form, and `irf.export_decision_paths` (returning `DecisionPaths`) and `irf.generalized_rit` are the single steps.
 
 ```python
 import numpy as np
@@ -975,8 +1053,8 @@ print(found.interactions[0].features, found.interactions[0].stability)
 
 These functions build a `Dataset` from 1-bit or 2-bit values without expanding them to bytes on the host:
 
-- `read_plink_bed(prefix_or_bed, *, bim_path=None, fam_path=None, n_samples=0, n_variants=0, a1_dosage=False, load_fam_label=True, label=None, weight=None, params=None)` reads a PLINK 1 `.bed` file. The `.bim` and `.fam` files with the same prefix are found by themselves, unless the prefix has a dot (`study.v1`): then give all paths.
-- `read_plink_pgen(prefix_or_pgen, *, pvar_path=None, psam_path=None, n_samples=0, n_variants=0, label=None, weight=None, params=None)` reads a PLINK 2 `.pgen` file. A `.pvar` or `.bim` and a `.psam` or `.fam` file with the same prefix are found by themselves, with the same limit for a prefix with a dot. **Known problem** ([#1521](https://github.com/MechaFauna-ai/Falcata/issues/1521)): valid `.pgen` files can load with wrong genotypes and no error; others are rejected. Convert them with `plink2 --pfile study --make-bed --out study` and use `read_plink_bed(..., a1_dosage=True)`: PLINK 2 writes the ALT allele as A1, so this counts ALT alleles as a `.pgen` file does.
+- `read_plink_bed(prefix_or_bed, *, bim_path=None, fam_path=None, n_samples=0, n_variants=0, a1_dosage=False, load_fam_label=True, label=None, weight=None, params=None)` reads a PLINK 1 `.bed` file. The `.bim` and `.fam` files with the same prefix are found by themselves.
+- `read_plink_pgen(prefix_or_pgen, *, pvar_path=None, psam_path=None, n_samples=0, n_variants=0, label=None, weight=None, params=None)` reads a PLINK 2 `.pgen` file (unphased biallelic hardcall modes `0x02`, `0x10`, and `0x11`). A `.pvar` or `.bim` and a `.psam` or `.fam` file with the same prefix are found by themselves.
 - `dataset_from_packed_bits(packed, *, n_rows, n_cols, bits_per_value=1, ...)` takes the output of `np.packbits` for 0/1 values. With `bits_per_value=2`, pack four values (0 to 3) per byte yourself, the first one in the highest bits: `v0 << 6 | v1 << 4 | v2 << 2 | v3`.
 - `dataset_bit_widths(dataset)` returns `(bit_widths, host_bin_bytes)`: the bits per bin of each feature (0 for sparse or unused features) and the host memory of the bins.
 
@@ -1014,6 +1092,29 @@ train_set = falcata.read_plink_bed("study", label=y)
 
 ---
 
+## Partial Dependence
+
+### `falcata.partial_dependence`
+
+`partial_dependence(model, features, X=None, *, grid_values=None, method="auto", raw_score=None, device="auto", ...)` shows how the prediction depends on 1 to 8 features. It returns a dictionary with `grid_values` and `average`, as scikit-learn does.
+
+- `method="recursion"` uses only the trees and returns raw scores. It needs `X` only to build the grid.
+- `method="brute"` averages the predictions over the rows of `X`, by default after the output transform (probabilities, for example).
+- `method="auto"` is `"recursion"`, or `"brute"` with `raw_score=False`.
+
+Raw scores of a random forest (`boosting="rf"`) differ between the methods: `"recursion"` returns the average over the trees, and `"brute"` with `raw_score=True` their sum, as `predict(raw_score=True)` does.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(1000, 3))
+booster = falcata.train({"objective": "regression", "verbosity": -1}, falcata.Dataset(X, X[:, 0] ** 2), 50)
+result = falcata.partial_dependence(booster, 0, X, grid_resolution=20)
+curve = result["average"][0]  # one value per grid point in result["grid_values"][0]
+```
+
 ## Plotting Helpers
 
 Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
@@ -1032,6 +1133,7 @@ Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 | --- | --- |
 | `set_pickle_format(fmt)` / `get_pickle_format()` | Select `"falb"` (default) or `"text"` payload format for `pickle` serialization of `Booster`s. |
 | `get_version_info()` | Return a provenance dict (`version`, `version_source`, `version_file`, `library_path`) for the imported package (`__version__` falls back to `"unknown"` when no version file is available). |
+| `strict_params` *(config parameter)* | Pass `"strict_params": True` in `params` (or estimator kwargs) to turn unrecognized parameter names into an error instead of a warning. |
 | `register_logger(logger, info_method_name="info", warning_method_name="warning")` | Route Falcata C++ log messages into a Python logger (such as `logging.getLogger(...)`). |
 | `Sequence` | Abstract base class (`__getitem__`, `__len__`, `batch_size`) for streaming chunked data into `Dataset`. |
 | `FalcataError` *(in `falcata.basic`)* | Base exception raised for native library errors. |

@@ -405,10 +405,30 @@ class AutoCompressedModel(CompressedModel):
         return {"payload": self.to_bytes(), "pre_transform": self._pre_transform}
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
-        restored = type(self).from_bytes(state["payload"])
-        self.__dict__.update(restored.__dict__)
-        self._pre_transform = state.get("pre_transform")
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected dict state for {type(self).__name__}, got {type(state).__name__}")
+        payload = state["payload"]
+        pre_transform = state.get("pre_transform")
+        if not isinstance(payload, (bytes, bytearray)):
+            raise TypeError(f"Expected bytes payload for {type(self).__name__}, got {type(payload).__name__}")
+        restored = type(self).from_bytes(bytes(payload))
+        handle = restored._handle
         restored._handle = None
+        old_handle = getattr(self, "_handle", None)
+        self._handle = None
+        if (
+            old_handle is not None
+            and old_handle.value
+            and old_handle.value != (handle.value if handle is not None else None)
+        ):
+            try:
+                _LIB.FLC_AutoFree(old_handle)
+            except Exception:
+                pass
+        restored_dict = restored.__dict__.copy()
+        restored_dict["_handle"] = handle
+        self.__dict__.update(restored_dict)
+        self._pre_transform = pre_transform
 
 
 def _compress_auto_impl(

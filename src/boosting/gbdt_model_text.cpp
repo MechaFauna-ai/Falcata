@@ -11,9 +11,13 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <sstream>
@@ -30,6 +34,30 @@ namespace Falcata {
 const char* kModelVersion = "v4";
 
 namespace {
+
+// Multiclass forests whose leaves hold class shares: stock LightGBM ignores the class_share token of the objective line
+// and would apply a softmax, so the model text names an objective that LightGBM refuses. Only text
+// models use this name; the metadata of .falb files, which LightGBM cannot read, keeps the objective's own string.
+const char* kClassShareObjective = "multiclass_class_share";
+
+std::string ObjectiveToModelText(const ObjectiveFunction& objective) {
+  const std::string str = objective.ToString();
+  const std::string name = objective.GetName();
+  if (name == "multiclass" &&
+      objective.DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) {
+    return kClassShareObjective + str.substr(name.size());
+  }
+  return str;
+}
+
+std::string ObjectiveFromModelText(const std::string& str) {
+  const std::string name = kClassShareObjective;
+  if (str.compare(0, name.size() + 1, name + " ") == 0) {
+    const std::string own = "multiclass" + str.substr(name.size());
+    return own.find(" class_share") == std::string::npos ? own + " class_share" : own;
+  }
+  return str;
+}
 
 // Quote a feature name as a JSON string. The dataset only rejects the JSON
 // structural characters in names, so a backslash or a control character
@@ -682,7 +710,7 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
   // output objective
   if (objective_function_ != nullptr) {
     header.append("objective=");
-    header.append(objective_function_->ToString());
+    header.append(ObjectiveToModelText(*objective_function_));
     header.push_back('\n');
   }
 
@@ -699,6 +727,8 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
     header.append("merged_forest=");
     header.append(ForestTreeScalesToString(start_model, num_used_model));
     header.push_back('\n');
+  } else if (forest_scales_unknown_ && !average_output_ && num_trees > 0) {
+    header.append("merged_forest=unknown\n");
   } else if (HasMergedMemberTreesForRange(start_model, num_used_model)) {
     header.append("merged_members=");
     header.append(MergedMemberTreesToString(start_model, num_used_model));
@@ -1167,6 +1197,13 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   auto p = c_str;
   auto end = p + len;
   std::unordered_map<std::string, std::string> key_vals;
+  bool saw_end_of_trees = false;
+  // LightGBM 2.1 wrote version v2 files without "end of trees" and "end of parameters". Its importance section, which later
+  // versions write with an underscore or after the marker, shows that no tree is missing.
+  bool is_lightgbm_2_1 = false;
+  const auto is_2_1_footer = [&](const std::string& line) {
+    return line == "feature importances:" && !saw_end_of_trees && key_vals.count("version") && key_vals["version"] == "v2";
+  };
   while (p < end) {
     auto line_len = Common::GetLine(p);
     if (line_len > 0) {
@@ -1176,6 +1213,11 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       // line for a feature named "a=b" reads "a=b=3" and must not be parsed
       // as one. This is every FALB metadata block, which is a zero-tree model.
       if (cur_line == "end of trees") {
+        saw_end_of_trees = true;
+        break;
+      }
+      if (is_2_1_footer(cur_line)) {
+        is_lightgbm_2_1 = true;
         break;
       }
       if (!Common::StartsWith(cur_line, "Tree=")) {
@@ -1240,6 +1282,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // (assigned in both cases: an RF starts with true, and a merged forest is a plain sum)
   average_output_ = key_vals.count("average_output") > 0;
   forest_tree_scales_.clear();
+  forest_scales_unknown_ = false;
   merged_member_trees_.clear();
   if (key_vals.count("merged_forest")) {
     ParseForestTreeScales(key_vals["merged_forest"]);
@@ -1308,7 +1351,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   }
 
   if (key_vals.count("objective")) {
-    auto str = key_vals["objective"];
+    const std::string str = ObjectiveFromModelText(key_vals["objective"]);
     loaded_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(ParseObjectiveAlias(str)));
     objective_function_ = loaded_objective_.get();
     // the objective converts num_class outputs in place; one that converts
@@ -1339,7 +1382,33 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       p = Common::SkipNewLine(p);
     }
   } else {
-    std::vector<size_t> tree_sizes = CommonC::StringToArray<size_t>(key_vals[tree_sizes_key].c_str(), ' ');
+    const std::string& raw_tree_sizes = key_vals[tree_sizes_key];
+    const auto size_tokens = Common::Split(raw_tree_sizes.c_str(), ' ');
+    std::vector<size_t> tree_sizes;
+    tree_sizes.reserve(size_tokens.size());
+    for (size_t i = 0; i < size_tokens.size(); ++i) {
+      const std::string& tok = size_tokens[i];
+      if (tok.empty() ||
+          !std::all_of(tok.begin(), tok.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+        Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+      }
+      uint64_t val = 0;
+      const char* end_ptr = Common::Atoi(tok.c_str(), &val);
+      if (end_ptr == tok.c_str() || *end_ptr != '\0' || val == 0 ||
+          val > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+      }
+      // Also catch uint64_t wraparound during decimal parsing (e.g. > UINT64_MAX).
+      if (tok.size() >= 20) {
+        char* strtoull_end = nullptr;
+        errno = 0;
+        const auto checked = std::strtoull(tok.c_str(), &strtoull_end, 10);
+        if (errno == ERANGE || strtoull_end != tok.c_str() + tok.size() || static_cast<uint64_t>(checked) != val) {
+          Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+        }
+      }
+      tree_sizes.push_back(static_cast<size_t>(val));
+    }
     std::vector<size_t> tree_boundaries(tree_sizes.size() + 1, 0);
     int num_trees = static_cast<int>(tree_sizes.size());
     const size_t remaining = static_cast<size_t>(end - p);
@@ -1393,6 +1462,9 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     OMP_THROW_EX();
     p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
+  if (models_.empty() && !saw_end_of_trees && !is_lightgbm_2_1) {
+    Log::Fatal("Model format error: unexpected end of model before trees or 'end of trees'");
+  }
   ValidateLeafValueDimensions();
   ResetLazyShrinkage();
   InvalidateFlatForest();
@@ -1425,7 +1497,11 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     if (line_len > 0) {
       std::string cur_line(p, line_len);
       if (section == kFooterNone) {
-        if (cur_line == std::string("parameters:")) {
+        if (cur_line == std::string("end of trees")) {
+          saw_end_of_trees = true;
+        } else if (is_2_1_footer(cur_line)) {
+          is_lightgbm_2_1 = true;
+        } else if (cur_line == std::string("parameters:")) {
           section = kFooterParameters;
         } else if (cur_line == std::string("parser:")) {
           section = kFooterParser;
@@ -1449,7 +1525,8 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
           saw_feature_pool = true;
         }
       } else if (section == kFooterParameters) {
-        if (cur_line == std::string("end of parameters")) {
+        if (cur_line == std::string("end of parameters") ||
+            (is_lightgbm_2_1 && Common::StartsWith(cur_line, "pandas_categorical:"))) {
           section = kFooterNone;
         } else {
           param_ss << cur_line << "\n";
@@ -1490,6 +1567,15 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     }
     p += line_len;
     p = Common::SkipNewLine(p);
+  }
+  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees && !is_lightgbm_2_1) {
+    Log::Fatal("Model format error: missing 'end of trees' marker");
+  }
+  if (section == kFooterParameters && !is_lightgbm_2_1) {
+    Log::Fatal("Model format error: unterminated parameters section");
+  }
+  if (section == kFooterParser) {
+    Log::Fatal("Model format error: unterminated parser section");
   }
   if (!param_ss.str().empty()) {
     loaded_parameter_ = param_ss.str();
@@ -1555,6 +1641,10 @@ std::string GBDT::ForestTreeScalesToString(int start_model, int end_model) const
 }
 
 void GBDT::ParseForestTreeScales(const std::string& text) {
+  if (text == "unknown") {
+    forest_scales_unknown_ = true;
+    return;
+  }
   constexpr int64_t kMaxTrees = 1 << 24;  // a corrupt count must not allocate all memory
   for (const auto& run : Common::Split(text.c_str(), ' ')) {
     const auto parts = Common::Split(run.c_str(), ':');
@@ -1574,8 +1664,14 @@ void GBDT::CheckLoadedForestTreeScales() {
   if (models_.empty()) {
     return;  // also the header of a binary model, whose trees follow
   }
-  if (!forest_tree_scales_.empty() && !merged_member_trees_.empty()) {
+  if ((!forest_tree_scales_.empty() || forest_scales_unknown_) && !merged_member_trees_.empty()) {
     Log::Fatal("Model file cannot specify both merged_forest and merged_members");
+  }
+  if (forest_scales_unknown_) {
+    if (average_output_ || !forest_tree_scales_.empty()) {
+      Log::Fatal("Model file has an invalid merged_forest=unknown entry");
+    }
+    return;
   }
   if (!forest_tree_scales_.empty()) {
     if (average_output_ || forest_tree_scales_.size() != models_.size()) {
@@ -1673,7 +1769,7 @@ void GBDT::ParseMergedMemberTrees(const std::string& text) {
 bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
   bool is_breiman = false;
   double smoothing = 1.0;
-  if (config_ != nullptr) {
+  if (HasModelConfig()) {
     is_breiman = config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
                  (config_->objective == std::string("binary") ||
                   config_->objective == std::string("binary_logloss")) &&
@@ -1709,8 +1805,9 @@ bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
 }
 
 double GBDT::MemberLearningRate() const {
-  if (config_ != nullptr && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
-    return TreeShrinkage();
+  if (HasModelConfig() && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
+    // DART's shrinkage_rate_ is that of its last iteration, lowered by the trees dropped there
+    return HasDartParameters() ? BatchedShrinkage(config_->learning_rate, config_->trees_per_gradient) : TreeShrinkage();
   }
   const std::string param_str = FormatLoadedParameter();
   auto parse_param = [&](const std::string& name, double* out) -> bool {
@@ -1745,41 +1842,82 @@ double GBDT::MemberLearningRate() const {
   return 0.0;
 }
 
-std::string GBDT::FormatLoadedParameter() const {
-  if (config_ != nullptr) {
-    std::string param_dump = config_->ToString();
-    if (config_->device_type_from_auto) {
-      // the device was chosen by the unset-means-auto probe on THIS machine;
-      // a saved model is device-portable and must not pin that choice
-      const std::string from = "[device_type: " + config_->device_type + "]";
-      const size_t pos = param_dump.find(from);
-      if (pos != std::string::npos) {
-        param_dump.replace(pos, from.size(), "[device_type: cpu]");
-      }
+static std::string FormatModelParameters(const Config& config) {
+  std::string param_dump = config.ToString();
+  if (config.device_type_from_auto) {
+    // the device was chosen by the unset-means-auto probe on THIS machine;
+    // a saved model is device-portable and must not pin that choice
+    const std::string from = "[device_type: " + config.device_type + "]";
+    const size_t pos = param_dump.find(from);
+    if (pos != std::string::npos) {
+      param_dump.replace(pos, from.size(), "[device_type: cpu]");
     }
-    if (config_->trees_per_gradient > 1) {
-      // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
-    }
-    if (config_->oob_early_stopping_window > 0) {
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[oob_early_stopping_window: " + std::to_string(config_->oob_early_stopping_window) + "]\n";
-    }
-    if (!config_->target_weights.empty()) {
-      // also [no-save]: target_weights is only valid together with it, and loaded parameters can be reused
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[tree_mode: " + config_->tree_mode + "]\n";
-    }
-    return param_dump;
   }
-  return loaded_parameter_;
+  if (config.trees_per_gradient > 1) {
+    // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[trees_per_gradient: " + std::to_string(config.trees_per_gradient) + "]\n";
+  }
+  if (config.oob_early_stopping_window > 0) {
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[oob_early_stopping_window: " + std::to_string(config.oob_early_stopping_window) + "]\n";
+  }
+  if (!config.target_weights.empty()) {
+    // also [no-save]: target_weights is only valid together with it, and loaded parameters can be reused
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[tree_mode: " + config.tree_mode + "]\n";
+  }
+  return param_dump;
+}
+
+std::string GBDT::FormatLoadedParameter() const {
+  return HasModelConfig() ? FormatModelParameters(*config_) : loaded_parameter_;
+}
+
+std::string GBDT::ParametersAfterReset(
+    const Config& config, const std::unordered_map<std::string, std::string>& requested) const {
+  if (loaded_parameter_.empty()) return {};
+  const auto key_of = [](const std::string& line) {
+    const auto sep = line.find(": ");
+    return sep != std::string::npos && sep > 1 && line.front() == '[' && line.back() == ']'
+               ? line.substr(1, sep - 1) : std::string();
+  };
+  // Serialize validated values, including aliases, in the same form as a newly trained model.
+  std::map<std::string, std::string> replacements;
+  std::istringstream normalized(FormatModelParameters(config));
+  std::string line;
+  while (std::getline(normalized, line)) {
+    const auto key = key_of(line);
+    if (requested.count(key)) replacements[key] = line;
+  }
+  // These optional entries disappear from the serializer at their default values.
+  for (const auto* key : {"trees_per_gradient", "oob_early_stopping_window"}) {
+    if (requested.count(key)) replacements.emplace(key, "");
+  }
+  std::string result;
+  std::istringstream stored(loaded_parameter_);
+  while (std::getline(stored, line)) {
+    auto replacement = replacements.find(key_of(line));
+    if (replacement != replacements.end()) {
+      line = replacement->second;
+      replacements.erase(replacement);
+      if (line.empty()) continue;
+    }
+    result += line;
+    if (!stored.eof()) result += '\n';
+  }
+  for (const auto& entry : replacements) {
+    if (entry.second.empty()) continue;
+    if (!result.empty() && result.back() != '\n') result += '\n';
+    result += entry.second + "\n";
+  }
+  return result;
 }
 
 std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) const {
@@ -1844,6 +1982,8 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->models_.resize(static_cast<size_t>(num_trees));
   if (HasForestTreeScalesForRange(start_model, end_model)) {
     cloned->forest_tree_scales_.assign(forest_tree_scales_.begin() + start_model, forest_tree_scales_.begin() + end_model);
+  } else if (forest_scales_unknown_ && !average_output_ && num_trees > 0) {
+    cloned->forest_scales_unknown_ = true;
   }
   if (HasMergedMemberTreesForRange(start_model, end_model)) {
     cloned->merged_member_trees_.assign(merged_member_trees_.begin() + start_model,
@@ -1920,7 +2060,30 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     }
     if (has_extra_prefix_scales && src_idx < extra_prefix_scales.size() &&
         std::fabs(extra_prefix_scales[src_idx] - 1.0) > 1e-15) {
-      copy->Shrinkage(extra_prefix_scales[src_idx]);
+      const double extra_scale = extra_prefix_scales[src_idx];
+      copy->Shrinkage(extra_scale);
+      const double scaled_shrink = copy->shrinkage();
+      const size_t bias_iter =
+          (boost_from_average_iter_ >= 0) ? static_cast<size_t>(boost_from_average_iter_) : 0;
+      if (vector_leaf_mode_) {
+        if (src_idx == bias_iter) {
+          RestoreVectorLeafLazyBias(copy.get(), extra_scale);
+          copy->SetShrinkage(scaled_shrink);
+        }
+      } else {
+        const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+        const size_t base = bias_iter * per_iter;
+        if (src_idx >= base && src_idx < base + per_iter) {
+          const size_t out_idx = src_idx - base;
+          if (out_idx < boost_from_average_bias_.size()) {
+            const double bias = boost_from_average_bias_[out_idx];
+            if (std::fabs(bias) > kEpsilon) {
+              copy->AddBias(bias * (1.0 - extra_scale));
+              copy->SetShrinkage(scaled_shrink);
+            }
+          }
+        }
+      }
     }
     cloned->models_[static_cast<size_t>(i)] = std::move(copy);
     OMP_LOOP_EX_END();
@@ -1946,6 +2109,14 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
         cloned->loaded_parameter_ += '\n';
       }
       cloned->loaded_parameter_ += want + "\n";
+    }
+    if (!cloned_any_linear) {
+      // valid only together with linear_tree
+      const std::string split_gain = "[linear_split_gain: 1]";
+      const size_t split_gain_pos = cloned->loaded_parameter_.find(split_gain);
+      if (split_gain_pos != std::string::npos) {
+        cloned->loaded_parameter_.replace(split_gain_pos, split_gain.size(), "[linear_split_gain: 0]");
+      }
     }
   }
 
@@ -2205,19 +2376,80 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   // a sum and no average. Refit treats it as forests only if every member is one: the scales recorded below undo the
   // division. With other members (or softmax-margin merges) it is a boosted model. Forests merged before 1.5.0 can lack
   // the scales.
+  static const std::string kClassShare = " class_share";
+  const bool ref_is_class_share =
+      ref_obj_str.size() > kClassShare.size() &&
+      ref_obj_str.compare(ref_obj_str.size() - kClassShare.size(), kClassShare.size(), kClassShare) == 0;
   bool only_forests = !strided_members && !forest_shares_as_margins && !multiclass_softmax_output;
+  bool all_members_are_forests = only_forests;
   bool scales_known = true;
+  bool forest_policy_seen = false;
+  bool forest_policy_breiman = false;
+  double forest_policy_smoothing = 1.0;
+  bool forest_policy_boost_avg = true;
+  bool forest_policy_linear = false;
+  bool forest_policy_mismatch = false;
+  bool any_merged_forest_members = false;
   const GBDT* first_used = nullptr;
   for (int k = 0; k < K; ++k) {
     if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
-      const bool scales_known_k = members[k]->average_output_ || members[k]->HasForestTreeScales();
-      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters());
+      const bool has_merged_k = members[k]->HasMergedMemberTrees();
+      const bool merged_only_forests_k =
+          has_merged_k &&
+          std::all_of(members[k]->merged_member_trees_.begin(),
+                      members[k]->merged_member_trees_.end(),
+                      [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
+      const bool scales_known_k =
+          members[k]->average_output_ || members[k]->HasForestTreeScales() || merged_only_forests_k;
+      const bool is_forest_k =
+          scales_known_k || (!has_merged_k && members[k]->HasForestParameters());
+      all_members_are_forests = all_members_are_forests && is_forest_k;
+      only_forests = only_forests && is_forest_k;
       scales_known = scales_known && scales_known_k;
+      if (has_merged_k && merged_only_forests_k) {
+        any_merged_forest_members = true;
+      }
+      if (only_forests && !ref_is_class_share && !has_merged_k) {
+        double smooth_k = 1.0;
+        const bool breiman_k = members[k]->HasBreimanForestParameters(&smooth_k);
+        const bool boost_avg_k = members[k]->HasBoostFromAverage();
+        const bool linear_k = members[k]->IsLinear();
+        if (!forest_policy_seen) {
+          forest_policy_seen = true;
+          forest_policy_breiman = breiman_k;
+          forest_policy_smoothing = smooth_k;
+          forest_policy_boost_avg = boost_avg_k;
+          forest_policy_linear = linear_k;
+        } else if (breiman_k != forest_policy_breiman ||
+                   (breiman_k && std::fabs(smooth_k - forest_policy_smoothing) > 1e-12) ||
+                   boost_avg_k != forest_policy_boost_avg ||
+                   linear_k != forest_policy_linear) {
+          forest_policy_mismatch = true;
+        }
+      }
       first_used = (first_used == nullptr) ? members[k] : first_used;
     }
   }
-  if (only_forests && first_used != nullptr) {
+  // Heterogeneous forest merges (e.g. Breiman + Newton/honest/linear/different smoothing) track each
+  // member's leaf policy in merged_member_trees_ when every member's scale is known and the objective
+  // is compatible with GBDT-style member refit (not multiclass class_share). When any forest lacks
+  // recorded scales (pre-1.5 merged forest), keep only_forests=true so RF::BeginRefitTrees retains
+  // its missing-scale guard for decay_rate < 1.
+  if (only_forests && scales_known && !ref_is_class_share &&
+      (forest_policy_mismatch || any_merged_forest_members)) {
+    only_forests = false;
+  }
+  if ((only_forests || all_members_are_forests) && first_used != nullptr) {
     merged->loaded_parameter_ = first_used->FormatLoadedParameter();  // the first member can be a boosted one of weight 0
+  }
+  if (only_forests && (!scales_known || ref_is_class_share)) {
+    // Ensure a scaleless or class_share forest-only merge always retains boosting=rf even if
+    // first_used came from a heterogeneous merged forest whose loaded_parameter_ said gbdt.
+    const std::string from_gbdt = "[boosting: gbdt]";
+    const size_t pos_gbdt = merged->loaded_parameter_.find(from_gbdt);
+    if (pos_gbdt != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_gbdt, from_gbdt.size(), "[boosting: rf]");
+    }
   }
   if (!only_forests) {
     // With boosting=rf, refit would average the sum again and create an objective for class shares.
@@ -2225,6 +2457,11 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t pos = merged->loaded_parameter_.find(from);
     if (pos != std::string::npos) {
       merged->loaded_parameter_.replace(pos, from.size(), "[boosting: gbdt]");
+    }
+    const std::string from_breiman = "[rf_breiman_leaves: 1]";
+    const size_t pos_breiman = merged->loaded_parameter_.find(from_breiman);
+    if (pos_breiman != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_breiman, from_breiman.size(), "[rf_breiman_leaves: 0]");
     }
     if (multiclass_softmax_output) {
       for (const char* ova_tag : {"[objective: multiclassova]", "[objective: multiclass_ova]",
@@ -2309,8 +2546,13 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
           const GBDT* member = members[job.member_idx];
           ForestTreeScale tree{job.eff_w, 0.0};
           if (!member->average_output_) {
-            const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
-            tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            if (member->HasForestTreeScales()) {
+              const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
+              tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            } else if (member->HasMergedMemberTrees()) {
+              const MergedMemberTree& inner = member->merged_member_trees_[job.tree_idx];
+              tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            }
           }
           merged->forest_tree_scales_.push_back(tree);
         }
@@ -2320,9 +2562,12 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         for (const ForestTreeScale& tree : merged->forest_tree_scales_) {
           if (!tree.IsValid()) {  // a weight that underflows
             merged->forest_tree_scales_.clear();
+            merged->forest_scales_unknown_ = true;
             break;
           }
         }
+      } else if (only_forests && !scales_known) {
+        merged->forest_scales_unknown_ = true;
       } else if (!only_forests && member_scales_known) {
         for (int k = 0; k < K; ++k) {
           if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
@@ -2375,7 +2620,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
                   cur_kind = member->HasBoostFromAverage() ? MergedMemberKind::kForest : MergedMemberKind::kForestNoAvg;
                   cur_member_lr = 0.0;
                 }
-              } else if (member->HasDartParameters()) {
+              } else if (member->HasDartParameters() && member->HasBoostFromAverage()) {
                 cur_kind = MergedMemberKind::kDART;
                 cur_member_lr = member->MemberLearningRate();
               } else {
@@ -2508,6 +2753,14 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         merged->loaded_parameter_ += '\n';
       }
       merged->loaded_parameter_ += want + "\n";
+    }
+    if (!any_linear_kept) {
+      // valid only together with linear_tree
+      const std::string split_gain = "[linear_split_gain: 1]";
+      const size_t split_gain_pos = merged->loaded_parameter_.find(split_gain);
+      if (split_gain_pos != std::string::npos) {
+        merged->loaded_parameter_.replace(split_gain_pos, split_gain.size(), "[linear_split_gain: 0]");
+      }
     }
   }
 

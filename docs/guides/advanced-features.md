@@ -35,17 +35,19 @@ rf_booster = flc.train(params, dtrain, num_boost_round=500)
 
 ### Breiman Empirical Log-Odds Binary RF Leaves (`rf_breiman_leaves`, Falcata 1.4.0+)
 
-Standard LightGBM-style binary Random Forests compute 1-step Newton leaf values, which saturate near `±2` in log-odds space and compress extreme probabilities. Setting `rf_breiman_leaves=True` replaces 1-step Newton leaves with prior-smoothed Breiman empirical log-odds:
+Standard LightGBM-style binary Random Forests compute 1-step Newton leaf values `(q - p) / (p (1 - p))` on top of the training prior's log-odds `logit(p)`, then average raw scores across trees and apply the sigmoid once. That fails in both class-balance regimes: on balanced classes (`p ≈ 0.5`), leaf values saturate near `±2` in log-odds space and compress extreme probabilities; on imbalanced classes (`p ≪ 0.5` or `p ≫ 0.5`), rare-class leaves scale by `1 / (p (1 - p))` (e.g., `+580` for a pure positive leaf at `p = 0.0017`), causing predicted probabilities to round to `1.0` (or `0.0`) for many rows and destroying their ranking order (PR-AUC).
+
+`rf_breiman_leaves=True` replaces 1-step Newton leaves with prior-smoothed Breiman empirical log-odds:
 
 $$\text{leaf} = \frac{1}{\text{sigmoid}} \log\!\left(\frac{\hat{p}}{1 - \hat{p}}\right), \qquad \hat{p} = \frac{n_+ + \alpha \cdot \bar{p}}{n + \alpha}$$
 
-where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-centered Beta pseudo-count that shrinks small leaves smoothly toward the training positive rate $\bar{p}$). This removes the `±2` logit saturation and substantially improves binary RF probability calibration (Brier/log-loss).
+where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-centered Beta pseudo-count that shrinks small leaves smoothly toward the training positive rate $\bar{p}$). This is **enabled by default** for plain binary Random Forests (`boosting="rf"`, `objective="binary"`, `data_sample_strategy="bagging"`, when `honest=False`, `linear_tree=False`, `monotone_constraints` is unset, focal/ASL/margin terms are unset, and leaf regularizers `lambda_l1`/`lambda_l2`/`path_smooth`/positive `max_delta_step` are unset), improving both binary RF probability calibration (Brier/log-loss) and rare-positive ranking. Pass `rf_breiman_leaves=False` to opt back into 1-step Newton leaves (for example, to match stock LightGBM).
 
 ### Multiclass Random Forests (`class_share`, Falcata 1.3.0+)
 
 Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objective="multiclass"`) use **unit hessians** so every leaf stores the smoothed empirical class share of its rows instead of `1 / (p_k (1 - p_k))`-scaled softmax Newton steps (which previously let rare classes outweigh common ones by >100×). Predictions are clipped at `0` and normalized to sum to `1` on the GPU.
 
-- Saved models record `class_share` in their objective line.
+- Saved models have `objective=multiclass_class_share` in their text. Stock LightGBM and Falcata 1.4.0 and earlier refuse this text; Falcata 1.5.0 also reads the older form.
 - `DiverseEnsemble` with multiclass forests only compares normalized shares with a softmax of the shares out of fold, and its model predicts the better one. See [the ensemble guide](diverse-ensembles-automl.md).
 - `merge_boosters` merges these forests only with each other, unless `forest_shares_as_margins=True`. The class shares are then added to the raw scores of the other members, and the merged model applies a softmax to the sum.
 - `refit` of merged forests, of any objective, equals merging the refitted forests. If the merge also has other families, `refit` treats the model as a boosted one. Forests that an earlier version merged with weights or an intercept can only be refitted with `decay_rate=1`: merge them again.
@@ -237,8 +239,8 @@ booster = flc.train(params, dtrain, num_boost_round=200)
   - Controlled by the environment variable `FALCATA_LINEAR_GRAM_OZAKI2=auto|0|force` (default `auto`). Rows with non-finite values, wide exponent spans (>29 bits), or insufficient workspace fall back automatically to the FP64 kernel.
 - **Built-in LU solver (1.3.0+)**: Falcata uses an internal LU solver (Eigen dependency removed).
 - **Important caveats**:
-  - Works with `cpu` and `cuda` (`tree_learner="serial"` only).
-  - `regression_l1` and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
+  - Works with `cpu`, `cuda` and `metal` and `tree_learner="serial"`, or `tree_learner="feature"` with `device_type="cuda"` and `num_gpu > 1`.
+  - The `regression_l1`, `quantile`, `mape` and `multi_quantile` objectives and `zero_as_missing=True` are not supported with `linear_tree=True` (fatal error).
   - Encode missing values as `np.nan` (never `0`), and consider standardizing features so linear coefficients are well-conditioned.
   - Significantly increases memory usage compared to constant-leaf trees.
   - `monotone_constraints` are enforced on tree splits, not on leaf linear coefficients.
@@ -422,7 +424,8 @@ preds = loaded.predict(X_test)
 - **Unsupervised Pair Selection (`pair_selection="unsupervised"`)**: When candidate 2-way categorical pairs exceed `max_pairs`, ranks pairs via strictly label-independent non-redundant joint-entropy gain (`H(a, b) - max(H(a), H(b))`), minimum cell support (`>= 3`), and normalized mutual information (dropping zero-gain/bijective pairs and penalizing near-ID columns without inspecting `y`; automatic order/prior defaults are likewise label-independent in unsupervised mode). Both supervised and unsupervised pair ranking use deterministic Floyd uniform row subsampling (without replacement) when `nrow > 50,000` to avoid periodic stride bias.
 - **Warp-Cooperative CUDA CTR Lookup**: At GPU prediction time, small-width CTR pools (`1 + num_targets * num_priors < 8`) run in a 2D 1-thread-per-(row, spec) kernel with full 32-lane search parallelism and zero 64-bit divisions, while wide multiclass CTR pools (`>= 8` features/spec, e.g. `num_classes = 32..64`) use a 2D 32-row-parallel warp-cooperative lookup kernel where all 32 lanes search 32 consecutive rows simultaneously and then broadcast entry indices via `__shfl_sync` for coalesced `(target, prior)` writes.
 - **Multiclass & v3 Random Subset Feature Compression (`max_rsfc_specs`)**: `CatCTRPool` natively supports multiclass per-class smoothed posteriors (`FLC_CatCTRFitTransformMulticlass`, format `version=2`) and opt-in k-way Random Subset Feature Compression (`max_rsfc_specs > 0`, `rsfc_min_gain=0.015`, format `version=3`) that screens 3–5-way combinations over categoricals, discrete indicators, and quantile-binned numerics for super-additive validation gain.
-- **Composable with `FeaturePool` and `ObliquePool`**: A single `Booster` can embed all three native pools. Because each setter validates the expected feature width at its stage, attach them in reverse order (`booster.set_oblique_pool(pool)`, then `booster.set_feature_pool(fp)`, then `booster.set_cat_ctr_pool(ctr)`). At prediction time, transforms execute in forward order `raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees` inside one fused CPU/CUDA call.
+- **Standalone transform device**: `ctr.transform(X, device=...)` accepts `"cpu"`, `"cuda"`, `"metal"`, `"auto"` (CPU or Metal), or `None` (default). When `device=None`, it inherits the pool's device (preserving an available `"metal"` preference or `"auto"` routing), except that a CUDA-fitted pool falls back to CPU for host portability; pass `device="cpu"` to guarantee CPU execution or `device="cuda"` to run on CUDA.
+- **Composable with `FeaturePool` and `ObliquePool`**: A single `Booster` can embed all three native pools. Because each setter validates the expected feature width at its stage, attach them in reverse order (`booster.set_oblique_pool(pool)`, then `booster.set_feature_pool(fp)`, then `booster.set_cat_ctr_pool(ctr)`). At prediction time, transforms execute in forward order `raw -> CatCTRPool -> FeaturePool -> ObliquePool -> Trees` inside one fused CPU/CUDA call (or Metal with zero-host-copy expansion on eligible embedded `CatCTRPool`/`FeaturePool` normal/raw predictions).
 - **Persistence**: Embedded `CatCTRPool` tables serialize directly into `.txt` (`cat_ctr_pool:` section), `.falb`, `.flca`, and `FENC` (`lossless-encoding` `POOL` trailer). Standalone serialization is also available via `ctr.save(path)` / `flc.CatCTRPool.load(path)` and `ctr.to_string()` / `flc.CatCTRPool.from_string(...)`.
 
 ---
@@ -436,7 +439,7 @@ preds = loaded.predict(X_test)
 - **Pairwise numeric interactions (v2/v3)**: diff, sum, product, safe/signed ratios, normalized diff, and `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain (top-48 screening, nested K-fold consensus).
 - **Empirical-Bayes relative group-by aggregations (v2/v3)**: `mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys, low-cardinality integer dual-view keys (`enable_low_card_int_groupby=True`), or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables.
 - **Frequency encoding & row-wise statistics (v3)**: fold-clean frequency encoding (`max_freq_cols`, `min_freq_cardinality`) and row-wise numeric summaries (`enable_row_stats`).
-- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`. The decomposition is computed on the CPU for every `device`; `fit_transform` with `device="cuda"` projects the training rows on the GPU.
+- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`. The decomposition is computed on the CPU for every `device`; `fit_transform` with `device="cuda"` projects the training rows on the GPU, and standalone `fp.transform(X, device=...)` accepts `None` (default: inherits the pool's device, except that a CUDA-fitted pool falls back to CPU for host portability), `"cpu"`, `"cuda"`, `"metal"`, or `"auto"` (CPU or Metal).
 
 ```python
 import falcata as flc

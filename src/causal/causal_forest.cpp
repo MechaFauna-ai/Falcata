@@ -36,7 +36,7 @@ constexpr char kCausalForestMagic[4] = {'F', 'L', 'C', 'F'};
 constexpr uint32_t kCausalForestFormatVersion = 1u;
 
 inline int EffectiveThreads(int32_t num_threads) {
-  return (num_threads > 0) ? static_cast<int>(num_threads) : OMP_NUM_THREADS();
+  return OMP_RESOLVE_THREADS(static_cast<int>(num_threads));
 }
 
 inline int32_t EffectiveMaxLeaves(const CausalForestConfig& cfg) {

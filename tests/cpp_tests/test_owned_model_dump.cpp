@@ -175,6 +175,7 @@ std::string BuildMultiTreeModel(int num_trees, int num_class = 1) {
           "shrinkage=0.1\n\n";
     }
   }
+  model += "end of trees\n";
   return model;
 }
 

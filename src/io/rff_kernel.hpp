@@ -58,9 +58,7 @@ inline double SplitMix64Normal(uint64_t* state, bool* has_spare, double* spare) 
 }
 
 inline int EffectiveRffThreads(int num_threads) {
-  if (num_threads > 0) return num_threads;
-  const int nt = OMP_NUM_THREADS();
-  return (nt > 0) ? nt : 1;
+  return OMP_RESOLVE_THREADS(num_threads);
 }
 
 inline double StableSigmoid(double z) {

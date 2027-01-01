@@ -57,6 +57,7 @@ CUDABestSplitFinder::CUDABestSplitFinder(
   train_data_(train_data) {
   feature_contri_ = config->feature_contri;
   use_quantized_grad_ = config->use_quantized_grad;
+  fp32_gain_enabled_ = (config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
   InitFeatureMetaInfo(train_data);
   // Build a per-inner-feature monotone constraint vector. config->monotone_constraints
   // is indexed by REAL feature index (see FeatureHistogram feature-meta init), so map
@@ -87,6 +88,10 @@ CUDABestSplitFinder::~CUDABestSplitFinder() {
   if (pinned_leaf_best_split_info_ != nullptr) {
     CUDA_CLEANUP_NOTHROW(FreePinnedHost(pinned_leaf_best_split_info_));
     pinned_leaf_best_split_info_ = nullptr;
+  }
+  if (split_record_read_ != nullptr) {
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(split_record_read_));
+    split_record_read_ = nullptr;
   }
   bool masks_drained = true;
   if (level_node_masks_copied_ != nullptr) {
@@ -228,6 +233,32 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+void CUDABestSplitFinder::SetTaskCountUnits() {
+  // Integer quanta make every count independent of the weights' scale (min_data_in_leaf). The warp finder counts from
+  // scaled hessians, so where it can run on unweighted data the regular finder does too, and the plans agree. L1 and
+  // path smoothing exclude the warp finder.
+  const bool in_quanta = lambda_l1_ > 0.0 || use_smoothing_ || missing_value_policy_ != 0 || weighted_rows_;
+  for (SplitFindTask& task : split_find_tasks_) {
+    task.count_in_quanta = in_quanta;
+  }
+}
+
+void CUDABestSplitFinder::SetWeightedRows(const bool weighted_rows) {
+  if (weighted_rows == weighted_rows_) {
+    return;
+  }
+  // an earlier upload from split_find_tasks_ may still be in flight
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  weighted_rows_ = weighted_rows;
+  SetTaskCountUnits();
+  // The kernels read the tasks on non-blocking streams under multiclass_concurrent, which do not wait for a copy on
+  // another stream: copy on the finder's stream and wait until the copy has arrived.
+  cudaStream_t stream = exec_stream_ != nullptr ? exec_stream_ : cuda_streams_[0];
+  CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(), split_find_tasks_.data(),
+                                               split_find_tasks_.size(), stream, __FILE__, __LINE__);
+  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+}
+
 void CUDABestSplitFinder::SetTaskOneHot() {
   for (SplitFindTask& task : split_find_tasks_) {
     task.is_one_hot = task.is_categorical && static_cast<int>(task.num_bin) <= max_cat_to_onehot_;
@@ -342,7 +373,7 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   nonquant_has_mixed_direction_ = (n_rev > 0 && n_fwd > 0);
   nonquant_all_num_order_len_ = nonquant_num_numerical_tasks_;
   if (!use_quantized_grad_ && !use_global_memory_ &&
-      FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled() &&
+      FalcataPlan::Get().find_nonquant_thread && !fp32_gain_enabled_ &&
       (has_categorical_feature_ || nonquant_has_mixed_direction_)) {
     std::vector<int> all_tasks(static_cast<size_t>(num_tasks_));
     for (int task_index = 0; task_index < num_tasks_; ++task_index) {
@@ -564,6 +595,7 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
     });
 
   SetTaskFeaturePenalties();
+  SetTaskCountUnits();
 
   // Both consumers of the per-task RNG state: extra_trees draws one random
   // threshold per task, cat_random_search draws the categorical subsets.
@@ -700,6 +732,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   extra_seed_ = config->extra_seed;
   use_smoothing_ = (config->path_smooth > 0.0f);
   use_quantized_grad_ = config->use_quantized_grad;
+  fp32_gain_enabled_ = (config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
   path_smooth_ = config->path_smooth;
   max_delta_step_ = config->max_delta_step;
   vec_search_max_delta_step_ = VectorSearchMaxDeltaStep(config);
@@ -713,6 +746,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   feature_contri_ = config->feature_contri;
   SetTaskFeaturePenalties();
   SetTaskOneHot();
+  SetTaskCountUnits();
   UpdateMonotoneConstraints(config);
   if (exec_stream_ != nullptr) {
     CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(),
@@ -1135,7 +1169,7 @@ void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used
   nonquant_num_cat_used_ = 0;
   nonquant_task_order_len_ = 0;
   if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-      !FalcataFP32GainEnabled() && num_used_tasks_ > 0) {
+      !fp32_gain_enabled_ && num_used_tasks_ > 0) {
     if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
       const bool all_tasks = (num_used_tasks_ == num_tasks_);
       if (all_tasks && nonquant_task_order_all_tasks_) {
@@ -1309,7 +1343,7 @@ bool CUDABestSplitFinder::PrecomputeBeforeTrain(
   out->update_nonquant_all_tasks_cache = false;
   out->nonquant_task_order_all_tasks = false;
   if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-      !FalcataFP32GainEnabled() && out->num_used_tasks > 0) {
+      !fp32_gain_enabled_ && out->num_used_tasks > 0) {
     if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
       const bool all_tasks = (out->num_used_tasks == num_tasks_);
       if (all_tasks && nonquant_task_order_all_tasks_) {
@@ -1743,6 +1777,19 @@ void CUDABestSplitFinder::FindBestSplitsForLevel(
   if (FalcataDebug().dump) {
     SynchronizeCUDADevice(__FILE__, __LINE__);
     Log::Warning("[stage] level-syncbest clean");
+  }
+}
+
+void CUDABestSplitFinder::OrderSearchesAfter(cudaStream_t reader_stream) {
+  if (split_record_read_ == nullptr) {
+    split_record_read_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(split_record_read_, reader_stream));
+  // the searches write the records from these streams (under SetExecStream every one is the exec stream) or, with no
+  // exec stream, from the default stream, which waits for the tree's stream because that one is then a blocking stream
+  // (the learner's cuda_tree_stream_; the non-blocking multiclass tree stream only comes with an exec stream)
+  for (cudaStream_t stream : cuda_streams_) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(stream, split_record_read_, 0));
   }
 }
 

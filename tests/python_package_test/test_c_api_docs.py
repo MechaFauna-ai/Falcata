@@ -1,12 +1,15 @@
 # coding: utf-8
-"""Every exported C API function documents each of its parameters in c_api.h."""
+"""Every C API function documents its parameters, and the reference lists all functions and public Python names."""
 
+import ast
 import re
 from pathlib import Path
 
 import pytest
 
-HEADER = Path(__file__).resolve().parents[2] / "include" / "Falcata" / "c_api.h"
+ROOT = Path(__file__).resolve().parents[2]
+HEADER = ROOT / "include" / "Falcata" / "c_api.h"
+REFERENCE = ROOT / "docs" / "reference"
 DEPRECATED = re.compile(r'FALCATA_DEPRECATED\("[^"]*"\)\s*')
 # an optional doc comment, then an exported function up to the end of its parameter list
 FUNCTION = re.compile(
@@ -40,6 +43,37 @@ def test_every_c_api_parameter_is_documented():
     assert len(exported) > 500
     assert len(FUNCTION.findall(DEPRECATED.sub("", header))) == len(exported)
     assert undocumented(header) == {}
+
+
+def names_in_code(markdown):
+    return set(re.findall(r"\w+", " ".join(re.findall(r"`([^`\n]+)`", markdown))))
+
+
+def test_every_c_api_function_is_in_the_reference():
+    header = DEPRECATED.sub("", HEADER.read_text("utf-8"))
+    names = {match["name"] for match in FUNCTION.finditer(header)}
+    text = (REFERENCE / "c-api-r-cli.md").read_text("utf-8")
+    c_api = re.sub(r"<!--.*?-->", "", text[: text.index("\n## 2. ")], flags=re.DOTALL)
+    entries = "\n".join(re.findall(r"^\s*- .*$", c_api, re.MULTILINE))
+    assert sorted(names - names_in_code(entries)) == []
+
+
+def test_every_public_python_name_is_in_the_reference():
+    tree = ast.parse((ROOT / "python-package" / "falcata" / "__init__.py").read_text("utf-8"))
+    names = {
+        item.value
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.Expr)) and "'__all__'" in ast.dump(node)
+        for item in ast.walk(node)
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    }
+    assert len(names) > 100
+    modules = {name for name in names if (ROOT / "python-package" / "falcata" / f"{name}.py").exists()}
+    text = re.sub(r"<!--.*?-->", "", (REFERENCE / "python-api.md").read_text("utf-8"), flags=re.DOTALL)
+    text = re.sub(r"^```.*?^```", "", text, flags=re.DOTALL | re.MULTILINE)
+    assert sorted(names - names_in_code(text)) == []
+    # a module needs its full name, since methods can have the same one ("select")
+    assert sorted(name for name in modules if not re.search(rf"\bfalcata\.{name}\b", text)) == []
 
 
 @pytest.mark.parametrize(

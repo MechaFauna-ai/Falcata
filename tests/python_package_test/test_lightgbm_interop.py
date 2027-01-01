@@ -6,6 +6,7 @@ import pickle
 import subprocess
 import sys
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -535,3 +536,31 @@ def test_to_lightgbm_needs_the_real_package(rng_fixed_seed, monkeypatch):
     monkeypatch.setitem(sys.modules, "lightgbm", flc)
     with pytest.raises(ImportError, match="real lightgbm"):
         booster.to_lightgbm()
+
+
+OLD_MODEL = Path(__file__).absolute().parents[1] / "data" / "lightgbm_2_1_2_model.txt"
+
+
+@pytest.mark.parametrize("trailer", ["", "\npandas_categorical:null\n"])
+@pytest.mark.parametrize("has_parameters", [True, False])
+def test_a_model_file_of_lightgbm_2_1_loads(has_parameters, trailer):
+    """The file, written by LightGBM 2.1.2, has no "end of trees" and no "end of parameters". 2.1.0 wrote no parameters."""
+    text = OLD_MODEL.read_text()
+    if not has_parameters:
+        text = text[: text.index("parameters:")]
+    X = np.random.RandomState(0).randn(500, 4)
+    X[::7, 1] = np.nan
+    # predictions of LightGBM 2.1.2
+    want = [1.2354032952745968, 1.2354032952745968, 0.6907019107665127, 0.9251611636721928, 1.2354032952745968]
+    np.testing.assert_allclose(flc.Booster(model_str=text + trailer).predict(X[:5]), want, rtol=1e-12)
+
+    no_trees = text[: text.index("tree_sizes=")] + "tree_sizes=\n\n\n" + text[text.index("feature importances:") :]
+    assert flc.Booster(model_str=no_trees + trailer).num_trees() == 0
+
+
+def test_an_old_model_file_that_was_cut_off_is_refused():
+    text = OLD_MODEL.read_text()
+    text = text[: text.index("feature importances:")]
+    for cut in ("", "end of tr"):
+        with pytest.raises(flc.basic.FalcataError, match="end of trees"):
+            flc.Booster(model_str=text + cut)

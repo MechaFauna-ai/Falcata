@@ -228,17 +228,20 @@ class NCCLTopology {
       (*task_ctx->func)(task_ctx->objs->operator[](rank_idx).get());
     };
 
+    const int caller_omp_threads = OMP_NUM_THREADS();
     {
       std::unique_lock<std::mutex> lock(worker_mutex_);
       std::fill(worker_exceptions_.begin(), worker_exceptions_.end(), nullptr);
       current_task_fn_ = trampoline;
       current_task_ctx_ = &ctx;
+      current_task_omp_threads_ = caller_omp_threads;
       workers_remaining_ = num_gpu_;
       ++worker_generation_;
       worker_cv_.notify_all();
       caller_cv_.wait(lock, [this]() { return workers_remaining_ == 0; });
       current_task_fn_ = nullptr;
       current_task_ctx_ = nullptr;
+      current_task_omp_threads_ = -1;
     }
 
     std::exception_ptr first_exception = nullptr;
@@ -348,6 +351,7 @@ class NCCLTopology {
     while (true) {
       void (*task_fn)(void*, int) = nullptr;
       void* task_ctx = nullptr;
+      int task_omp_threads = -1;
       {
         std::unique_lock<std::mutex> lock(worker_mutex_);
         worker_cv_.wait(lock, [this, last_generation]() {
@@ -359,6 +363,7 @@ class NCCLTopology {
         last_generation = worker_generation_;
         task_fn = current_task_fn_;
         task_ctx = current_task_ctx_;
+        task_omp_threads = current_task_omp_threads_;
       }
 
       std::exception_ptr ex = nullptr;
@@ -371,6 +376,7 @@ class NCCLTopology {
         if (cur_device != device_id) {
           CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id));
         }
+        const ScopedOmpNumThreads omp_guard(task_omp_threads);
         struct ActiveTopologyGuard {
           const NCCLTopology* prev;
           explicit ActiveTopologyGuard(const NCCLTopology* cur) : prev(ActiveWorkerTopology()) {
@@ -435,6 +441,7 @@ class NCCLTopology {
   std::once_flag nccl_abort_once_;
   void (*current_task_fn_)(void*, int) = nullptr;
   void* current_task_ctx_ = nullptr;
+  int current_task_omp_threads_ = -1;
   std::vector<std::exception_ptr> worker_exceptions_;
 };
 

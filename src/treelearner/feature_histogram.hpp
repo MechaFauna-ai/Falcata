@@ -379,7 +379,8 @@ class FeatureHistogram {
     };
     const double min_hess = meta_->config->min_sum_hessian_in_leaf;
     const data_size_t min_data = meta_->config->min_data_in_leaf;
-    const double cnt_factor = num_data / total_h;
+    const double cnt_denom = CountDenominator(total_h);
+    const double cnt_factor = num_data / cnt_denom;
     const double parent_out_eval = calc_output(total_g, total_h, num_data);
     const double parent_gain = GetLeafGainGivenOutput<true>(total_g, total_h, l1, l2, parent_out_eval);
     const double min_gain_shift = parent_gain + meta_->config->min_gain_to_split;
@@ -444,10 +445,11 @@ class FeatureHistogram {
       }
       const bool go_left = (static_cast<double>(t) >= imp_bin);
       const double lg = go_left ? (obs_lg + mg) : obs_lg;
-      const double lh = (go_left ? (obs_lh + mh) : obs_lh) + kEpsilon;
+      const double lh_raw = go_left ? (obs_lh + mh) : obs_lh;
+      const double lh = lh_raw + kEpsilon;
       const double rg = total_g - lg;
       const double rh = total_h - lh;
-      const data_size_t lc = static_cast<data_size_t>(Common::RoundInt(lh * cnt_factor));
+      const data_size_t lc = static_cast<data_size_t>(Common::RoundInt(lh_raw * cnt_factor));
       const data_size_t rc = num_data - lc;
       if (lc < min_data || rc < min_data || lh < min_hess || rh < min_hess) {
         continue;
@@ -606,7 +608,7 @@ class FeatureHistogram {
     const int8_t offset = meta_->offset;
 
     double sum_right_gradient = 0.0f;
-    double sum_right_hessian = kEpsilon;
+    double sum_right_hessian_raw = 0.0;
     data_size_t right_count = 0;
 
     // set values
@@ -620,6 +622,7 @@ class FeatureHistogram {
 
     int t = meta_->num_bin - 1 - offset - use_na_as_missing;
     const int t_end = 1 - offset;
+    // GatherInfoForThreshold receives the raw (unpadded) parent Hessian from ForceSplits.
     const double cnt_factor = num_data / sum_hessian;
     // from right to left, and we don't need data in bin0
     for (; t >= t_end; --t) {
@@ -634,12 +637,12 @@ class FeatureHistogram {
       }
       const auto grad = GET_GRAD(data_, t);
       const auto hess = GET_HESS(data_, t);
-      data_size_t cnt =
-          static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
       sum_right_gradient += grad;
-      sum_right_hessian += hess;
-      right_count = SaturatingCount(right_count, cnt);
+      sum_right_hessian_raw += hess;
     }
+    const double sum_right_hessian = sum_right_hessian_raw + kEpsilon;
+    right_count = static_cast<data_size_t>(
+        Common::RoundInt(sum_right_hessian_raw * cnt_factor));
     double sum_left_gradient = sum_gradient - sum_right_gradient;
     double sum_left_hessian = sum_hessian - sum_right_hessian;
     data_size_t left_count = SaturatingCount(num_data, -static_cast<int64_t>(right_count));
@@ -748,6 +751,7 @@ class FeatureHistogram {
       Log::Warning("Invalid categorical threshold split");
       return;
     }
+    // GatherInfoForThreshold receives the raw (unpadded) parent Hessian from ForceSplits.
     const double cnt_factor = num_data / sum_hessian;
     const auto grad = GET_GRAD(data_, threshold - meta_->offset);
     const auto hess = GET_HESS(data_, threshold - meta_->offset);
@@ -841,6 +845,106 @@ class FeatureHistogram {
    * \brief Set splittable to this histogram
    */
   void set_is_splittable(bool val) { is_splittable_ = val; }
+
+  /*!
+   * \brief True if a descendant leaf could possibly split on this feature under varying Hessians.
+   *
+   * When is_splittable() is false under varying Hessians, estimated counts N_C * H_C(L) / H_C can
+   * rise in a child C <= P after high-Hessian rows leave. However, if all rows in P have
+   * h_i >= leaf_min_hessian >= 0, then H_C(side) <= H_P(side) and N_C / H_C <= 1 / leaf_min_hessian,
+   * so no descendant can ever reach min_data_in_leaf or min_sum_hessian_in_leaf if no bin partition
+   * in P puts >= safe_side_hess on both sides.
+   */
+  bool is_child_splittable() const { return is_child_splittable_; }
+
+  /*!
+   * \brief Set child-splittable flag on this histogram
+   */
+  void set_is_child_splittable(bool val) { is_child_splittable_ = val; }
+
+  /*!
+   * \brief Update is_child_splittable_ after FindBestThreshold under varying Hessians.
+   */
+  void UpdateChildSplittable(double sum_hessian, double leaf_min_hessian) {
+    if (is_splittable_) {
+      is_child_splittable_ = true;
+      return;
+    }
+    if (leaf_min_hessian < 0.0 || !std::isfinite(sum_hessian) || sum_hessian < 0.0) {
+      is_child_splittable_ = true;
+      return;
+    }
+    const data_size_t min_data = meta_->config->min_data_in_leaf;
+    const double min_hess = meta_->config->min_sum_hessian_in_leaf;
+    const double data_bound =
+        (leaf_min_hessian > 0.0 && min_data >= 1)
+            ? (static_cast<double>(min_data) - 0.75) * leaf_min_hessian
+            : 0.0;
+    const double hess_bound = (min_hess > kEpsilon) ? (min_hess - kEpsilon) : 0.0;
+    const double raw_bound = std::max(data_bound, hess_bound);
+    const double total_h = sum_hessian;
+    const double safe_side_hess = raw_bound * (1.0 - 1e-5) - 16.0 * kEpsilon - 1e-9 * total_h;
+    if (!(safe_side_hess > 0.0)) {
+      is_child_splittable_ = true;
+      return;
+    }
+    const int num_bin = meta_->num_bin;
+    const int offset = meta_->offset;
+    double stored_h = 0.0;
+    double max_bin_h = 0.0;
+    for (int i = 0; i < num_bin - offset; ++i) {
+      const double h = std::max(0.0, static_cast<double>(GET_HESS(data_, i)));
+      stored_h += h;
+      if (h > max_bin_h) {
+        max_bin_h = h;
+      }
+    }
+    const double bin0_h = (offset == 1) ? std::max(0.0, total_h - stored_h) : 0.0;
+    if (offset == 1 && bin0_h > max_bin_h) {
+      max_bin_h = bin0_h;
+    }
+    const double eff_total_h = (offset == 1) ? (stored_h + bin0_h) : stored_h;
+    if (eff_total_h - max_bin_h < safe_side_hess) {
+      is_child_splittable_ = false;
+      return;
+    }
+    if (meta_->bin_type != BinType::NumericalBin) {
+      is_child_splittable_ = true;
+      return;
+    }
+    int mbin = -1;
+    if (meta_->missing_type == MissingType::NaN) {
+      mbin = num_bin - 1;
+    } else if (meta_->missing_type == MissingType::Zero) {
+      mbin = static_cast<int>(meta_->default_bin);
+    }
+    auto bin_hess = [&](int b) -> double {
+      if (b == 0 && offset == 1) {
+        return bin0_h;
+      }
+      return std::max(0.0, static_cast<double>(GET_HESS(data_, b - offset)));
+    };
+    const double mh = (mbin >= 0 && mbin < num_bin) ? bin_hess(mbin) : 0.0;
+    const double obs_h = std::max(0.0, eff_total_h - mh);
+    if (mh >= safe_side_hess && obs_h >= safe_side_hess) {
+      is_child_splittable_ = true;
+      return;
+    }
+    double pref_h = 0.0;
+    for (int b = 0; b < num_bin; ++b) {
+      if (b == mbin) {
+        continue;
+      }
+      pref_h += bin_hess(b);
+      const double rem_h = obs_h - pref_h;
+      if ((pref_h + mh >= safe_side_hess && rem_h >= safe_side_hess) ||
+          (pref_h >= safe_side_hess && rem_h + mh >= safe_side_hess)) {
+        is_child_splittable_ = true;
+        return;
+      }
+    }
+    is_child_splittable_ = false;
+  }
 
   // Delegates to the shared SplitGainMath core (tree_split_math.h) so CPU and
   // CUDA never diverge on these formulas.
@@ -1008,7 +1112,8 @@ class FeatureHistogram {
     double best_gain = kMinScore;
     data_size_t best_left_count = 0;
     uint32_t best_threshold = static_cast<uint32_t>(num_bin);
-    const double cnt_factor = num_data / sum_hessian;
+    const double cnt_denom = CountDenominator(sum_hessian);
+    const double cnt_factor = num_data / cnt_denom;
     bool found_split = false;
 
     BasicConstraint best_right_constraints;
@@ -1040,7 +1145,7 @@ class FeatureHistogram {
     if (REVERSE) {
       double sum_right_gradient = 0.0f;
       double sum_right_hessian = kEpsilon;
-      data_size_t right_count = 0;
+      double sum_right_hessian_raw = 0.0;
 
       int t = num_bin - 1 - offset - NA_AS_MISSING;
       const int t_end = 1 - offset;
@@ -1055,11 +1160,11 @@ class FeatureHistogram {
         }
         const auto grad = GET_GRAD(data, t);
         const auto hess = GET_HESS(data, t);
-        data_size_t cnt =
-            static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
         sum_right_gradient += grad;
         sum_right_hessian += hess;
-        right_count = SaturatingCount(right_count, cnt);
+        sum_right_hessian_raw += hess;
+        const data_size_t right_count = static_cast<data_size_t>(
+            Common::RoundInt(sum_right_hessian_raw * cnt_factor));
         // if data not enough, or sum hessian too small
         if (right_count < min_data_in_leaf ||
             sum_right_hessian < min_sum_hessian_in_leaf) {
@@ -1126,7 +1231,7 @@ class FeatureHistogram {
     } else {
       double sum_left_gradient = 0.0f;
       double sum_left_hessian = kEpsilon;
-      data_size_t left_count = 0;
+      double sum_left_hessian_raw = 0.0;
 
       int t = 0;
       const int t_end = num_bin - 2 - offset;
@@ -1135,15 +1240,13 @@ class FeatureHistogram {
         if (offset == 1) {
           sum_left_gradient = sum_gradient;
           sum_left_hessian = sum_hessian - kEpsilon;
-          left_count = num_data;
+          sum_left_hessian_raw = UnpadParentHessian(sum_hessian);
           for (int i = visit(0); i < num_bin - offset; i = visit(i + 1)) {
             const auto grad = GET_GRAD(data, i);
             const auto hess = GET_HESS(data, i);
-            data_size_t cnt =
-                static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
             sum_left_gradient -= grad;
             sum_left_hessian -= hess;
-            left_count = SaturatingCount(left_count, -static_cast<int64_t>(cnt));
+            sum_left_hessian_raw -= hess;
           }
           t = -1;
         }
@@ -1161,8 +1264,10 @@ class FeatureHistogram {
           const auto hess = GET_HESS(data, t);
           sum_left_gradient += grad;
           sum_left_hessian += hess;
-          left_count = SaturatingCount(left_count, Common::RoundInt(hess * cnt_factor));
+          sum_left_hessian_raw += hess;
         }
+        const data_size_t left_count = static_cast<data_size_t>(
+            Common::RoundInt(sum_left_hessian_raw * cnt_factor));
         // if data not enough, or sum hessian too small
         if (left_count < min_data_in_leaf ||
             sum_left_hessian < min_sum_hessian_in_leaf) {
@@ -1285,11 +1390,27 @@ class FeatureHistogram {
                                        data_size_t, const FeatureConstraint*,
                                        double, SplitInfo*);
 
+  // Strip the 2 * kEpsilon padding added to sum_hessian only when it was not absorbed by
+  // IEEE-754 rounding (so exact powers of 2 >= 32 do not drop 1 ULP).
+  static inline double UnpadParentHessian(double padded_sum_hessian) {
+    return ((padded_sum_hessian + 2 * kEpsilon) != padded_sum_hessian)
+               ? (padded_sum_hessian - 2 * kEpsilon)
+               : padded_sum_hessian;
+  }
+
+  // Denominator for round-once split count estimation: keep the 2 * kEpsilon floor when the
+  // true parent Hessian is <= kEpsilon, otherwise use the unpadded parent Hessian.
+  static inline double CountDenominator(double padded_sum_hessian) {
+    return (padded_sum_hessian > 3 * kEpsilon) ? UnpadParentHessian(padded_sum_hessian)
+                                               : padded_sum_hessian;
+  }
+
   const FeatureMetainfo* meta_;
   /*! \brief sum of gradient of each bin */
   hist_t* data_;
   FindBestThresholdFn find_best_threshold_fun_ = nullptr;
   bool is_splittable_ = true;
+  bool is_child_splittable_ = true;
 };
 
 /*!
@@ -1388,8 +1509,9 @@ class HistogramPool {
           ref_feature_meta[i].penalty = 1.0;
         }
         ref_feature_meta[i].rand = Random(static_cast<int>(static_cast<uint32_t>(config->extra_seed) + static_cast<uint32_t>(i)));
+        // not with the Dataset's fields alone: a learner may have set its own (voting: per-machine limits)
+        ref_feature_meta[i].config = config;
       }
-      ref_feature_meta[i].config = config;
     }
   }
 
@@ -1497,13 +1619,16 @@ class HistogramPool {
   }
 
   /*!
-   * \brief Lay every cached histogram out again for a new histogram layout (total bins and per-feature offsets),
-   *        keeping the cache size. DynamicChangeSize allocates only the entries it adds, so after the training data
-   *        changed to a layout with more bins the existing entries kept the old size and offsets: histogram
-   *        construction wrote past them (heap-buffer-overflow) and the feature histograms read misplaced bins.
+   * \brief Lay every cached histogram out again for new training data (its total bins, per-feature offsets and
+   *        the per-feature bin metadata), keeping the cache size. DynamicChangeSize allocates only the entries it
+   *        adds and reads the Dataset's metadata only once, so entries kept from the old data would have its size,
+   *        offsets and most frequent bins: histogram construction would write past them.
    */
   void ReLayout(const Dataset* train_data, int num_total_bin, const std::vector<uint32_t>& offsets,
                 const Config* config, bool on_demand = false) {
+    if (!feature_metas_.empty()) {
+      SetFeatureInfo<true, false>(train_data, config, &feature_metas_);
+    }
     const int cache_size = static_cast<int>(pool_.size());
     if (cache_size == 0) {
       return;

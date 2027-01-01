@@ -41,6 +41,7 @@
 
 #include "init_score_layout.hpp"
 #include "parser.hpp"
+#include "worker_sample_check.hpp"
 
 namespace Falcata {
 
@@ -452,6 +453,7 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
     }
     dataset->data_filename_ = filename;
     dataset->label_idx_ = label_idx_;
+    dataset->file_label_idx_ = label_idx_;
     dataset->metadata_.Init(filename);
     if (!config_.two_round) {
       // read data to memory
@@ -590,6 +592,7 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
     }
     dataset->data_filename_ = filename;
     dataset->label_idx_ = label_idx_;
+    dataset->file_label_idx_ = label_idx_;
     dataset->metadata_.Init(filename);
     if (!config_.two_round) {
       // read data in memory
@@ -922,9 +925,13 @@ Dataset* DatasetLoader::LoadFromBinFile(const char* data_filename, const char* b
   }
   // load meta data
   dataset->metadata_.LoadFromMemory(buf_ptr, size_of_metadata);
-  if (dataset->metadata_.label_size() != static_cast<size_t>(dataset->num_data_)) {
-    Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %zu",
-               bin_filename, dataset->num_data_, dataset->metadata_.label_size());
+  if (dataset->metadata_.num_data() != dataset->num_data_ ||
+      (dataset->num_data_ == 0
+           ? dataset->metadata_.label_size() != 0
+           : (dataset->metadata_.label_size() == 0 ||
+              dataset->metadata_.label_size() % static_cast<size_t>(dataset->num_data_) != 0))) {
+    Log::Fatal("Binary file %s is corrupt: the header has %d rows, the metadata %d rows (%zu labels)",
+               bin_filename, dataset->num_data_, dataset->metadata_.num_data(), dataset->metadata_.label_size());
   }
 
   *num_global_data = dataset->num_data_;
@@ -1456,6 +1463,9 @@ Dataset* DatasetLoader::ConstructFromSampleData(double** sample_values,
   } else {
     // if have multi-machines, need to find bin distributed
     // different machines will find bin for different features
+    worker_sample::WarnOnSkewedSamples(sample_values, num_per_col, num_col, num_total_features, total_sample_size,
+                                       ignore_features_, feature_names_,
+                                       static_cast<uint64_t>(config_.data_random_seed));
     int num_machines = Network::num_machines();
     int rank = Network::rank();
     // start and len will store the process feature indices for different machines
@@ -1576,6 +1586,7 @@ void DatasetLoader::LoadHeaderFromMemory(Dataset* dataset, const char* buffer, s
   dataset->num_features_ = reader.ReadAligned<int>();
   dataset->num_total_features_ = reader.ReadAligned<int>();
   dataset->label_idx_ = reader.ReadAligned<int>();
+  dataset->file_label_idx_ = -1;  // Binary headers store only the alignment index, not the original text column.
   dataset->max_bin_ = reader.ReadAligned<int>();
   dataset->bin_construct_sample_cnt_ = reader.ReadAligned<int>();
   dataset->min_data_in_bin_ = reader.ReadAligned<int>();
@@ -2087,6 +2098,13 @@ void DatasetLoader::ConstructBinMappersFromTextData(int rank, int num_machines,
     }
     OMP_THROW_EX();
   } else {
+    {
+      const std::vector<int> num_per_col = Common::VectorSize<double>(sample_values);
+      worker_sample::WarnOnSkewedSamples(Common::Vector2Ptr<double>(&sample_values).data(), num_per_col.data(),
+                                         static_cast<int>(sample_values.size()), dataset->num_total_features_,
+                                         sample_data.size(), ignore_features_, feature_names_,
+                                         static_cast<uint64_t>(config_.data_random_seed));
+    }
     // start and len will store the process feature indices for different machines
     // machine i will find bins for features in [ start[i], start[i] + len[i] )
     std::vector<int> start(num_machines);

@@ -36,19 +36,6 @@
 
 namespace Falcata {
 
-/*! \brief fp32 per-bin gain arithmetic in the best-split find kernels
- *  (config cuda_precision=fp32 enables; default fp64, the historical behavior).
- *  Leaf-level sums stay double and are converted once per task; results are
- *  quality-gated, not bit-identical. Process-global, set from Config by the
- *  tree learner's Init before any consumer reads it (concurrent in-process
- *  boosters with different precisions are unsupported, same as the env var
- *  this replaced). */
-inline bool& FalcataFP32GainEnabledFlag() {
-  static bool enabled = false;
-  return enabled;
-}
-inline bool FalcataFP32GainEnabled() { return FalcataFP32GainEnabledFlag(); }
-
 struct SplitFindTask {
   int inner_feature_index;
   int real_feature_index;
@@ -71,6 +58,8 @@ struct SplitFindTask {
   int rand_threshold;
   // per-feature split-gain scaling (config->feature_contri); 1.0 when unset
   double penalty;
+  // quantized training: estimate row counts from integer hessian quanta, not from scaled hessians
+  bool count_in_quanta;
 };
 
 
@@ -105,6 +94,9 @@ class CUDABestSplitFinder {
 
   void InitFeatureMetaInfo(const Dataset* train_data);
 
+  /*! \brief Whether the rows of the next tree are weighted; call between trees */
+  void SetWeightedRows(const bool weighted_rows);
+
   void Init();
 
   void InitCUDAFeatureMetaInfo();
@@ -138,9 +130,12 @@ class CUDABestSplitFinder {
    *  FindBestSplitsForLeaf call waits on (hybrid level-batched growth) */
   void SetActiveHistPipeline(const int pipeline) { active_hist_pipeline_ = pipeline; }
 
-  /*! \brief non-quantized histogram storage is float pairs (FALCATA_FP32_HIST);
+  /*! \brief non-quantized histogram storage is float pairs (cuda_precision=fp32);
    *  decided by the histogram constructor, wired in by the tree learner */
   void SetHistFP32(const bool hist_fp32) { hist_fp32_ = hist_fp32; }
+
+  /*! \brief per-learner fp32 per-bin gain arithmetic (config cuda_precision=fp32) */
+  bool fp32_gain_enabled() const { return fp32_gain_enabled_; }
 
   /*! \brief multi-GPU data-parallel communicator for cross-rank CEGB lazy cost all-reduce */
   void SetNCCLInfo(ncclComm_t comm, cudaStream_t nccl_stream) {
@@ -181,7 +176,7 @@ class CUDABestSplitFinder {
   /*! \brief whether LaunchFindBestSplitsDiscretizedForLevelKernel runs the warp-per-task kernel (required for
    *  cuda_plan key final_level_sub_in_find, which computes parent - smaller on the fly inside WarpFindBest) */
   bool WarpFindDiscretizedActive() const {
-    return warp_find_eligible_ && (!FalcataFP32GainEnabled() || FalcataPlan::Get().warp_find_fp32);
+    return warp_find_eligible_ && (!fp32_gain_enabled_ || FalcataPlan::Get().warp_find_fp32);
   }
 
   /*! \brief cuda_plan key final_level_sub_in_find: whether the learner may skip the final searched level's histogram
@@ -301,6 +296,9 @@ class CUDABestSplitFinder {
 
   /*! \brief Set which tasks search one-hot categorical splits, from max_cat_to_onehot */
   void SetTaskOneHot();
+
+  /*! \brief Set every task's count_in_quanta from the config and weighted_rows_ */
+  void SetTaskCountUnits();
 
 
   void BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree);
@@ -706,6 +704,18 @@ class CUDABestSplitFinder {
   int num_tasks() const { return num_tasks_; }
 
   cudaStream_t find_stream() const { return cuda_streams_[0]; }
+
+  /*! \brief Holds the searches enqueued from now on until the work already on reader_stream has finished. A split's
+   *  tree kernel reads the chosen leaf's best-split record on the tree's stream without a host wait, and the search of
+   *  that leaf's left child overwrites the same record. */
+  void OrderSearchesAfter(cudaStream_t reader_stream);
+  /*! \brief cuda_plan key device_level_graph: temporarily redirect find_stream (cuda_streams_[0]) to a
+   *  non-blocking capture stream during CUDA graph recording; returns the replaced stream */
+  cudaStream_t ExchangeFindStream(cudaStream_t stream) {
+    cudaStream_t old = cuda_streams_[0];
+    cuda_streams_[0] = stream;
+    return old;
+  }
   void QuarantinePinnedLeafBestSplitsNoThrow() noexcept {
     pinned_leaf_best_split_info_ = nullptr;
     pinned_leaf_best_split_info_device_ = nullptr;
@@ -727,7 +737,7 @@ class CUDABestSplitFinder {
     }
     const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
     const bool nonquant_mixed_churn = !use_quantized_grad_ &&
-      FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled() &&
+      FalcataPlan::Get().find_nonquant_thread && !fp32_gain_enabled_ &&
       (has_categorical_feature_ || nonquant_has_mixed_direction_) && nonquant_task_order_used_;
     if (!compact_tasks || !(warp_find_order_used_ || nonquant_mixed_churn || num_tasks_ != num_features_)) {
       return false;
@@ -817,7 +827,7 @@ class CUDABestSplitFinder {
       key->push_back(static_cast<const void*>(warp_find_order_used_ ?
         cuda_warp_find_order_.RawDataReadOnly() : nullptr));
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
-        FalcataFP32GainEnabled() ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
+        fp32_gain_enabled_ ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_narrow_mixed_direction_ ? 1 : 0)));
       const bool use_warp = use_quantized_grad_ && WarpFindDiscretizedActive();
       int wide_flag = 0;
@@ -849,7 +859,7 @@ class CUDABestSplitFinder {
       // (its contents are rewritten per tree).
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (use_warp ? 4u : 0u) |
-        (FalcataFP32GainEnabled() ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
+        (fp32_gain_enabled_ ? 8u : 0u) | (extra_trees_ ? 16u : 0u))));
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         (extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ == 2) ? static_cast<uint32_t>(extra_seed_) : 0u)));
       key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(cat_random_search_)));
@@ -870,7 +880,7 @@ class CUDABestSplitFinder {
       // cuda_plan key find_nonquant_thread: non-quantized 1-thread-per-task route, direction-grouped order,
       // and mixed numerical + categorical buckets so captured graphs never mismatch across trees.
       const bool nq_thread = !use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-        !FalcataFP32GainEnabled();
+        !fp32_gain_enabled_;
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         (nq_thread ? 1u : 0u) | (nonquant_task_order_used_ ? 2u : 0u))));
       key->push_back(static_cast<const void*>(nonquant_task_order_used_ ?
@@ -910,11 +920,11 @@ class CUDABestSplitFinder {
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(warp_find_num_wide_used_)));
     key->push_back(static_cast<const void*>(cuda_warp_find_order_.RawDataReadOnly()));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
-      FalcataFP32GainEnabled() ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
+      fp32_gain_enabled_ ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_order_pad_)));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(warp_find_narrow_mixed_direction_ ? 1 : 0)));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
-      (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u))));
+      (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u) | (fp32_gain_enabled_ ? 4u : 0u))));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(num_block_only_used_)));
     key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
@@ -926,7 +936,7 @@ class CUDABestSplitFinder {
     // cuda_plan key final_level_sub_in_find: whether the final searched level runs SUBTRACT_ON_FLY in WarpFindBest
     key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(FinalLevelSubInFindActive() ? 1 : 0)));
     const bool nq_thread = !use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-      !FalcataFP32GainEnabled();
+      !fp32_gain_enabled_;
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
       (nq_thread ? 1u : 0u) | (nonquant_task_order_used_ ? 2u : 0u))));
     key->push_back(static_cast<const void*>(nonquant_task_order_used_ ?
@@ -1434,12 +1444,15 @@ class CUDABestSplitFinder {
   int num_used_tasks_ = 0;
   // use global memory
   bool use_global_memory_;
-  // non-quantized histograms stored as float pairs (FALCATA_FP32_HIST)
+  // non-quantized histograms stored as float pairs (cuda_precision=fp32)
   bool hist_fp32_ = false;
+  // per-learner fp32 per-bin gain arithmetic (config cuda_precision=fp32; default fp64)
+  bool fp32_gain_enabled_ = false;
   // l2 ridge in hessian quanta in the discretized find kernels, scalar
   // (FindBestSplitsDiscretizedForLeafKernel) and vector
   // (FindBestSplitsDiscretizedVectorInner) alike; 0 = none
   double hessian_ridge_quanta_ = 0.0;
+  bool weighted_rows_ = false;
   // at least one task fits the warp-per-task quantized level finder (see UpdateWarpFindEligibility); under
   // warp_find_mixed_cat, ineligible tasks (categoricals, >256 bins) run in a separate compact block launch
   bool warp_find_eligible_ = false;
@@ -1595,6 +1608,8 @@ class CUDABestSplitFinder {
   size_t level_node_masks_capacity_ = 0;
   size_t level_node_masks_table_bytes_ = 0;
   cudaEvent_t level_node_masks_copied_ = nullptr;
+  /*! \brief recorded on the reader stream of OrderSearchesAfter */
+  cudaEvent_t split_record_read_ = nullptr;
   bool level_node_masks_copy_pending_ = false;
   // per-leaf task lists, host (pinned) and device alike: (offset, count) per leaf slot (num_leaves_ + 2 of them; the
   // offset counts ints from the buffer start), then the lists; the level finders launch max-count blocks per leaf

@@ -81,6 +81,21 @@ class CUDAWideTreeLearner {
 
   void AddPredictionToScore(const Tree* tree, double* out_score, bool score_on_gpu) const;
 
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt,
+                                    const uint8_t* cuda_row_mult = nullptr,
+                                    const Metadata* label_metadata = nullptr) const;
+
   bool is_streaming_columns() const { return streaming_mode_; }
 
   size_t resident_col_bytes() const { return d_resident_cols_.Size(); }
@@ -147,6 +162,12 @@ class CUDAWideTreeLearner {
   std::vector<int32_t> h_last_leaf_counts_;
   std::vector<data_size_t> h_last_data_indices_;
   int last_num_leaves_ = 1;
+
+  // Tiny per-leaf device staging buffers for GPU-native Breiman leaf renewal (O(num_leaves)).
+  mutable CUDAVector<data_size_t> d_breiman_starts_;
+  mutable CUDAVector<data_size_t> d_breiman_counts_;
+  mutable CUDAVector<double> d_breiman_leaves_;
+  mutable bool warned_host_breiman_fallback_ = false;
 };
 
 }  // namespace Falcata

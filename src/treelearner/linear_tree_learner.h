@@ -44,7 +44,8 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   void GetLeafMap(Tree* tree) const;
 
   template<bool HAS_NAN>
-  void CalculateLinear(Tree* tree, bool is_refit, const score_t* gradients, const score_t* hessians, bool is_first_tree) const;
+  void CalculateLinear(Tree* tree, const Tree* old_tree, const score_t* gradients, const score_t* hessians,
+                       bool is_first_tree) const;
 
   Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const override;
 
@@ -157,6 +158,8 @@ class LinearTreeLearner: public TREE_LEARNER_TYPE {
   };
   /*! \brief whether numerical features contain any nan values */
   std::vector<int8_t> contains_nan_;
+  /*! \brief cached per-inner-feature robust scales for stabilized leaf fits */
+  std::vector<double> feature_robust_scales_;
   /*! whether any numerical feature contains a nan value */
   bool any_nan_ = false;
   /*! \brief map dataset to leaves */

@@ -1073,8 +1073,8 @@ void CUDASingleGPUTreeLearner::LaunchBatchConstructCatBitsetsKernel(const int nu
   BatchConstructCatBitsetsKernel<<<num_cat_splits, 128, 0, stream>>>(
     cuda_batch_cat_infos_.RawDataReadOnly(),
     cuda_batch_cat_feats_.RawDataReadOnly(),
-    cuda_categorical_bin_to_value_,
-    cuda_categorical_bin_offsets_,
+    cuda_categorical_bin_to_value_.RawDataReadOnly(),
+    cuda_categorical_bin_offsets_.RawDataReadOnly(),
     cuda_batch_cat_bitset_.RawData(), static_cast<int>(batch_cat_bitset_stride_),
     cuda_batch_cat_bitset_inner_.RawData(), static_cast<int>(batch_cat_bitset_inner_stride_),
     cuda_batch_cat_lens_.RawData());
@@ -1085,11 +1085,11 @@ void CUDASingleGPUTreeLearner::LaunchConstructBitsetForCategoricalSplitKernel(
   const cudaStream_t stream = multiclass_exec_stream();
   const int num_blocks = (num_cat_threshold_ + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
   SetRealThresholdKernel<<<num_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>
-    (best_split_info, cuda_categorical_bin_to_value_, cuda_categorical_bin_offsets_);
-  cuda_bitset_inner_len_ = CUDABitsetLen<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_, stream);
-  CUDAConstructBitset<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_bitset_inner_, cuda_bitset_inner_len_, stream);
-  cuda_bitset_len_ = CUDABitsetLen<int, false>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_, stream);
-  CUDAConstructBitset<int, false>(best_split_info, num_cat_threshold_, cuda_bitset_, cuda_bitset_len_, stream);
+    (best_split_info, cuda_categorical_bin_to_value_.RawDataReadOnly(), cuda_categorical_bin_offsets_.RawDataReadOnly());
+  cuda_bitset_inner_len_ = CUDABitsetLen<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_.RawData(), stream);
+  CUDAConstructBitset<uint32_t, true>(best_split_info, num_cat_threshold_, cuda_bitset_inner_.RawData(), cuda_bitset_inner_len_, stream);
+  cuda_bitset_len_ = CUDABitsetLen<int, false>(best_split_info, num_cat_threshold_, cuda_block_bitset_len_buffer_.RawData(), stream);
+  CUDAConstructBitset<int, false>(best_split_info, num_cat_threshold_, cuda_bitset_.RawData(), cuda_bitset_len_, stream);
 }
 
 // quant_train_renew_leaf: each leaf's output from the full-precision gradient sums of its rows, as the CPU
@@ -1249,7 +1249,7 @@ __global__ void __launch_bounds__(LINEAR_GRAM_BLOCK) CalcLinearGramChunkKernel(
       for (int r = tid; r < nb; r += LINEAR_GRAM_BLOCK) {
         int is_bad = 0;
         for (int f = 0; f < nf; ++f) {
-          is_bad |= isnan(x_stage[r * row_stride + f]) ? 1 : 0;
+          is_bad |= !isfinite(x_stage[r * row_stride + f]) ? 1 : 0;
         }
         bad[r] = is_bad;
         if (e_base == 0) {
@@ -1384,7 +1384,7 @@ __global__ void LinearAddScoreKernel(
   for (int k = 0; k < nc; ++k) {
     const int col = leaf_coeff_col[off + k];
     const float val = raw_data[static_cast<size_t>(col) * num_data_stride + i];
-    if (isnan(val)) {
+    if (!isfinite(val)) {
       nan_found = true;
       break;
     }

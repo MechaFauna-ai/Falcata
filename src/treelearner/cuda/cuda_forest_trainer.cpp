@@ -137,7 +137,8 @@ int CUDAForestTrainer::EnsureSlots(const int wanted) {
   return num_slots();
 }
 
-void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees) {
+void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees,
+                              const CUDASmallTreeBatchGrower::BreimanSpec& breiman) {
   const int num_jobs = static_cast<int>(jobs.size());
   trees->clear();
   trees->resize(num_jobs);
@@ -226,7 +227,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
             small_jobs.begin() + static_cast<std::ptrdiff_t>(start),
             small_jobs.begin() + static_cast<std::ptrdiff_t>(start + len));
         std::vector<std::unique_ptr<Tree>> grown_trees;
-        small_grower_->TrainBatch(sub_jobs, flat_cands, shape, &grown_trees);
+        small_grower_->TrainBatch(sub_jobs, flat_cands, shape, &grown_trees, breiman);
         for (size_t i = 0; i < len; ++i) {
           (*trees)[small_job_map[start + i]] = std::move(grown_trees[i]);
         }
@@ -327,10 +328,14 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     grow(0);
     solo->SetForestSoloTree(false);
   } else {
+    const int saved_omp_threads = OMP_NUM_THREADS();
     std::vector<std::thread> threads;
     threads.reserve(num_jobs - 1);
     for (int k = 1; k < num_jobs; ++k) {
-      threads.emplace_back(grow, k);
+      threads.emplace_back([&, k, saved_omp_threads]() {
+        const ScopedOmpNumThreads omp_guard(saved_omp_threads);
+        grow(k);
+      });
     }
     grow(0);
     for (std::thread& thread : threads) {
@@ -428,7 +433,12 @@ void CUDAForestTrainer::ResetConfig(const Config* config) {
     small_grower_.reset();
     slots_[0]->PresizeLevelBuffers();
   }
+  // test hook: FALCATA_TEST_FOREST_RESET_THROW=n makes the last secondary slot fail to take a config of n leaves
+  const char* fail_leaves = std::getenv("FALCATA_TEST_FOREST_RESET_THROW");
   for (int slot = 1; slot < num_slots(); ++slot) {
+    if (slot == num_slots() - 1 && fail_leaves != nullptr && std::atoi(fail_leaves) == config->num_leaves) {
+      Log::Fatal("forest slot reset failure (injected for a test)");
+    }
     slots_[slot]->ResetConfig(config);
   }
 }

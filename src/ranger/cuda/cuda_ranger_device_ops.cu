@@ -7,6 +7,7 @@
 
 #include "cuda_ranger_device_ops.hpp"
 
+#include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/ranger_forest.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -2239,7 +2240,7 @@ void EnsureSEInbagUploaded(const RangerForestModel& model, const RangerCUDAPredi
   const dim3 grid((static_cast<uint32_t>(n_tr) + 31u) / 32u, (static_cast<uint32_t>(T) + 7u) / 8u);
   TransposeInbagRMtoTMKernel<<<grid, block>>>(d_inbag_rm.ptr, n_tr, T, cache.d_inbag_tm.ptr);
   RF_CUDA_CHECK(cudaGetLastError());
-  RF_CUDA_CHECK(cudaDeviceSynchronize());
+  RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   cache.se_ready.store(true, std::memory_order_release);
 }
 
@@ -3226,7 +3227,7 @@ bool RangerPredictCUDA(const RangerForestModel& model,
                                  cudaMemcpyDeviceToHost));
       }
     }
-    if (pred_dev) RF_CUDA_CHECK(cudaDeviceSynchronize());
+    if (pred_dev) RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
     return true;
   }
 
@@ -3294,7 +3295,7 @@ bool RangerPredictCUDA(const RangerForestModel& model,
                                cudaMemcpyDeviceToHost));
     }
   }
-  if (pred_dev || se_dev) RF_CUDA_CHECK(cudaDeviceSynchronize());
+  if (pred_dev || se_dev) RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   return true;
 }
 
@@ -3363,7 +3364,7 @@ bool RangerPredictTerminalNodesCUDA(const RangerForestModel& model,
                                cudaMemcpyDeviceToHost));
     }
   }
-  if (out_dev) RF_CUDA_CHECK(cudaDeviceSynchronize());
+  if (out_dev) RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   return true;
 }
 
@@ -3547,7 +3548,7 @@ bool RangerPredictQuantilesCUDA(const RangerForestModel& model,
                                cudaMemcpyDeviceToHost));
     }
   }
-  if (out_dev) RF_CUDA_CHECK(cudaDeviceSynchronize());
+  if (out_dev) RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   return true;
 }
 

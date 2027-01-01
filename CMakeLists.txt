@@ -285,6 +285,31 @@ endif()
 
 if(USE_CUDA)
     find_package(CUDAToolkit 11.0 REQUIRED)
+    include(cmake/CheckCudaToolkitVersion.cmake)
+    set(_falcata_nvcc_out "")
+    set(_falcata_nvcc_rc 1)
+    set(_falcata_live_nvcc_version "")
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        set(_falcata_nvcc "${CMAKE_CUDA_COMPILER}")
+        if(NOT _falcata_nvcc)
+            set(_falcata_nvcc "nvcc")
+        endif()
+        execute_process(
+            COMMAND ${_falcata_nvcc} --version
+            OUTPUT_VARIABLE _falcata_nvcc_out
+            RESULT_VARIABLE _falcata_nvcc_rc
+            ERROR_QUIET
+        )
+        if(_falcata_nvcc_rc EQUAL 0)
+            falcata_parse_nvcc_version("${_falcata_nvcc_out}" _falcata_live_nvcc_version)
+        endif()
+    endif()
+    falcata_validate_cuda_versions(
+        "${CUDAToolkit_VERSION}"
+        "${CMAKE_CUDA_COMPILER_ID}"
+        "${CMAKE_CUDA_COMPILER_VERSION}"
+        "${_falcata_live_nvcc_version}"
+    )
     if(USE_NCCL)
         # nothing to find or link: vendored header for types, dlopen at runtime
         include_directories("${PROJECT_SOURCE_DIR}/external_libs/nccl")
@@ -355,16 +380,6 @@ if(USE_CUDA)
     # compilation for everything below sm_75, so a detected Pascal/Volta GPU
     # must fail here with the remedy, not minutes later inside nvcc.
     if(NOT "${FALCATA_DETECTED_ARCHS}" STREQUAL "")
-        set(_falcata_nvcc "${CMAKE_CUDA_COMPILER}")
-        if(NOT _falcata_nvcc)
-            set(_falcata_nvcc "nvcc")
-        endif()
-        execute_process(
-            COMMAND ${_falcata_nvcc} --version
-            OUTPUT_VARIABLE _falcata_nvcc_out
-            RESULT_VARIABLE _falcata_nvcc_rc
-            ERROR_QUIET
-        )
         if(_falcata_nvcc_rc EQUAL 0 AND _falcata_nvcc_out MATCHES "release ([0-9]+)\\.")
             set(_falcata_nvcc_major "${CMAKE_MATCH_1}")
             if(_falcata_nvcc_major GREATER_EQUAL 13)
@@ -862,6 +877,7 @@ set(
       src/io/parser.cpp
       src/io/sparse_bin.cpp
       src/io/tomek_links.cpp
+      src/io/worker_sample_check.cpp
       src/io/train_share_states.cpp
       src/io/zlib_codec.cpp
       src/metric/dcg_calculator.cpp
@@ -1043,6 +1059,7 @@ set(
       src/io/cuda/cuda_tree.cu
       src/io/cuda/cuda_column_data.cpp
       src/io/cuda/cuda_dense_binner.cpp
+      src/io/cuda/cuda_pool_transform.cpp
       src/io/cuda/cuda_metadata.cpp
       src/io/cuda/cuda_row_data.cpp
       src/io/cuda/cuda_tree.cpp
@@ -1472,6 +1489,8 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_reset_parameter_objectives.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_linear_tree_predict.cpp
+      tests/cpp_tests/test_linear_tree_reset_objective.cpp
       tests/cpp_tests/test_cli_ordinal_cdf_continuation.cpp
       tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
@@ -1541,7 +1560,12 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_train_harness.cpp
       tests/cpp_tests/test_col_sampler.cpp
       tests/cpp_tests/test_colmajor_direct.cpp
+      tests/cpp_tests/test_compact_fill.cpp
       tests/cpp_tests/test_cuda_device_tree.cpp
+      tests/cpp_tests/test_cuda_categorical_record.cpp
+      tests/cpp_tests/test_cuda_split_record_order.cpp
+      tests/cpp_tests/test_cuda_ensemble_stream_order.cpp
+      tests/cpp_tests/test_cuda_device_levels.cpp
       tests/cpp_tests/test_cuda_selective_device_prefix.cpp
       tests/cpp_tests/test_cuda_device_tree_nonquant.cpp
       tests/cpp_tests/test_cuda_predictor.cpp
@@ -1558,6 +1582,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_gbdt_rollback_empty_split_pathsmooth.cpp
       tests/cpp_tests/test_rf_refit_oblivious_pgbm_fixes.cpp
       tests/cpp_tests/test_refit_bagging_by_query.cpp
+      tests/cpp_tests/test_four_minor_defects_1535.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cross_fit_teacher.cpp
@@ -1575,6 +1600,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_predict_fast_csr_cols.cpp
       tests/cpp_tests/test_predict_mat_fast.cpp
       tests/cpp_tests/test_predict_auto_route.cpp
+      tests/cpp_tests/test_openmp_thread_isolation.cpp
       tests/cpp_tests/test_predictor_threads.cpp
       tests/cpp_tests/test_quadrature_treeshap.cpp
       tests/cpp_tests/test_quantized_index.cpp
@@ -1660,7 +1686,11 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_tree_score_node_table.cpp
         tests/cpp_tests/test_cuda_vector_capacity.cpp
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
+        tests/cpp_tests/test_cuda_host_histograms.cpp
+        tests/cpp_tests/test_cuda_host_huge_pages.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp
+        tests/cpp_tests/test_cuda_precision_isolation.cpp
+        tests/cpp_tests/test_cuda_concurrent_graph_capture.cpp
         tests/cpp_tests/test_cuda_multi_target_index.cpp
         tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
         tests/cpp_tests/test_cuda_small_tree_batch.cpp

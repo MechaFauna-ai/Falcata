@@ -949,3 +949,144 @@ def test_export_cuda_trained_model_parity():
         gtil = treelite.gtil.predict(bst.to_treelite(), X.astype(np.float64)).reshape(ref.shape)
         np.testing.assert_allclose(gtil, ref, atol=1e-5, rtol=1e-5)
     assert ET.fromstring(bst.export_pmml()).tag.endswith("PMML")
+
+
+def _pmml_predicate(el, row):
+    tag = el.tag.split("}")[-1]
+    if tag in ("True", "False"):
+        return tag == "True"
+    if tag == "CompoundPredicate":
+        parts = [_pmml_predicate(c, row) for c in el]
+        if el.get("booleanOperator") == "or":
+            return True if True in parts else (None if None in parts else False)
+        return False if False in parts else (None if None in parts else True)
+    x, op = row[el.get("field")], el.get("operator")
+    if op in ("isMissing", "isNotMissing"):
+        return np.isnan(x) == (op == "isMissing")
+    if np.isnan(x):
+        return None
+    v = float(el.get("value"))
+    return {"lessOrEqual": x <= v, "greaterThan": x > v, "lessThan": x < v, "greaterOrEqual": x >= v}[op]
+
+
+def _pmml_tree_score(node, row):
+    kids = [c for c in node if c.tag.endswith("}Node")]
+    if not kids:
+        return float(node.get("score"))
+    predicates = [
+        next(c for c in k if c.tag.endswith("Predicate") or c.tag.endswith(("}True", "}False"))) for k in kids
+    ]
+    return _pmml_tree_score(next(k for k, p in zip(kids, predicates, strict=True) if _pmml_predicate(p, row)), row)
+
+
+@pytest.mark.parametrize("default_left", [False, True])
+def test_export_split_that_only_separates_missing_values(default_left):
+    # decision_type 8: missing values are NaN; 2 more: they go left
+    model = (
+        "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nlabel_index=0\nmax_feature_idx=0\n"
+        "objective=regression\nfeature_names=f0\nfeature_infos=none\n\nTree=0\nnum_leaves=2\nnum_cat=0\nsplit_feature=0\n"
+        f"split_gain=1\nthreshold=inf\ndecision_type={8 + 2 * default_left}\nleft_child=-1\nright_child=-2\n"
+        "leaf_value=1 2\nleaf_weight=1 1\nleaf_count=1 1\ninternal_value=0\ninternal_weight=2\n"
+        "internal_count=2\nshrinkage=1\n\nend of trees\n"
+    )
+    bst = flc.Booster(model_str=model)
+    X = np.array([[-np.inf], [-3.0], [0.0], [1e300], [np.inf], [np.nan]])
+    want = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0 if default_left else 2.0])
+    np.testing.assert_array_equal(bst.predict(X), want)
+
+    # JSON has no infinity, so only an input of +inf may differ there
+    finite = ~np.isposinf(X[:, 0])
+    treelite_json = bst.export_treelite_json()
+    json.loads(treelite_json, parse_constant=lambda c: pytest.fail(f"{c} is not valid JSON"))
+    np.testing.assert_array_equal(_eval_treelite_json(treelite_json, X[finite]).ravel(), want[finite])
+    if _HAS_TREELITE:
+        tl_model = bst.to_treelite()
+        np.testing.assert_array_equal(treelite.gtil.predict(tl_model, X[finite]).ravel(), want[finite])
+        json.loads(tl_model.dump_as_json())
+
+    root = ET.fromstring(bst.export_pmml())
+    tree = next(e for e in root.iter() if e.tag.endswith("}TreeModel"))
+    top = next(c for c in tree if c.tag.endswith("}Node"))
+    names = {e.get("field") for e in top.iter() if e.get("field")}
+    got = [_pmml_tree_score(top, dict.fromkeys(names, x)) for x in X[:, 0]]
+    np.testing.assert_array_equal(got, want)
+
+
+def _pmml_expression(el, row):
+    """Value of a PMML expression; NaN is a missing value. min and max skip missing operands, as PMML says."""
+    tag = el.tag.split("}")[-1]
+    if tag == "Constant":
+        return float(el.text)
+    if tag == "FieldRef":
+        return row[el.get("field")]
+    args = [_pmml_expression(c, row) for c in el]
+    present = [a for a in args if not np.isnan(a)]
+    function = el.get("function")
+    functions_of_missing_values = {
+        "min": lambda: min(present, default=np.nan),
+        "max": lambda: max(present, default=np.nan),
+        # false decides, then missing
+        "and": lambda: 0.0 if 0.0 in present else (1.0 if len(present) == len(args) else np.nan),
+        "if": lambda: np.nan if np.isnan(args[0]) else ([*args, np.nan])[1 if args[0] == 1.0 else 2],
+    }
+    if function in functions_of_missing_values:
+        return functions_of_missing_values[function]()
+    functions = {
+        "lessThan": lambda a, b: float(a < b),
+        "lessOrEqual": lambda a, b: float(a <= b),
+        "abs": np.abs,
+        "ln": np.log,
+        "+": np.add,
+        "-": np.subtract,
+        "*": np.multiply,
+        "/": np.divide,
+    }
+    with np.errstate(all="ignore"):
+        return functions[function](*args) if len(present) == len(args) else np.nan
+
+
+def test_export_pmml_keeps_missing_interaction_features_missing():
+    rng = np.random.default_rng(5)
+    X = rng.normal(size=(2000, 4))
+    X[rng.random(X.shape) < 0.2] = np.nan
+    y = np.nan_to_num(X[:, 0] - X[:, 1], nan=3.0) + 0.1 * rng.normal(size=2000)
+    pool = flc.FeaturePool(
+        max_interactions=4,
+        max_groupby_pairs=0,
+        min_interaction_gain=0.0,
+        max_freq_cols=0,
+        enable_row_stats=False,
+        svd_rank=0,
+    )
+    X_pool = pool.fit_transform(X, y, numeric_cols=[0, 1, 2, 3], categorical_cols=[])
+    assert X_pool.shape[1] > X.shape[1], "the pool made no interaction feature"
+    bst = flc.train({"device_type": "cpu", "num_leaves": 15, "verbosity": -1}, flc.Dataset(X_pool, y), 10)
+    bst.set_feature_pool(pool)
+
+    root = ET.fromstring(bst.export_pmml())
+    fields = [e.get("name") for e in root.iter() if e.tag.endswith("}DataField")][: X.shape[1]]
+    derived = [e for e in root.iter() if e.tag.endswith("}DerivedField")]
+    trees = [next(c for c in e if c.tag.endswith("}Node")) for e in root.iter() if e.tag.endswith("}TreeModel")]
+    probe = X[:200].copy()
+    probe[0] = [1.0, np.inf, 2.0, 3.0]
+    probe[1] = [-np.inf, 1.0, 2.0, 3.0]
+    probe[2] = [1e308, -1e308, 1e200, 1e200]
+    got = []
+    for x in probe:
+        row = dict(zip(fields, x, strict=True))
+        for field in derived:
+            row[field.get("name")] = _pmml_expression(field[0], row)
+        got.append(sum(_pmml_tree_score(t, row) for t in trees))
+    np.testing.assert_allclose(got, bst.predict(probe), rtol=1e-6, atol=1e-6)
+
+
+def test_export_onnx_sends_infinity_right_of_a_very_large_threshold():
+    X = np.array([[1.0], [2.0]] * 20)
+    bst = flc.train({"min_data_in_leaf": 1, "num_leaves": 2, "verbosity": -1}, flc.Dataset(X, X[:, 0]), 1)
+    lines = bst.model_to_string().split("\n")
+    text = "\n".join("threshold=1e300" if s.startswith("threshold=") else s for s in lines if "tree_sizes" not in s)
+    bst = flc.Booster(model_str=text)
+    probe = np.array([[1.0], [3e38], [np.inf], [-np.inf]], dtype=np.float32)
+    want = bst.predict(probe)
+    assert want[2] != want[1]
+    np.testing.assert_allclose(_run_onnx_reference(bst.export_onnx(), probe).ravel(), want, rtol=1e-6)

@@ -8296,6 +8296,8 @@ FALCATA_C_EXPORT int FLC_NetworkInitWithFunctions(int num_machines,
 /*!
  * \brief Set maximum number of threads used by Falcata routines in this process.
  * \param num_threads maximum number of threads used by Falcata. -1 means defaulting to omp_get_num_threads().
+ *        Note: on POSIX builds using GNU libgomp, a child process forked after OpenMP
+ *        thread-pool initialization stays clamped to 1 thread to prevent deadlocks.
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_SetMaxThreads(int num_threads);
@@ -9093,17 +9095,17 @@ FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
 /*!
  * \brief Extended variant of ``FLC_CatCTRTransform`` with explicit execution backend selection.
  * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformEx``
- * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data Pointer to dense input matrix in host memory, for every backend (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param nrow Number of rows (>= 0)
  * \param ncol Number of columns (must be >= pool's ``num_raw_features``)
  * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
  * \param copy_orig Non-zero to write ``[raw | ctr]``; 0 to write CTR columns only
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
- * \param out Pre-allocated row-major output buffer
- * \param num_threads Number of OpenMP threads (<= 0 uses default; used when CPU backend runs)
- * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 2 = Apple Metal (1 is reserved)
- * \param gpu_device_id Reserved GPU device ordinal (must be >= 0; unused by CPU/Metal)
+ * \param out Pre-allocated row-major output buffer in host memory; must not overlap ``data``
+ * \param num_threads Number of OpenMP threads (<= 0 uses default; CUDA uses them to pack and unpack rows)
+ * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 1 = CUDA, 2 = Apple Metal
+ * \param gpu_device_id CUDA device ordinal (used only with ``device_mode=1``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_CatCTRTransformEx(CatCTRPoolHandle pool_handle,
@@ -9840,18 +9842,18 @@ FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
 /*!
  * \brief Extended variant of ``FLC_FeaturePoolTransform`` with explicit execution backend selection.
  * \param pool_handle Fitted pool handle returned by ``FLC_FeaturePoolFitTransform`` or ``FLC_FeaturePoolFitTransformEx``
- * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data Pointer to dense input matrix in host memory, for every backend (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param nrow Number of rows (>= 0)
  * \param ncol Number of columns (must be >= pool's ``num_input_features``)
  * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
  * \param copy_orig Non-zero to write ``[input | generated]``; 0 to write generated columns only
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
- * \param out Pre-allocated row-major output buffer
+ * \param out Pre-allocated row-major output buffer in host memory; must not overlap ``data``
  * \param out_len Capacity of ``out`` in elements (must be >= ``nrow * ((copy_orig ? num_in : 0) + num_gen)``)
- * \param num_threads Number of OpenMP threads (<= 0 uses default; used when CPU backend runs)
- * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 2 = Apple Metal (1 is reserved)
- * \param gpu_device_id Reserved GPU device ordinal (must be >= 0; unused by CPU/Metal)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default; CUDA uses them to pack and unpack rows)
+ * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 1 = CUDA, 2 = Apple Metal
+ * \param gpu_device_id CUDA device ordinal (used only with ``device_mode=1``)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_FeaturePoolTransformEx(FeaturePoolHandle pool_handle,
@@ -16077,11 +16079,18 @@ FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkBed(const char* bed_path,
  * \brief Create a Dataset directly from a PLINK 2 ``.pgen`` file (+ optional ``.pvar``/``.psam``)
  *        without expanding 1-bit/2-bit genotypes to bytes on the host.
  *
+ * Supports PLINK 2 unphased biallelic hardcall modes ``0x02``, ``0x10``, and ``0x11``.
+ * Fixed-width dosage modes (``0x03``/``0x04``) and records with auxiliary tracks
+ * (multiallelic, phased hardcalls, or dosages) are rejected. If positive ``n_samples`` or
+ * ``n_variants`` are supplied (directly or via companion ``.psam``/``.pvar``), they must match
+ * the ``.pgen`` header dimensions.
+ *
  * \param pgen_path        Path to ``.pgen`` file
  * \param pvar_path        Optional path to ``.pvar``/``.bim`` file for variant names/counts
- * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts
- * \param n_samples        Sample count (``<= 0`` to read from ``.pgen`` header or ``.psam``)
- * \param n_variants       Variant count (``<= 0`` to read from ``.pgen`` header or ``.pvar``)
+ * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts. In both files, only a line that
+ *                         starts with ``#`` can be a header; without one the columns are those of ``.bim``/``.fam``
+ * \param n_samples        Expected sample count (``<= 0`` to read from ``.pgen`` header)
+ * \param n_variants       Expected variant count (``<= 0`` to read from ``.pgen`` header)
  * \param parameters       Optional Falcata Dataset parameters string
  * \param[out] out         Created DatasetHandle
  * \return 0 on success, -1 on error

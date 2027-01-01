@@ -144,9 +144,10 @@ class VectorHistogramBuilder {
     }
     // The full team or none: another team size than the learner's other loops use would make libgomp end and restart
     // threads at every split. One feature is one unit of work, for which a team would only wait.
-    const bool parallel [[maybe_unused]] = num_threads_ > 1 && num_features > 1 &&
+    const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
+    const bool parallel [[maybe_unused]] = eff_threads > 1 && num_features > 1 &&
                                            static_cast<int64_t>(cnt) * num_features * width_ >= kMinParallelWork;
-#pragma omp parallel num_threads(num_threads_) if (parallel)
+#pragma omp parallel num_threads(eff_threads) if (parallel)
     {
       uint32_t bins[kBlockRows];
 #pragma omp for schedule(static)

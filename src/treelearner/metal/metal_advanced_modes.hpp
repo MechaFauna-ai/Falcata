@@ -250,17 +250,20 @@ class MetalAdvancedModes {
   /*! \brief Scan raw numerical columns for non-finite values (linear_tree=true). */
   void InitLinearTree(const Dataset* train_data);
 
-  /*! \brief Fit per-leaf ridge regression models via LinearLeafSolver::SolveAndStore. */
+  /*! \brief Fit per-leaf ridge regression models via LinearLeafSolver::SolveAndStore. old_tree: the tree that a refit
+   *  replaces, else nullptr. */
   void FitLinearLeaves(Tree* tree,
                        const Dataset* train_data,
                        const Config* config,
-                       bool is_refit,
+                       const Tree* old_tree,
                        const score_t* gradients,
                        const score_t* hessians,
                        bool is_first_tree,
                        const data_size_t* indices,
                        const std::vector<data_size_t>& leaf_begin,
-                       const std::vector<data_size_t>& leaf_count) const;
+                       const std::vector<data_size_t>& leaf_count,
+                       bool is_constant_hessian = false,
+                       bool ignore_auto_max_delta_step = false) const;
 
   /*! \brief Add piecewise-linear leaf predictions to out_score for partitioned rows. */
   void AddLinearPredictionToScore(const Tree* tree,

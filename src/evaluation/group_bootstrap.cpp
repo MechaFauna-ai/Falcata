@@ -567,10 +567,7 @@ Result PairedGroupBootstrap(const Input& input, const Options& options, double* 
   if (!(options.confidence_level > 0.0 && options.confidence_level < 1.0)) {
     Log::Fatal("Paired group bootstrap: confidence_level must lie in (0, 1), got %g", options.confidence_level);
   }
-  int threads = options.num_threads > 0 ? options.num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0) {
-    threads = std::min(threads, FLC_MAX_NUM_THREADS);
-  }
+  int threads = OMP_RESOLVE_THREADS(options.num_threads);
   return options.metric == Metric::kRMSE ? Run<ErrorGroup>(input, options, threads, replicate_scores)
                                          : Run<MomentGroup>(input, options, threads, replicate_scores);
 }

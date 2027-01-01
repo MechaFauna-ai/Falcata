@@ -54,31 +54,11 @@ def _train(device, group, extra):
 _GROUPS = {"up_to_1024": [200] * 40, "up_to_2048": [1500, 1300, 1700], "sorted": [2600, 3100]}
 _EXTRAS = {"default": {}, "no_norm": {"lambdarank_norm": False}, "truncation_10": {"lambdarank_truncation_level": 10}}
 
-# The tree learners, not the objectives, part ways here: the gradients of every round are the CPU's bit for bit (fed
-# the CPU model's own scores, the CUDA objective returns identical lambdas and hessians), trees 0-2 are identical, and
-# tree 3's ninth split picks a different feature for the same 89-row leaf. With lambdarank_truncation_level=10 most
-# hessians are near zero, and min_data_in_leaf gates on counts estimated from hessian sums: the CPU sums per-bin
-# RoundInt(hess * cnt_factor), while CUDA split-finder paths round the side's summed hessian (e.g.
-# cuda_best_split_finder_kernels.cuh), so the estimates differ by enough to flip the gate. With min_data_in_leaf <= 5
-# the models are identical. Strict, so the case starts passing loudly once the learners agree.
-_LEARNER_COUNT_ESTIMATE = pytest.mark.xfail(
-    strict=True, reason="CPU/CUDA tree learners estimate min_data_in_leaf counts from hessians differently"
-)
-
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize(
     ("group", "extra"),
-    [
-        pytest.param(
-            _GROUPS[g],
-            _EXTRAS[e],
-            id=f"{g}-{e}",
-            marks=[_LEARNER_COUNT_ESTIMATE] if (g, e) == ("sorted", "truncation_10") else [],
-        )
-        for g in _GROUPS
-        for e in _EXTRAS
-    ],
+    [pytest.param(_GROUPS[g], _EXTRAS[e], id=f"{g}-{e}") for g in _GROUPS for e in _EXTRAS],
 )
 def test_lambdarank_matches_cpu_cuda(group, extra):
     # the same trees: the same predictions (both predictors add in tree order); atol covers ulp-level leaf values

@@ -552,6 +552,12 @@ def assert_same_structure(a, b):
     assert ta == tb
 
 
+def split_gains(node):
+    if "split_gain" not in node:
+        return []
+    return [node["split_gain"], *split_gains(node["left_child"]), *split_gains(node["right_child"])]
+
+
 # Once max_delta_step caps every output of a node, its splits gain exactly nothing and rounding (about 1e-13) would
 # decide between them; a small min_gain_to_split keeps such splits out of the comparisons.
 OPTIONS = {
@@ -943,15 +949,44 @@ def test_refit_smooths_every_target_down_the_tree(max_delta_step, prune, device)
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_automatic_max_delta_step_stays_out_of_the_split_search(device):
-    X, Y = make_data(37, n=900)
+    X, Y = make_data(7, n=900)
+    label = to_classes(Y)
     params = {"objective": "multiclass", "num_leaves": 8, "learning_rate": 1.0}
     auto, off, explicit = (
-        train(device, X, to_classes(Y), {**params, "num_class": 3, "max_delta_step": step}, rounds=1)
+        train(device, X, label, {**params, "num_class": 3, "max_delta_step": step}, rounds=1)
         for step in (-1.0, 0.0, 1.0)
     )
     assert_same_structure(auto, off)
+    assert np.abs(off.predict(X, raw_score=True)).max() > 1.0 + 1e-3
     assert np.abs(auto.predict(X, raw_score=True)).max() <= 1.0 + 1e-9
-    assert auto.model_to_string().split("\nparameters:")[0] != explicit.model_to_string().split("\nparameters:")[0]
+    assert np.abs(explicit.predict(X, raw_score=True)).max() <= 1.0 + 1e-9
+    auto_root = auto.dump_model()["tree_info"][0]["tree_structure"]
+    off_root = off.dump_model()["tree_info"][0]["tree_structure"]
+    exp_root = explicit.dump_model()["tree_info"][0]["tree_structure"]
+    assert split_gains(auto_root) == pytest.approx(split_gains(off_root), rel=1e-10)
+    assert sum(split_gains(exp_root)) < sum(split_gains(auto_root))
+
+    def left_mask(node):
+        col = X[:, node["split_feature"]]
+        return np.where(np.isnan(col), node["default_left"], col <= node["threshold"])
+
+    prob = np.full((len(X), 3), 1.0 / 3.0)
+    grad = prob - np.eye(3)[label]
+    hess = np.full(len(X), 1.5 * prob[0, 0] * (1.0 - prob[0, 0]))
+    bins = [{"values": np.unique(x[~np.isnan(x)]), "nan": bool(np.isnan(x).any())} for x in X.T]
+    unlim_ref = grow_reference(X, bins, set(), grad, hess, 0, {**params, "num_leaves": 2, "max_delta_step": 0.0})
+    lim_ref = grow_reference(X, bins, set(), grad, hess, 0, {**params, "num_leaves": 2, "max_delta_step": 1.0})
+    assert unlim_ref.split is not None
+    assert lim_ref.split is not None
+    assert not np.array_equal(unlim_ref.split[0], lim_ref.split[0])
+    for node in (auto_root, off_root):
+        assert (node["split_feature"], node["default_left"]) == (2, True)
+        np.testing.assert_array_equal(left_mask(node), unlim_ref.split[0])
+        assert node["split_gain"] == pytest.approx(unlim_ref.gain, rel=1e-6)
+    assert (exp_root["split_feature"], exp_root["default_left"]) == (2, True)
+    np.testing.assert_array_equal(left_mask(exp_root), lim_ref.split[0])
+    assert exp_root["split_gain"] == pytest.approx(lim_ref.gain, rel=1e-6)
+    assert not np.array_equal(left_mask(auto_root), left_mask(exp_root))
 
 
 @pytest.mark.parametrize("device", DEVICES)

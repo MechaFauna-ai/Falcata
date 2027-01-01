@@ -22,6 +22,10 @@
 
 namespace Falcata {
 
+namespace metal {
+class MetalLeafOps;
+}
+
 struct WideMetalFeatureMeta {
   uint64_t col_byte_offset;
   uint32_t num_bin;
@@ -90,6 +94,20 @@ class MetalWideTreeLearner {
   Tree* Train(const score_t* gradients, const score_t* hessians, ColSampler* col_sampler);
 
   void AddPredictionToScore(const Tree* tree, double* out_score) const;
+
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt,
+                                    metal::MetalLeafOps* leaf_ops = nullptr) const;
 
   bool is_streaming_columns() const { return streaming_mode_; }
 

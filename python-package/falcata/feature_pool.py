@@ -7,7 +7,6 @@ implementation (``FLC_FeaturePoolFitTransform`` / ``FLC_FeaturePoolTransform`` /
 """
 
 import ctypes
-import json
 import operator
 from os import environ
 from pathlib import Path
@@ -22,17 +21,17 @@ from .basic import (
     _safe_call,
 )
 from .cat_ctr import (
+    _add_pandas_categories,
     _encode_dataframe_for_ctr,
     _resolve_ctr_device,
     _resolve_ctr_transform_device,
+    _split_pandas_categories,
     _validate_ctr_device,
 )
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
 __all__ = ["FeaturePool", "parse_datetime_column_native"]
-
-_PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 
 _FLC_FP_FIT_TRANSFORM: Any = None
 _FLC_FP_FIT_TRANSFORM_V3: Any = None
@@ -716,7 +715,11 @@ class FeaturePool:
         device: Optional[str] = None,
         gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows natively in C++/Metal using this fitted FeaturePool."""
+        """Transform rows natively in C++, CUDA or Metal using this fitted FeaturePool.
+
+        ``device`` is ``"cpu"``, ``"cuda"``, ``"metal"`` or ``"auto"`` (CPU or Metal). ``None`` uses the device of the
+        pool, except that a pool fitted on CUDA transforms on the CPU, so that it works on machines without a GPU.
+        """
         if self._handle is None:
             raise FalcataError("FeaturePool must be fitted before calling transform().")
         eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
@@ -775,32 +778,21 @@ class FeaturePool:
 
     def to_string(self) -> str:
         """Serialize this fitted FeaturePool to UTF-8 text (including pandas categorical metadata if present)."""
+        return _add_pandas_categories(self._native_string(), self._pandas_categorical)
+
+    def _native_string(self) -> str:
         if self._handle is None:
             raise FalcataError("FeaturePool must be fitted before serialization.")
         req_len = ctypes.c_int64(0)
         _safe_call(_FLC_FP_TO_STRING(self._handle, ctypes.c_int64(0), ctypes.byref(req_len), None))
         buf = ctypes.create_string_buffer(int(req_len.value))
         _safe_call(_FLC_FP_TO_STRING(self._handle, ctypes.c_int64(req_len.value), ctypes.byref(req_len), buf))
-        text = buf.value.decode("utf-8")
-        if self._pandas_categorical is not None:
-            payload = [[int(col_i), list(cats)] for col_i, cats in self._pandas_categorical]
-            if not text.endswith("\n"):
-                text += "\n"
-            text += f"{_PANDAS_CAT_TRAILER_PREFIX}{json.dumps(payload)}\n"
-        return text
+        return buf.value.decode("utf-8")
 
     @classmethod
     def from_string(cls, text: str) -> "FeaturePool":
         """Deserialize a FeaturePool from UTF-8 text produced by :meth:`to_string`."""
-        pandas_cat: Optional[List[Tuple[int, List[Any]]]] = None
-        native_lines: List[str] = []
-        for line in text.splitlines():
-            if line.startswith(_PANDAS_CAT_TRAILER_PREFIX):
-                raw_meta = json.loads(line[len(_PANDAS_CAT_TRAILER_PREFIX) :])
-                pandas_cat = [(int(item[0]), list(item[1])) for item in raw_meta]
-            else:
-                native_lines.append(line)
-        native_text = "\n".join(native_lines) + "\n"
+        native_text, pandas_cat = _split_pandas_categories(text)
         pool = cls()
         new_handle = ctypes.c_void_p(0)
         _safe_call(_FLC_FP_FROM_STRING(native_text.encode("utf-8"), ctypes.byref(new_handle)))
@@ -821,7 +813,7 @@ class FeaturePool:
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_handle"] = None
-        state["_serialized_pool"] = self.to_string() if self._handle is not None else None
+        state["_serialized_pool"] = self._native_string() if self._handle is not None else None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:

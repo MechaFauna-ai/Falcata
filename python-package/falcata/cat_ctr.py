@@ -13,6 +13,8 @@ out-of-fold (when ``fold_ids`` is given) or multi-permutation Ordered Target Sta
 """
 
 import ctypes
+import datetime
+import json
 import warnings
 from os import environ
 from pathlib import Path
@@ -193,6 +195,72 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     )(("FLC_CatCTRPoolFromString", _LIB))
 
 
+_PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
+
+
+def _category_to_json(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, np.generic) and not isinstance(value, (np.datetime64, np.timedelta64)):
+        return value.item()
+    if isinstance(value, tuple):
+        return {"tuple": [_category_to_json(v) for v in value]}
+    kind = type(value).__name__
+    if kind == "Timestamp" and value.tz is not None:
+        return {"timestamp": [value.isoformat(), str(value.tz)]}
+    if kind in ("Timestamp", "datetime", "date"):
+        return {kind.lower(): value.isoformat()}
+    if kind == "Interval":
+        return {"interval": [_category_to_json(value.left), _category_to_json(value.right), value.closed]}
+    raise TypeError(
+        f"Cannot save a pool fitted on pandas categories of type {kind}. Convert the column to strings first, or pickle "
+        "the pool."
+    )
+
+
+def _category_from_json(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    import pandas as pd  # noqa: PLC0415
+
+    ((kind, content),) = value.items()
+    if kind == "tuple":
+        return tuple(_category_from_json(v) for v in content)
+    if kind == "interval":
+        return pd.Interval(_category_from_json(content[0]), _category_from_json(content[1]), content[2])
+    if isinstance(content, list):
+        return pd.Timestamp(content[0]).tz_convert(content[1])
+    parse = {
+        "timestamp": pd.Timestamp,
+        "datetime": datetime.datetime.fromisoformat,
+        "date": datetime.date.fromisoformat,
+    }
+    return parse[kind](content)
+
+
+def _add_pandas_categories(text: str, pandas_categorical: Optional[List[Tuple[int, List[Any]]]]) -> str:
+    """Append the pandas categories, whose codes the native pool stores, to its text."""
+    if pandas_categorical is None:
+        return text
+    payload = [[int(col_i), [_category_to_json(v) for v in cats]] for col_i, cats in pandas_categorical]
+    if not text.endswith("\n"):
+        text += "\n"
+    return f"{text}{_PANDAS_CAT_TRAILER_PREFIX}{json.dumps(payload)}\n"
+
+
+def _split_pandas_categories(text: str) -> Tuple[str, Optional[List[Tuple[int, List[Any]]]]]:
+    """Undo :func:`_add_pandas_categories`."""
+    pandas_cat: Optional[List[Tuple[int, List[Any]]]] = None
+    native_lines: List[str] = []
+    for line in text.splitlines():
+        if line.startswith(_PANDAS_CAT_TRAILER_PREFIX):
+            raw_meta = json.loads(line[len(_PANDAS_CAT_TRAILER_PREFIX) :])
+            pandas_cat = [(int(item[0]), [_category_from_json(v) for v in item[1]]) for item in raw_meta]
+        else:
+            native_lines.append(line)
+    return "\n".join(native_lines) + "\n", pandas_cat
+
+
 def _encode_dataframe_for_ctr(
     df: Any,
     *,
@@ -245,6 +313,8 @@ def _validate_ctr_device(device: str, gpu_device_id: int) -> Tuple[str, int]:
     dev_id = int(gpu_device_id)
     if dev_id < 0:
         raise ValueError(f"gpu_device_id must be >= 0, got {dev_id}")
+    if dev_id > 2147483647:  # ctypes would wrap it around to another device
+        raise ValueError(f"gpu_device_id must be <= 2147483647, got {dev_id}")
     return dev, dev_id
 
 
@@ -1035,7 +1105,11 @@ class CatCTRPool:
         device: Optional[str] = None,
         gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++/Metal."""
+        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++, CUDA or Metal.
+
+        ``device`` is ``"cpu"``, ``"cuda"``, ``"metal"`` or ``"auto"`` (CPU or Metal). ``None`` uses the device of the
+        pool, except that a pool fitted on CUDA transforms on the CPU, so that it works on machines without a GPU.
+        """
         if self._handle is None:
             raise FalcataError("CatCTRPool must be fitted before calling transform().")
         eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
@@ -1205,7 +1279,10 @@ class CatCTRPool:
         return out_buf
 
     def to_string(self) -> str:
-        """Serialize this fitted CatCTRPool to UTF-8 text."""
+        """Serialize this fitted CatCTRPool to UTF-8 text (including pandas categorical metadata if present)."""
+        return _add_pandas_categories(self._native_string(), self._pandas_categorical)
+
+    def _native_string(self) -> str:
         if self._handle is None:
             raise FalcataError("CatCTRPool must be fitted before serialization.")
         req_len = ctypes.c_int64(0)
@@ -1219,8 +1296,10 @@ class CatCTRPool:
         """Deserialize a CatCTRPool from UTF-8 text produced by :meth:`to_string`."""
         pool = cls()
         new_handle = ctypes.c_void_p(0)
-        _safe_call(_FLC_CAT_CTR_POOL_FROM_STRING(text.encode("utf-8"), ctypes.byref(new_handle)))
+        native_text, pandas_categorical = _split_pandas_categories(text)
+        _safe_call(_FLC_CAT_CTR_POOL_FROM_STRING(native_text.encode("utf-8"), ctypes.byref(new_handle)))
         pool._handle = new_handle
+        pool._pandas_categorical = pandas_categorical
         pool._refresh_info()
         return pool
 
@@ -1236,7 +1315,7 @@ class CatCTRPool:
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
         state["_handle"] = None
-        state["_serialized_pool"] = self.to_string() if self._handle is not None else None
+        state["_serialized_pool"] = self._native_string() if self._handle is not None else None
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:

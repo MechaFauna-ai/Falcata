@@ -14,6 +14,7 @@ Quantized training is run-to-run deterministic, so every quantized case compares
 use shapes whose fp64 level loop is run-to-run stable here (the graph loop off: forest slots never take it).
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
+import falcata.libpath as flc_libpath
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("TASK", "") != "cuda",
@@ -169,13 +171,58 @@ def test_forest_batched_same_forest_cuda(objective, kind, quant_mode, shape, ext
         _assert_same(_train(params, plan, X, y, 13), want, X, name)
 
 
-def test_forest_batched_empty_class_cuda():
-    """An empty class is skipped: the group's trees still use their own class's error-feedback residuals."""
-    X, y = _data("multiclass")
-    y[y == 2] = 1
-    params = _params("multiclass", "fixedpoint", "prefix")
-    want = _md5(_train(params, OFF, X, y, 12)[0])
-    assert _md5(_train(params, GROUPS["auto"], X, y, 12)[0]) == want
+@pytest.mark.parametrize("objective", ["multiclass", "multiclassova"])
+@pytest.mark.parametrize("empty", [True, False])
+def test_forest_batched_empty_class_cuda(objective, empty):
+    """Forest plans preserve valid class scores when a fixedpoint class has no rows."""
+    X, y = _data("multiclass", rows=6000)
+    if empty:
+        y[y == 2] = 1
+    Xv, yv = _data("multiclass", rows=1200, seed=11)
+    if empty:
+        yv[yv == 2] = 1
+    params = _params(objective, "fixedpoint", "prefix", metric="multi_logloss")
+    if objective == "multiclassova":
+        params["num_class"] = 5
+    want, want_evals = _train(params, OFF, X, y, 4, valid=(Xv, yv), eval_train=True)
+    got, got_evals = _train(params, GROUPS["auto"], X, y, 4, valid=(Xv, yv), eval_train=True)
+    assert _md5(got) == _md5(want)
+    assert got.current_iteration() == want.current_iteration() == 4
+    assert got.num_trees() == want.num_trees() == 20
+    np.testing.assert_array_equal(got.predict(X[:512]), want.predict(X[:512]))
+    np.testing.assert_array_equal(
+        np.asarray(got._Booster__inner_predict(data_idx=0)), np.asarray(want._Booster__inner_predict(data_idx=0))
+    )
+    assert got_evals.keys() == want_evals.keys()
+    for data_name, metrics in want_evals.items():
+        for metric, values in metrics.items():
+            np.testing.assert_allclose(got_evals[data_name][metric], values, rtol=1e-12)
+
+    blocks = _strip_parameters(got.model_to_string()).split("end of trees")[0].split("\nTree=")[1:]
+    leaf_counts = [
+        int(next(line.split("=")[1] for line in block.splitlines() if line.startswith("num_leaves=")))
+        for block in blocks
+    ]
+    assert len(leaf_counts) == 20
+    if empty:
+        assert all(leaf_counts[round_idx * 5 + 2] == 1 for round_idx in range(4))
+        assert all(any(leaf_counts[round_idx * 5 + cls] > 1 for round_idx in range(4)) for cls in (0, 1, 3, 4))
+        pred = got.predict(X[:512])
+        assert np.isfinite(pred).all()
+        if objective == "multiclass":
+            np.testing.assert_array_equal(pred[:, 2], 0.0)
+            np.testing.assert_allclose(pred.sum(axis=1), 1.0, rtol=0.0, atol=1e-7)
+        else:
+            assert np.all(pred[:, 2] > 0.0)
+            assert np.all(pred[:, 2] < 1e-12)
+            compact = _params("multiclassova", "fixedpoint", "prefix", metric="multi_logloss", num_class=4)
+            kept = [0, 1, 3, 4]
+            compact_y = np.searchsorted(kept, y).astype(np.float32)
+            compact_model, _ = _train(compact, GROUPS["auto"], X, compact_y, 4)
+            compact_pred = compact_model.predict(X[:512])
+            np.testing.assert_array_equal(pred[:, kept], compact_pred)
+        assert _multiclass_forest_diag(params, GROUPS["auto"], empty)
+        assert not _multiclass_forest_diag(params, OFF, empty)
 
 
 def test_forest_batched_readers_cuda():
@@ -225,6 +272,110 @@ def test_forest_batched_reset_and_rollback_cuda(objective, kind, quant_mode):
         np.testing.assert_array_equal(train, results["off"][2], err_msg=name)
 
 
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode"),
+    [
+        ("binary", "binary", "stochastic"),
+        ("multiclass", "multiclass", "fixedpoint"),
+    ],
+)
+def test_forest_batched_reset_num_leaves_cuda(objective, kind, quant_mode):
+    # every slot takes the new leaf budget, comparing it with the config it held (a sanitizer build checks that
+    # this config is still alive)
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective")
+    reset = flc.reset_parameter(num_leaves=[15] * 4 + [31] * 4 + [7] * 4)
+    want = _train(params, OFF, X, y, 12, callbacks=[reset])
+    got = _train(params, "auto,forest_group:4", X, y, 12, callbacks=[reset])
+    _assert_same(got, want, X, "forest_group:4")
+
+
+@pytest.mark.parametrize(
+    ("objective", "kind", "quant_mode", "extra", "failures"),
+    [
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot",)),
+        # the learners ahead of the failing slot have already redone their residuals and samplers
+        ("multiclass", "multiclass", "fixedpoint", {"quant_bins": 128}, ("slot",)),
+        ("multiclass", "multiclass", "fixedpoint", {"feature_fraction_seed": 11}, ("slot",)),
+        ("binary", "binary", "stochastic", {}, ("slot",)),
+        # the booster's learner cannot take the kept config back: it and the sampler may keep reading the rejected one
+        ("multiclass", "multiclass", "fixedpoint", {}, ("slot", "way_back")),
+    ],
+)
+def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mode, extra, failures):
+    # a parameter reset that fails in a booster with growth slots: it raises, the model stays, no further tree is trained
+    X, y = _data(kind)
+    params = _params(objective, quant_mode, "selective", feature_fraction=0.6)
+    # updated by hand, so that the slots are there at the reset (train() gives them back after its last round)
+    ds = flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}, free_raw_data=False)
+    booster = flc.Booster({**params, "cuda_plan": "auto,forest_group:4"}, ds)
+    for _ in range(6):
+        booster.update()
+
+    def state():
+        return booster.current_iteration(), booster.model_to_string(), booster.predict(X[:3000]).tobytes()
+
+    before = state()
+    monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", "63")
+    if "way_back" in failures:
+        monkeypatch.setenv("FALCATA_TEST_LEARNER_RESET_THROW", str(params["num_leaves"]))
+    # the error is the last one thrown: the way back's, when that fails too
+    error = "learner reset failure" if "way_back" in failures else "forest slot reset failure"
+    with pytest.raises(flc.basic.FalcataError, match=error):
+        booster.reset_parameter({"num_leaves": 63, **extra})
+    monkeypatch.delenv("FALCATA_TEST_FOREST_RESET_THROW")
+    monkeypatch.delenv("FALCATA_TEST_LEARNER_RESET_THROW", raising=False)
+    assert state() == before
+    # nothing trains or changes the model any more
+    leaves = np.ascontiguousarray(booster.predict(X, pred_leaf=True), dtype=np.int32).reshape(len(X), -1)
+
+    def refit_in_place():
+        flc.basic._safe_call(
+            flc.basic._LIB.FLC_BoosterRefit(
+                booster._handle,
+                leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(leaves.shape[0]),
+                ctypes.c_int32(leaves.shape[1]),
+            )
+        )
+
+    for change in (
+        booster.update,
+        refit_in_place,
+        booster.rollback_one_iter,
+        lambda: booster.rollback_to_iteration(3),
+        booster.shuffle_models,
+        lambda: booster.set_leaf_output(0, 0, 1.0),
+        lambda: booster.reset_parameter({"num_leaves": 31}),
+    ):
+        with pytest.raises(flc.basic.FalcataError, match="create a new Booster"):
+            change()
+    assert state() == before
+
+
+@pytest.mark.parametrize("extra", [{"bagging_freq": 2}, {"cegb_tradeoff": 0.5}])
+def test_forest_batched_reset_leaving_groups_cuda(monkeypatch, extra):
+    # a reset that the growth slots have no use for drops them without resizing them first: a slot that could not take
+    # it (injected) does not fail the reset
+    X, y = _data("binary")
+    params = _params("binary", "stochastic", "selective")
+    reset = {"num_leaves": 63, **extra}
+
+    def run(plan):
+        ds = flc.Dataset(X, label=y, params={"max_bin": 63, "verbose": -1}, free_raw_data=False)
+        booster = flc.Booster({**params, "cuda_plan": plan}, ds)
+        for _ in range(6):
+            booster.update()
+        booster.reset_parameter(reset)
+        for _ in range(6):
+            booster.update()
+        return booster, {}
+
+    want = run(OFF)
+    monkeypatch.setenv("FALCATA_TEST_FOREST_RESET_THROW", "63")
+    _assert_same(run("auto,forest_group:4"), want, X, str(extra))
+
+
 _CHILD = r"""
 import json, sys
 import numpy as np
@@ -250,6 +401,41 @@ def _diag(params):
         check=False,
     )
     assert res.returncode == 0, res.stderr[-3000:]
+    return [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] rounds")]
+
+
+def _multiclass_forest_diag(params, plan, empty):
+    child = r"""
+import json, sys
+import numpy as np
+import falcata as flc
+import falcata.libpath as libpath
+cfg=json.loads(sys.argv[1]); rng=np.random.default_rng(3)
+X=rng.standard_normal((3000,16)).astype(np.float32)
+z=X[:,0]-0.5*X[:,1]+np.sin(X[:,2])+0.2*X[:,3:].sum(1)+0.3*rng.standard_normal(3000)
+y=np.digitize(z,[-1.5,-0.5,0.5,1.5]).astype(np.float32)
+if cfg['empty']: y[y==2]=1
+print('FALCATA_LIB_PATH='+str(libpath._LIB_PATH))
+flc.train({**cfg['params'],'cuda_plan':cfg['plan']},flc.Dataset(X,label=y),num_boost_round=2)
+"""
+    env = os.environ.copy()
+    env["FALCATA_DEBUG"] = "diag"
+    cfg = {"params": params, "plan": plan, "empty": empty}
+    res = subprocess.run(
+        [sys.executable, "-c", child, json.dumps(cfg)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    child_lib = next(
+        line.removeprefix("FALCATA_LIB_PATH=")
+        for line in res.stdout.splitlines()
+        if line.startswith("FALCATA_LIB_PATH=")
+    )
+    assert os.path.realpath(child_lib) == os.path.realpath(flc_libpath._LIB_PATH)
     return [line for line in res.stderr.splitlines() if line.startswith("[forest-diag] rounds")]
 
 

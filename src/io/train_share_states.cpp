@@ -487,14 +487,16 @@ void MultiValBinWrapper::HistMove(const std::vector<hist_t,
     CHECK_EQ(INNER_HIST_BITS, 8);
     const int32_t* src = reinterpret_cast<const int32_t*>(hist_buf.data()) + hist_buf.size() / 2;
     int32_t* orig_ptr = reinterpret_cast<int32_t*>(origin_hist_data_);
-    #pragma omp parallel for schedule(static) num_threads(num_threads_)
+    const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
+    #pragma omp parallel for schedule(static) num_threads(eff_threads)
     for (int i = 0; i < num_bin_; ++i) {
       orig_ptr[i] = src[i];
     }
     return;
   }
   const int move_cnt = static_cast<int>(hist_move_src_.size());
-  #pragma omp parallel for schedule(static) num_threads(num_threads_)
+  const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
+  #pragma omp parallel for schedule(static) num_threads(eff_threads)
   for (int i = 0; i < move_cnt; ++i) {
     HistMoveSubcolItem<USE_QUANT_GRAD, HIST_BITS>(hist_buf, i);
   }
@@ -620,9 +622,10 @@ void MultiValBinWrapper::HistMerge(std::vector<hist_t,
   if (n_data_block_ <= 1 && !(USE_QUANT_GRAD && HIST_BITS == 16 && INNER_HIST_BITS == 8)) {
     return;
   }
+  const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
   int n_bin_block = 1;
   int bin_block_size = num_bin_;
-  Threading::BlockInfo<data_size_t>(num_threads_, num_bin_, 256, &n_bin_block,
+  Threading::BlockInfo<data_size_t>(eff_threads, num_bin_, 256, &n_bin_block,
                                   &bin_block_size);
   if (n_bin_block > 1 && bin_block_size > 0) {
     const int64_t needed_bin_blocks =
@@ -635,7 +638,7 @@ void MultiValBinWrapper::HistMerge(std::vector<hist_t,
     HistMergeRange<USE_QUANT_GRAD, HIST_BITS, INNER_HIST_BITS>(hist_buf, 0, num_bin_);
     return;
   }
-  #pragma omp parallel for schedule(static, 1) num_threads(num_threads_)
+  #pragma omp parallel for schedule(static, 1) num_threads(eff_threads)
   for (int t = 0; t < n_bin_block; ++t) {
     const int start = t * bin_block_size;
     const int end = std::min(start + bin_block_size, num_bin_);

@@ -5,6 +5,7 @@
  */
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/ranger_forest.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -754,7 +755,7 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
                                                                  d_out.ptr, d_out_cls.ptr);
         }
         RF_CUDA_CHECK(cudaGetLastError());
-        RF_CUDA_CHECK(cudaDeviceSynchronize());  // d_order and d_scored are reused by the next size class
+        RF_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());  // d_order and d_scored are reused by the next size class
       }
       // Per node, not per row: the tree itself.
       h_out.resize(n_level);

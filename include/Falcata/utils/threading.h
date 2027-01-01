@@ -69,15 +69,16 @@ class Threading {
   }
 
   template <typename INDEX_T, typename F>
-  static inline int For(
-      INDEX_T start, INDEX_T end, INDEX_T min_block_size,
+  static inline int ForWithNumThreads(
+      int num_threads, INDEX_T start, INDEX_T end, INDEX_T min_block_size,
       F&& inner_fun) {
     if (end <= start) {
       return 0;
     }
+    num_threads = OMP_CLAMP_THREADS(num_threads);
     int n_block = 1;
     INDEX_T num_inner = end - start;
-    BlockInfo<INDEX_T>(num_inner, min_block_size, &n_block, &num_inner);
+    BlockInfo<INDEX_T>(num_threads, num_inner, min_block_size, &n_block, &num_inner);
     if (n_block <= 1) {
       if (n_block == 1) {
         inner_fun(0, start, end);
@@ -85,7 +86,7 @@ class Threading {
       return n_block;
     }
     OMP_INIT_EX();
-#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
     for (int i = 0; i < n_block; ++i) {
       OMP_LOOP_EX_BEGIN();
       INDEX_T inner_start = start + num_inner * i;
@@ -97,6 +98,14 @@ class Threading {
     }
     OMP_THROW_EX();
     return n_block;
+  }
+
+  template <typename INDEX_T, typename F>
+  static inline int For(
+      INDEX_T start, INDEX_T end, INDEX_T min_block_size,
+      F&& inner_fun) {
+    return ForWithNumThreads<INDEX_T>(OMP_NUM_THREADS(), start, end, min_block_size,
+                                      std::forward<F>(inner_fun));
   }
 
   /*!
@@ -319,13 +328,14 @@ class ParallelPartitionRunner {
       // below would then read index -1: nothing goes left
       return 0;
     }
+    const int eff_threads = OMP_CLAMP_THREADS(num_threads_);
     int nblock = 1;
     INDEX_T inner_size = cnt;
     if constexpr (FORCE_SIZE) {
-      Threading::BlockInfoForceSize<INDEX_T>(num_threads_, cnt, min_block_size_,
+      Threading::BlockInfoForceSize<INDEX_T>(eff_threads, cnt, min_block_size_,
                                              &nblock, &inner_size);
     } else {
-      Threading::BlockInfo<INDEX_T>(num_threads_, cnt, min_block_size_, &nblock,
+      Threading::BlockInfo<INDEX_T>(eff_threads, cnt, min_block_size_, &nblock,
                                     &inner_size);
     }
 
@@ -349,7 +359,7 @@ class ParallelPartitionRunner {
     INDEX_T left_cnt = 0;
     std::atomic<bool> failed(false);
     OMP_INIT_EX();
-#pragma omp parallel num_threads(num_threads_)
+#pragma omp parallel num_threads(eff_threads)
     {
 #pragma omp for schedule(static, 1)
       for (int i = 0; i < nblock; ++i) {

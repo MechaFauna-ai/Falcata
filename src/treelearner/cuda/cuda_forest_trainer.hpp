@@ -83,7 +83,8 @@ class CUDAForestTrainer {
 
   /*! \brief Grow the jobs' trees, one thread per job (distinct slots), and hand them back in job order. The jobs are
    *  in tree order: the order sequential training grows them in. Rethrows the first error of a thread. */
-  void Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees);
+  void Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees,
+             const CUDASmallTreeBatchGrower::BreimanSpec& breiman = CUDASmallTreeBatchGrower::BreimanSpec{});
 
   /*! \brief Undo the last Train from job job_index on (the booster drops the trees it did not use): the booster
    *  learner's tree counters and feature sampler go back to what they were before that job's tree, so the next tree

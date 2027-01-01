@@ -504,6 +504,14 @@ inline int round_int_nonneg(float x) {
   return (int)(x + 0.5f);
 }
 
+inline int round_dd_nonneg(float2 x) {
+  if (x.x <= 0.0f && (x.x + x.y) <= 0.0f) return 0;
+  long hi_i = (long)x.x;
+  float rem = (x.x - (float)hi_i) + x.y;
+  long r = hi_i + (long)floor(rem + 0.5f);
+  return (r > 0L) ? (int)r : 0;
+}
+
 inline bool split_is_better(float2 ga, uint fa, uint ta, float2 gb, uint fb, uint tb) {
   if (ga.x != gb.x || ga.y != gb.y) {
     return dd_gt(ga, gb);
@@ -692,7 +700,10 @@ inline void eval_num_feature_for_leaf(
   const float2 inv_sh = float2(cfg.inv_scale_h_hi, cfg.inv_scale_h_lo);
   const float2 parent_h_raw = dd_mul(dd_from_i64(lst.sum_h_q), inv_sh);
   const float2 sum_hessians = dd_add(parent_h_raw, float2(2.0f * kEps, 0.0f));
-  const float cnt_factor = (float)lst.count / dd_val(sum_hessians);
+  const float2 cnt_factor_q_dd = (lst.sum_h_q > 0L)
+      ? dd_mul(dd_from_i64((long)lst.count), dd_inv(dd_from_i64(lst.sum_h_q)))
+      : float2(0.0f, 0.0f);
+  (void)tg_prefix_c;
   const float2 l2_dd = float2(cfg.lambda_l2, 0.0f);
   const float2 inv_parent_denom = dd_inv(dd_add(sum_hessians, l2_dd));
 
@@ -713,8 +724,6 @@ inline void eval_num_feature_for_leaf(
   const bool in_range = (tid < num_bin) && !(skip_def && tid == def_bin);
 
   int h_val = in_range ? hist_buf[hist_off + tid * P + 0u] : 0;
-  float h_f = dd_val(dd_mul(dd_from_i64((long)h_val), inv_sh));
-  int c_val = in_range ? round_int_nonneg(h_f * cnt_factor) : 0;
 
   {
     int p = simd_prefix_inclusive_sum(h_val);
@@ -726,17 +735,6 @@ inline void eval_num_feature_for_leaf(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     tg_prefix_h[tid] = p + tg_sg_sums[sg];
-  }
-  {
-    int p = simd_prefix_inclusive_sum(c_val);
-    if (lane == 31u) tg_sg_sums[sg] = p;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && lane < 8u) {
-      int s = tg_sg_sums[lane];
-      tg_sg_sums[lane] = simd_prefix_exclusive_sum(s);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    tg_prefix_c[tid] = p + tg_sg_sums[sg];
   }
   for (uint k = 0u; k < K; ++k) {
     int g_val = in_range ? hist_buf[hist_off + tid * P + (1u + k)] : 0;
@@ -762,12 +760,11 @@ inline void eval_num_feature_for_leaf(
 
   const uint b_start = num_bin - 1u - (is_nan_mode ? 1u : 0u);
   const int rev_tot_h = (b_start < num_bin) ? tg_prefix_h[b_start] : 0;
-  const int rev_tot_c = (b_start < num_bin) ? tg_prefix_c[b_start] : 0;
 
   // Pass 0: run_reverse (default_left = true)
   if (tid >= 1u && tid <= b_start && !(skip_def && tid == def_bin)) {
     const int rh_q = rev_tot_h - tg_prefix_h[tid - 1u];
-    const int rc = rev_tot_c - tg_prefix_c[tid - 1u];
+    const int rc = round_dd_nonneg(dd_mul(dd_from_i64((long)rh_q), cnt_factor_q_dd));
     const int lc = (int)lst.count - rc;
     const float2 sum_rh = dd_add(dd_mul(dd_from_i64((long)rh_q), inv_sh), float2(kEps, 0.0f));
     const float2 sum_lh = dd_sub(sum_hessians, sum_rh);
@@ -798,7 +795,7 @@ inline void eval_num_feature_for_leaf(
   // Pass 1: run_forward (default_left = false)
   if ((skip_def || is_nan_mode) && tid <= num_bin - 2u && !(skip_def && tid == def_bin)) {
     const int lh_q = tg_prefix_h[tid];
-    const int lc = tg_prefix_c[tid];
+    const int lc = round_dd_nonneg(dd_mul(dd_from_i64((long)lh_q), cnt_factor_q_dd));
     const int rc = (int)lst.count - lc;
     const float2 sum_lh = dd_add(dd_mul(dd_from_i64((long)lh_q), inv_sh), float2(kEps, 0.0f));
     const float2 sum_rh = dd_sub(sum_hessians, sum_lh);
@@ -1201,7 +1198,10 @@ kernel void vec_split_find_cat(
   const float2 inv_sh = float2(cfg.inv_scale_h_hi, cfg.inv_scale_h_lo);
   const float2 parent_h_raw = dd_mul(dd_from_i64(lst.sum_h_q), inv_sh);
   const float2 sum_hessians = dd_add(parent_h_raw, float2(2.0f * kEps, 0.0f));
-  const float cnt_factor = (float)lst.count / dd_val(sum_hessians);
+  const float2 cnt_factor_q_dd = (lst.sum_h_q > 0L)
+      ? dd_mul(dd_from_i64((long)lst.count), dd_inv(dd_from_i64(lst.sum_h_q)))
+      : float2(0.0f, 0.0f);
+  const float cnt_factor = (dd_val(parent_h_raw) > 0.0f) ? ((float)lst.count / dd_val(parent_h_raw)) : 0.0f;
   const float2 l2_dd = float2(cfg.lambda_l2, 0.0f);
   const float2 inv_parent_denom = dd_inv(dd_add(sum_hessians, l2_dd));
 
@@ -1618,15 +1618,13 @@ kernel void vec_split_find_cat(
       acc_lg_q[k] = 0;
       best_lg_q[k] = 0;
     }
-    int lc = 0;
     int last_accepted_lc = 0;
 
     for (uint j = 0u; j < num_cat_thr; ++j) {
       const uint b = (dir == 0u) ? tg_bins[j] : tg_bins[used_bin - 1u - j];
       const long h_q = (long)hist_buf[hist_off + b * P + 0u];
       acc_lh_q += h_q;
-      const float h_f = dd_val(dd_mul(dd_from_i64(h_q), inv_sh));
-      lc += round_int_nonneg(h_f * cnt_factor);
+      const int lc = round_dd_nonneg(dd_mul(dd_from_i64(acc_lh_q), cnt_factor_q_dd));
       for (uint k = 0u; k < K; ++k) {
         acc_lg_q[k] += (long)hist_buf[hist_off + b * P + (1u + k)];
       }
@@ -3776,6 +3774,9 @@ void MetalVectorTreeLearner::AddPredictionToScore(const Tree* tree, double* out_
 
 void MetalVectorTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunction* obj,
                                                    const double* train_score) const {
+  if (tree->is_linear()) {
+    CheckObjectiveFitsLinearTrees(obj);
+  }
   if (last_tree_used_cpu_fallback_) {
     SerialTreeLearner::RenewTreeOutputVector(tree, obj, train_score);
     return;

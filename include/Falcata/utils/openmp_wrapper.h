@@ -8,12 +8,12 @@
 
 #include <Falcata/export.h>
 
-// this can only be changed by FLC_SetMaxThreads()
-FALCATA_EXTERN_C int FLC_MAX_NUM_THREADS;
-
-// this is modified by OMP_SET_NUM_THREADS(), for example
-// by passing num_thread through params
-FALCATA_EXTERN_C int FLC_DEFAULT_NUM_THREADS;
+/*
+    Get/set the process-wide upper cap configured by FLC_SetMaxThreads().
+    Values <= 0 mean no cap is imposed by Falcata.
+*/
+FALCATA_EXTERN_C int OMP_GET_MAX_NUM_THREADS();
+FALCATA_EXTERN_C void OMP_SET_MAX_NUM_THREADS(int num_threads);
 
 #ifdef _OPENMP
 
@@ -28,11 +28,12 @@ FALCATA_EXTERN_C int FLC_DEFAULT_NUM_THREADS;
 #include <vector>
 
 /*
-    Get number of threads to use in OpenMP parallel regions.
+    Get number of threads to use in OpenMP parallel regions for the calling thread.
 
-    By default, this will return the result of omp_get_max_threads(),
-    which is OpenMP-implementation dependent but generally can be controlled
-    by environment variable OMP_NUM_THREADS.
+    Uses the calling thread's override set by OMP_SET_NUM_THREADS() if > 0;
+    otherwise, inside an active OpenMP parallel region returns the enclosing
+    team size (omp_get_num_threads()), and outside returns omp_get_max_threads().
+    In all cases the result is capped by FLC_SetMaxThreads() when set.
 
     ref:
       - https://www.openmp.org/spec-html/5.0/openmpsu112.html
@@ -41,11 +42,43 @@ FALCATA_EXTERN_C int FLC_DEFAULT_NUM_THREADS;
 FALCATA_EXTERN_C int OMP_NUM_THREADS();
 
 /*
-    Update the default number of threads that'll be used in OpenMP parallel
-    regions for Falcata routines where the number of threads aren't directly
-    supplied.
+    Update the calling thread's default number of threads used in OpenMP
+    parallel regions for Falcata routines where the thread count is not
+    directly supplied. Values <= 0 clear the calling thread's override.
 */
 FALCATA_EXTERN_C void OMP_SET_NUM_THREADS(int num_threads);
+
+/*
+    Return the calling thread's raw override set by OMP_SET_NUM_THREADS()
+    (-1 if no override is active on the calling thread).
+*/
+FALCATA_EXTERN_C int OMP_GET_DEFAULT_NUM_THREADS();
+
+/*
+    Push/pop a scoped thread-count override on the calling thread.
+    OMP_PUSH_SCOPED_NUM_THREADS resolves and pins the effective thread count
+    (including FLC_SetMaxThreads() and any post-fork 1-thread cap) once on entry
+    so concurrent cap updates cannot change buffer-sizing vs parallel-region
+    counts mid-call.
+    OMP_PUSH_SCOPED_PIN_CURRENT pins the current effective count only if no
+    pinned scope is already active on the calling thread.
+*/
+FALCATA_EXTERN_C void OMP_PUSH_SCOPED_NUM_THREADS(int num_threads, int* prev_default, int* prev_pinned);
+FALCATA_EXTERN_C void OMP_PUSH_SCOPED_PIN_CURRENT(int* prev_default, int* prev_pinned);
+FALCATA_EXTERN_C void OMP_POP_SCOPED_NUM_THREADS(int prev_default, int prev_pinned);
+
+/*
+    Clamp a positive thread count by FLC_SetMaxThreads() and enforce the
+    post-fork 1-thread cap on GNU libgomp. Also marks multi-threaded OpenMP
+    usage when the clamped count exceeds 1.
+*/
+FALCATA_EXTERN_C int OMP_CLAMP_THREADS(int num_threads);
+
+/*
+    Resolve a requested thread count (<= 0 falls back to OMP_NUM_THREADS()),
+    clamping by FLC_SetMaxThreads() and enforcing the post-fork 1-thread cap.
+*/
+FALCATA_EXTERN_C int OMP_RESOLVE_THREADS(int requested_threads);
 
 class ThreadExceptionHelper {
  public:
@@ -119,8 +152,20 @@ class ThreadExceptionHelper {
       simulate a single thread running.
       All #pragma omp should be ignored by the compiler **/
   inline void OMP_SET_NUM_THREADS(int) __GOMP_NOTHROW {}
+  inline int OMP_GET_DEFAULT_NUM_THREADS() __GOMP_NOTHROW { return -1; }
+  inline void OMP_PUSH_SCOPED_NUM_THREADS(int, int* prev_default, int* prev_pinned) __GOMP_NOTHROW {
+    if (prev_default != nullptr) *prev_default = -1;
+    if (prev_pinned != nullptr) *prev_pinned = -1;
+  }
+  inline void OMP_PUSH_SCOPED_PIN_CURRENT(int* prev_default, int* prev_pinned) __GOMP_NOTHROW {
+    if (prev_default != nullptr) *prev_default = -1;
+    if (prev_pinned != nullptr) *prev_pinned = -1;
+  }
+  inline void OMP_POP_SCOPED_NUM_THREADS(int, int) __GOMP_NOTHROW {}
   inline int omp_get_thread_num() __GOMP_NOTHROW {return 0;}
   inline int OMP_NUM_THREADS() __GOMP_NOTHROW { return 1; }
+  inline int OMP_CLAMP_THREADS(int) __GOMP_NOTHROW { return 1; }
+  inline int OMP_RESOLVE_THREADS(int) __GOMP_NOTHROW { return 1; }
 #ifdef __cplusplus
 }  // extern "C"
 #endif
@@ -131,5 +176,54 @@ class ThreadExceptionHelper {
 #define OMP_THROW_EX()
 
 #endif
+
+#ifdef __cplusplus
+namespace Falcata {
+
+/*!
+ * \brief RAII guard that sets and pins the calling thread's effective OpenMP
+ *        thread count for the current scope (snapshotting FLC_SetMaxThreads()
+ *        once on entry) and restores the previous thread-local state on exit.
+ */
+class ScopedOmpNumThreads {
+ public:
+  explicit ScopedOmpNumThreads(int num_threads) {
+    OMP_PUSH_SCOPED_NUM_THREADS(num_threads, &prev_default_, &prev_pinned_);
+  }
+  ~ScopedOmpNumThreads() {
+    OMP_POP_SCOPED_NUM_THREADS(prev_default_, prev_pinned_);
+  }
+  ScopedOmpNumThreads(const ScopedOmpNumThreads&) = delete;
+  ScopedOmpNumThreads& operator=(const ScopedOmpNumThreads&) = delete;
+
+ private:
+  int prev_default_ = -1;
+  int prev_pinned_ = -1;
+};
+
+/*!
+ * \brief RAII guard that pins the calling thread's current effective OpenMP
+ *        thread count if not already pinned by an enclosing scope, preventing
+ *        concurrent FLC_SetMaxThreads() changes from desynchronizing buffer
+ *        allocations and parallel regions within an internal routine.
+ */
+class ScopedOmpPinCurrent {
+ public:
+  ScopedOmpPinCurrent() {
+    OMP_PUSH_SCOPED_PIN_CURRENT(&prev_default_, &prev_pinned_);
+  }
+  ~ScopedOmpPinCurrent() {
+    OMP_POP_SCOPED_NUM_THREADS(prev_default_, prev_pinned_);
+  }
+  ScopedOmpPinCurrent(const ScopedOmpPinCurrent&) = delete;
+  ScopedOmpPinCurrent& operator=(const ScopedOmpPinCurrent&) = delete;
+
+ private:
+  int prev_default_ = -1;
+  int prev_pinned_ = -1;
+};
+
+}  // namespace Falcata
+#endif  // __cplusplus
 
 #endif  // FALCATA_INCLUDE_FALCATA_UTILS_OPENMP_WRAPPER_H_

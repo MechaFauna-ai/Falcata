@@ -560,6 +560,8 @@ class NCCLGBDTComponent: public NCCLInfo {
       has_row_mult_ = false;
       row_mult_has_gt1_ = false;
       row_mult_first_active_ = 0;
+      base_row_mult_first_active_ = 0;
+      base_row_mult_active_ = 0;
       global_active_rows_ = -1;
       global_binary_imbalanced_ = -1;
       host_row_mult_.clear();
@@ -594,6 +596,8 @@ class NCCLGBDTComponent: public NCCLInfo {
         ++active;
       }
     }
+    base_row_mult_first_active_ = row_mult_first_active_;
+    base_row_mult_active_ = active;
     cuda_row_mult_.Resize(static_cast<size_t>(num_data_in_gpu_));
     if (num_data_in_gpu_ > 0) {
       CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_.RawData(), local_row_mult,
@@ -660,13 +664,20 @@ class NCCLGBDTComponent: public NCCLInfo {
   }
 
   const Dataset* dataset() const { return dataset_.get(); }
+  const Dataset* base_dataset() const {
+    return (view_swapped_ && active_view_idx_ < view_datasets_.size() &&
+            view_datasets_[active_view_idx_] != nullptr)
+               ? view_datasets_[active_view_idx_].get()
+               : dataset_.get();
+  }
   bool hessian_modified_in_place() const { return hessian_modified_in_place_; }
 
-  void ApplyRowMultToGradients() {
+  // current_bag: see GBDT::ApplyRowMultToGradients
+  void ApplyRowMultToGradients(bool current_bag = true) {
     if (!has_row_mult_) {
       return;
     }
-    if (local_bag_cnt_ <= 0) {
+    if ((current_bag ? local_bag_cnt_ : base_row_mult_active_) <= 0) {
       // Zero excluded rank's gradients/hessians so cross-rank quantization max(|g|)/max(|h|)
       // AllReduce is unaffected by excluded rows on an empty shard.
       const size_t total = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_output_per_iteration_);
@@ -677,10 +688,11 @@ class NCCLGBDTComponent: public NCCLInfo {
       return;
     }
     const uint8_t* mult_ptr =
-        (cuda_row_mult_eff_.Size() == static_cast<size_t>(num_data_in_gpu_))
+        (current_bag && cuda_row_mult_eff_.Size() == static_cast<size_t>(num_data_in_gpu_))
             ? cuda_row_mult_eff_.RawDataReadOnly()
             : cuda_row_mult_.RawDataReadOnly();
-    CUDAApplyRowMultToGradHess(mult_ptr, num_data_in_gpu_, row_mult_first_active_,
+    CUDAApplyRowMultToGradHess(mult_ptr, num_data_in_gpu_,
+                               current_bag ? row_mult_first_active_ : base_row_mult_first_active_,
                                num_output_per_iteration_, gradients_->RawData(), hessians_->RawData(),
                                &cuda_row_mult_fill_scratch_);
   }
@@ -688,6 +700,14 @@ class NCCLGBDTComponent: public NCCLInfo {
   bool has_row_mult() const { return has_row_mult_; }
   bool row_mult_has_gt1() const { return row_mult_has_gt1_; }
   const uint8_t* cuda_row_mult() const { return cuda_row_mult_.RawDataReadOnly(); }
+  const uint8_t* cuda_effective_row_mult() const {
+    if (!has_row_mult_) {
+      return nullptr;
+    }
+    return (cuda_row_mult_eff_.Size() == static_cast<size_t>(num_data_in_gpu_))
+               ? cuda_row_mult_eff_.RawDataReadOnly()
+               : cuda_row_mult_.RawDataReadOnly();
+  }
 
   static void RestoreOriginalColumnViewForDataset(const Dataset* ds) {
     if (ds != nullptr && ds->has_cuda_column_data()) {
@@ -925,6 +945,18 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
   }
 
+  /*! \brief The gradient buffers get new values: caches found by their address are stale */
+  void InvalidateGradientCaches() {
+    if (tree_learner_ != nullptr) {
+      tree_learner_->InvalidateGradientCaches();
+    }
+    for (auto& view_learner : view_tree_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->InvalidateGradientCaches();
+      }
+    }
+  }
+
   void ResetIsConstantHessian(const bool is_constant_hessian) {
     is_constant_hessian_ = is_constant_hessian;
     if (tree_learner_ != nullptr) {
@@ -998,6 +1030,8 @@ class NCCLGBDTComponent: public NCCLInfo {
   bool row_mult_has_gt1_ = false;
   bool hessian_modified_in_place_ = false;
   data_size_t row_mult_first_active_ = 0;
+  data_size_t base_row_mult_first_active_ = 0;
+  data_size_t base_row_mult_active_ = 0;
   int num_output_per_iteration_ = 1;
   /*! \brief Metadata of the whole training data, of which this shard holds some rows */
   const Metadata* global_metadata_ = nullptr;

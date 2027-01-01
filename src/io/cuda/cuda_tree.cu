@@ -2031,6 +2031,57 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
   }
 }
 
+namespace {
+
+__global__ void BlendRenewedLeafOutputsKernel(double* __restrict__ new_leaf_value,
+                                              const double* __restrict__ old_leaf_value,
+                                              int num_leaves,
+                                              double decay,
+                                              double shrink) {
+  const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (idx < num_leaves) {
+    new_leaf_value[idx] = decay * old_leaf_value[idx] + (1.0 - decay) * (new_leaf_value[idx] * shrink);
+  }
+}
+
+}  // namespace
+
+void CUDATree::ZeroLeafOutputsOnDevice() {
+  if (num_leaves_ <= 0) {
+    return;
+  }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+      cuda_leaf_value_.RawData(), 0, static_cast<size_t>(num_leaves_) * sizeof(double), cuda_stream_));
+}
+
+void CUDATree::BlendRenewedLeafOutputsOnDevice(const Tree* old_tree, double decay, double shrink) {
+  if (num_leaves_ <= 0) {
+    return;
+  }
+  const size_t nl = static_cast<size_t>(num_leaves_);
+  const double* old_device_ptr = nullptr;
+  CUDAVector<double> tmp_old_leaf;
+  if (old_tree != nullptr && old_tree->is_cuda_tree()) {
+    old_device_ptr = static_cast<const CUDATree*>(old_tree)->cuda_leaf_value();
+  } else if (old_tree != nullptr) {
+    std::vector<double> old_host(nl, 0.0);
+    for (int l = 0; l < num_leaves_; ++l) {
+      old_host[static_cast<size_t>(l)] = old_tree->LeafOutput(l);
+    }
+    tmp_old_leaf.Resize(nl);
+    CopyFromHostToCUDADeviceAsync<double>(tmp_old_leaf.RawData(), old_host.data(), nl, cuda_stream_, __FILE__, __LINE__);
+    old_device_ptr = tmp_old_leaf.RawDataReadOnly();
+  }
+  if (old_device_ptr != nullptr) {
+    constexpr int kBlock = 256;
+    const int blocks = (num_leaves_ + kBlock - 1) / kBlock;
+    BlendRenewedLeafOutputsKernel<<<blocks, kBlock, 0, cuda_stream_>>>(
+        cuda_leaf_value_.RawData(), old_device_ptr, num_leaves_, decay, shrink);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
+  SyncLeafOutputFromCUDAToHost();
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

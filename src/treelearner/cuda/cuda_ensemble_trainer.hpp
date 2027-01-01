@@ -133,6 +133,13 @@ struct EnsembleTrainResult {
   std::vector<double> oof_predictions;            // length num_data when CV + return_oof
   std::vector<double> member_train_priors;        // length K (effective positive rate for binary/focal; 0 otherwise)
   int global_best_iteration = 0;                  // 1-based when kMeanAcrossFolds
+  /*! \brief Binary fixed-point members without a split, to be trained once without the safety term */
+  std::vector<int> splitless_retry_members;
+  std::vector<bool> member_has_split;             // length K, of the returned models
+  /*! \brief Members without a split that the caller is to be warned about */
+  int splitless_warned = 0;
+  /*! \brief Where the time limit of this call ended (meaningful only with one) */
+  std::chrono::steady_clock::time_point deadline;
   EnsembleRunStats stats;
 };
 
@@ -177,7 +184,8 @@ class CUDAEnsembleTrainer {
                       const uint8_t* base_exempt_fold = nullptr,
                       bool is_multigpu_shard = false,
                       int force_constant_hessian = -1,
-                      bool is_shared_gpu_shard = false);
+                      bool is_shared_gpu_shard = false,
+                      bool quant_ridge_off = false);
   ~CUDAEnsembleTrainer();
 
   /*! \brief True only when a categorical feature exceeds the 256-bin SMEM split-finder limit
@@ -396,6 +404,10 @@ class MultiGPUValidMeanBarrier {
   static std::vector<int> ResolveGPUList(int num_gpu, const std::string& gpu_device_id_list,
                                          int default_gpu_id, int device_count_override = -1);
 
+  /*! \brief Refuses a member that names another card than `dev`, which holds the data of an ensemble on one card.
+   *  `members` is in training order. */
+  static void ValidateSingleGPUMemberDevices(const std::vector<EnsembleMemberSpec>& members, int dev);
+
   /*! \brief LPT cost-balanced assignment of K members across G GPU shards. */
   static std::vector<std::vector<int>> PlanMultiGPUShards(const std::vector<EnsembleMemberSpec>& members,
                                                           const std::string& base_params,
@@ -521,10 +533,22 @@ class MultiGPUValidMeanBarrier {
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;
-    /*! \brief trees_per_gradient > 1: the gradients of the member's current batch and that batch's index (-1: none) */
+    /*! \brief trees_per_gradient > 1: the gradients of the member's current batch and the rounds it still serves */
     CUDAVector<score_t> batch_grads;
     CUDAVector<score_t> batch_hess;
-    int gradient_batch = -1;
+    int gradient_batch_left = 0;
+    /*! \brief Counts the coming round against the batch and tells whether the member's gradients are still valid.
+     *  As in GBDT, a round in which none of its `trees_per_round` trees split (an empty bag too) ends the batch. */
+    bool ReuseBatchGradients(const int trees_per_round) {
+      bool reuse = false;
+      if (gradient_batch_left > 0) {
+        for (size_t t = trees.size() - static_cast<size_t>(trees_per_round); t < trees.size(); ++t) {
+          reuse = reuse || trees[t]->num_leaves() > 1;
+        }
+      }
+      gradient_batch_left = (reuse ? gradient_batch_left : config.trees_per_gradient) - 1;
+      return reuse;
+    }
     CUDAVector<data_size_t> dyn_bag_indices;
     data_size_t dyn_bag_cnt = 0;
     data_size_t dyn_first_active_row = 0;
@@ -544,6 +568,7 @@ class MultiGPUValidMeanBarrier {
     std::vector<double> dart_tree_weight;
     std::vector<double> dart_cum_scale;
     std::vector<double> best_dart_cum_scale;
+    double dart_tree0_bias = 0.0;
     double dart_sum_weight = 0.0;
     std::vector<int> dart_drop_index;
     double dart_shrinkage_rate = 0.1;
@@ -579,6 +604,8 @@ class MultiGPUValidMeanBarrier {
   int num_class_ = 1;
   bool is_constant_hessian_ = false;
   bool shared_feature_sampling_ = false;
+  /*! \brief grow every member without the safety term of fixed-point quantized training */
+  const bool quant_ridge_off_;
   bool has_fold_masks_ = false;
   bool has_base_row_mult_ = false;
   bool has_base_exempt_fold_ = false;

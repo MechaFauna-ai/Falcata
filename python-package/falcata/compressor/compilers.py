@@ -244,11 +244,14 @@ class CompiledTensorModel(CompressedModel):
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
-        raw_bytes = state.pop("_native_tensor_bytes", None)
-        batch_size = max(1, int(state.get("_batch_size", 4096)))
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected dict state for {type(self).__name__}, got {type(state).__name__}")
+        state_copy = dict(state)
+        raw_bytes = state_copy.pop("_native_tensor_bytes", None)
+        batch_size = max(1, int(state_copy.get("_batch_size", 4096)))
         if raw_bytes is None:
             # Backward-compatible load of legacy pre-v1.5 NumPy-backed CompiledTensorModel pickles.
-            raw_bytes = _serialize_legacy_tensor_blocks(state)
+            raw_bytes = _serialize_legacy_tensor_blocks(state_copy)
             for legacy_key in (
                 "_blocks",
                 "_num_features",
@@ -257,10 +260,15 @@ class CompiledTensorModel(CompressedModel):
                 "_output_transform_kind",
                 "_output_transform_param",
             ):
-                state.pop(legacy_key, None)
-        self.__dict__.update(state)
+                state_copy.pop(legacy_key, None)
+        elif not isinstance(raw_bytes, (bytes, bytearray)):
+            raise TypeError(
+                f"Expected bytes _native_tensor_bytes for {type(self).__name__}, got {type(raw_bytes).__name__}"
+            )
+        owner = self._deserialize_native(bytes(raw_bytes), batch_size)
+        self.__dict__.update(state_copy)
         self._batch_size = batch_size
-        self._owner = self._deserialize_native(raw_bytes, batch_size)
+        self._owner = owner
 
     def predict(
         self,

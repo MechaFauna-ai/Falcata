@@ -4462,7 +4462,7 @@ def test_linear_trees(tmp_path, rng_fixed_seed):
     est2 = est.refit(x, label=y)
     p1 = est.predict(x)
     p2 = est2.predict(x)
-    assert np.mean(np.abs(p1 - p2)) < 2
+    assert np.mean(np.abs(p1 - p2)) < 0.1
 
     # test refit with save and load
     temp_model = str(tmp_path / "temp_model.txt")
@@ -4471,11 +4471,11 @@ def test_linear_trees(tmp_path, rng_fixed_seed):
     est2 = est2.refit(x, label=y)
     p1 = est.predict(x)
     p2 = est2.predict(x)
-    assert np.mean(np.abs(p1 - p2)) < 2
+    assert np.mean(np.abs(p1 - p2)) < 0.1
     # test refit: different results training on different data
     est3 = est.refit(x[:100, :], label=y[:100])
     p3 = est3.predict(x)
-    assert np.mean(np.abs(p2 - p1)) > np.abs(np.max(p3 - p1))
+    assert np.mean(np.abs(p3 - p1)) > 10 * np.mean(np.abs(p2 - p1))
     # test when num_leaves - 1 < num_features and when num_leaves - 1 > num_features
     X_train, _, y_train, _ = train_test_split(*load_breast_cancer(return_X_y=True), test_size=0.1, random_state=2)
     params = {"linear_tree": True, "verbose": -1, "metric": "mse", "seed": 0}
@@ -4556,6 +4556,123 @@ def test_trees_to_dataframe_linear_single_leaf(boost_from_average):
     assert df["split_feature"].isna().all()
     np.testing.assert_array_equal(df["node_index"], [f"{i}-L0" for i in range(bst.num_trees())])
     assert df["weight"].isna().all()
+
+
+@pytest.mark.parametrize(
+    "objective",
+    ["regression_l1", "mae", "quantile", "mape", "mean_absolute_percentage_error", "multi_quantile"],
+)
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+def test_linear_tree_refuses_leaf_renewing_objectives(objective, device_type):
+    # the refusal comes before anything is built on the device, so a build without CUDA gives it too
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": objective, "linear_tree": True, "device_type": device_type, "verbose": -1}
+    if objective == "multi_quantile":
+        params["quantile_alpha"] = [0.2, 0.8]
+    match = "objective when fitting linear trees"
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=1)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.cv(params, lgb.Dataset(X, label=y), num_boost_round=1, nfold=2, stratified=False)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        lgb.FalcataRegressor(n_estimators=1, **params).fit(X, y)
+
+
+def test_linear_tree_refuses_reset_to_leaf_renewing_objective():
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": "regression", "linear_tree": True, "verbose": -1}
+    bst = lgb.Booster(params, lgb.Dataset(X, label=y, params=params))
+    bst.update()
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        bst.reset_parameter({"objective": "quantile"})
+    bst.update()
+    assert bst.num_trees() == 2
+
+
+def test_linear_tree_refuses_quantile_in_ensemble_members():
+    X, y = make_synthetic_regression(n_samples=200)
+    ensemble = lgb.DiverseEnsemble(
+        task="regression",
+        preset="fast",
+        nfold=2,
+        include_linear_trees=True,
+        num_boost_round=2,
+        base_params={"objective": "quantile", "num_threads": 2},
+        device_type="cpu",
+    )
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        ensemble.fit(X, y)
+
+
+def test_linear_tree_refuses_leaf_renewing_objective_passed_as_a_prediction_task():
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"task": "predict", "objective": "quantile", "linear_tree": True, "verbose": -1}
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot use quantile objective when fitting linear trees"):
+        lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=1)
+
+
+def test_linear_tree_refuses_refit_of_linear_trees_with_leaf_renewing_objective():
+    X, y = make_synthetic_regression(n_samples=200)
+    linear = lgb.train({"objective": "regression", "linear_tree": True, "verbose": -1}, lgb.Dataset(X, label=y), 2)
+    # continued training may add constant trees of a renewing objective, but the linear ones cannot be refitted to it
+    continued = lgb.train(
+        {"objective": "quantile", "verbose": -1},
+        lgb.Dataset(X, label=y),
+        num_boost_round=2,
+        init_model=linear,
+        keep_training_booster=True,
+    )
+    model = continued.model_to_string()
+    match = "Cannot use quantile objective when fitting linear trees"
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit(X, y)
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit_many(X, [y, y + 1])
+    with pytest.raises(lgb.basic.FalcataError, match=match):
+        continued.refit(X, y, dataset_params={"linear_tree": False})
+    leaves = np.ascontiguousarray(continued.predict(X, pred_leaf=True), dtype=np.int32)
+    with pytest.raises(lgb.basic.FalcataError, match=match):  # the C call that refits in place
+        lgb.basic._safe_call(
+            lgb.basic._LIB.FLC_BoosterRefit(
+                continued._handle,
+                leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_int32(leaves.shape[0]),
+                ctypes.c_int32(leaves.shape[1]),
+            )
+        )
+    assert continued.model_to_string() == model
+
+
+@pytest.mark.parametrize("objective", ["regression_l1", "quantile"])
+def test_linear_tree_refused_objective_reset_leaves_training_unchanged(objective):
+    X, y = make_synthetic_regression(n_samples=240, n_features=4)
+    params = {
+        "objective": "regression",
+        "linear_tree": True,
+        "deterministic": True,
+        "num_threads": 1,
+        "feature_fraction": 0.75,
+        "trees_per_gradient": 4,  # a rejected reset must not drop the gradients the next trees share
+        "verbose": -1,
+    }
+    boosters = [lgb.Booster(params, lgb.Dataset(X, label=y, params=params)) for _ in range(2)]
+    for booster in boosters:
+        booster.update()
+    with pytest.raises(lgb.basic.FalcataError, match=f"Cannot use {objective} objective when fitting linear trees"):
+        boosters[0].reset_parameter({"task": "predict", "objective": objective})
+    for booster in boosters:
+        booster.update()
+    np.testing.assert_array_equal(boosters[0].predict(X), boosters[1].predict(X))
+
+
+@pytest.mark.parametrize("objective", ["huber", "fair", "custom"])
+def test_linear_tree_keeps_objectives_without_leaf_renewal(objective):
+    X, y = make_synthetic_regression(n_samples=200)
+    params = {"objective": objective, "linear_tree": True, "verbose": -1}
+    if objective == "custom":
+        params["objective"] = lambda preds, data: (preds - data.get_label(), np.ones_like(preds))
+    bst = lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=2)
+    assert bst.num_trees() == 2
 
 
 def test_linear_raises_informative_errors_on_unsupported_params():

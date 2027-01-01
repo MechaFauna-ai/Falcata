@@ -1224,11 +1224,8 @@ static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32
 
 static inline int ResolvePredictThreads(int config_num_threads) {
 #ifdef _OPENMP
-  int n = (config_num_threads > 0) ? config_num_threads : omp_get_max_threads();
-  if (FLC_MAX_NUM_THREADS > 0 && n > FLC_MAX_NUM_THREADS) {
-    n = FLC_MAX_NUM_THREADS;
-  }
-  return n > 0 ? n : 1;
+  const int requested = (config_num_threads > 0) ? config_num_threads : omp_get_max_threads();
+  return OMP_CLAMP_THREADS(requested);
 #else
   (void)config_num_threads;
   return 1;
@@ -6451,7 +6448,7 @@ int FLC_BoosterPredictForFile(BoosterHandle handle,
   auto param = Config::Str2Map(parameter);
   Config config;
   config.SetForPrediction(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->Predict(start_iteration, num_iteration, predict_type, data_filename, data_has_header,
                        config, result_filename);
@@ -6475,7 +6472,7 @@ int FLC_BoosterPredictForFileToArray(BoosterHandle handle,
   auto param = Config::Str2Map(parameter);
   Config config;
   config.SetForPrediction(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   std::vector<double> result;
   int64_t num_row = 0;
@@ -6548,7 +6545,7 @@ int FLC_BoosterPredictForCSR(BoosterHandle handle,
   Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictForCSR");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictCSR(start_iteration, num_iteration, predict_type, nrow, static_cast<int32_t>(num_col),
                           indptr, indptr_type, indices, data, data_type, config, out_result, out_len);
@@ -6578,7 +6575,7 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
   auto param = Config::Str2Map(parameter);
   Config config;
   config.SetForPrediction(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   if (matrix_type == C_API_MATRIX_TYPE_CSR) {
     if (num_col_or_row <= 0) {
       Log::Fatal("The number of columns should be greater than zero.");
@@ -6676,7 +6673,7 @@ int FLC_BoosterPredictForCSRSingleRow(BoosterHandle handle,
   Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, 2, nelem, "FLC_BoosterPredictForCSRSingleRow");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictCSRSingleRow(start_iteration, num_iteration, predict_type, indptr, indptr_type, indices,
                                    data, data_type, static_cast<int32_t>(num_col), config, out_result, out_len);
@@ -6711,7 +6708,7 @@ int FLC_BoosterPredictForCSRSingleRowFastInit(BoosterHandle handle,
                                         static_cast<int32_t>(num_col), parameter, 1,
                                         Falcata::FastConfigKind::kCSR);
 
-  OMP_SET_NUM_THREADS(single_row_predictor->config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(single_row_predictor->config.num_threads);
 
   *out_fastConfig = single_row_predictor.release();
   API_END();
@@ -6769,7 +6766,7 @@ int FLC_BoosterPredictForCSRFastInit(BoosterHandle handle,
                                           static_cast<int32_t>(num_col), parameter, 1,
                                           Falcata::FastConfigKind::kCSR);
 
-  OMP_SET_NUM_THREADS(fast_predictor->config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(fast_predictor->config.num_threads);
 
   if (out_num_pred_one_row != nullptr) {
     *out_num_pred_one_row = fast_predictor->num_pred_in_one_row();
@@ -6817,7 +6814,7 @@ int FLC_BoosterPredictForCSC(BoosterHandle handle,
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
   Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_BoosterPredictForCSC");
   int ncol = static_cast<int>(ncol_ptr - 1);
@@ -6843,7 +6840,7 @@ int FLC_BoosterPredictForMat(BoosterHandle handle,
   API_BEGIN();
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictDenseMat(start_iteration, num_iteration, predict_type, data, data_type,
                                nrow, ncol, is_row_major, config, out_result, out_len);
@@ -6888,7 +6885,7 @@ int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
   API_BEGIN();
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictVirtualEnsembleMat(
       data, data_type, nrow, ncol, is_row_major,
@@ -6923,7 +6920,7 @@ int FLC_BoosterPredictVirtualEnsembleForMatEx(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictVirtualEnsembleMat(
       data, data_type, nrow, ncol, is_row_major,
@@ -6955,7 +6952,7 @@ int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictPGBMMat(
       data, data_type, nrow, ncol, is_row_major,
@@ -6991,7 +6988,7 @@ int FLC_BoosterPredictPGBMForMatEx(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictPGBMMat(
       data, data_type, nrow, ncol, is_row_major,
@@ -7187,7 +7184,7 @@ int FLC_BoosterPartialDependence(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PartialDependenceMat(target_features, num_target_features, grid_values, num_grid_points,
                                     data, data_type, nrow, ncol, is_row_major, sample_weight, method,
@@ -7219,7 +7216,7 @@ int FLC_BoosterCalibratePGBM(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->CalibratePGBM(
       data, data_type, nrow, ncol, is_row_major, label, weight,
@@ -7256,7 +7253,7 @@ int FLC_BoosterCalibratePGBMEx(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->CalibratePGBM(
       data, data_type, nrow, ncol, is_row_major, label, weight,
@@ -7479,7 +7476,7 @@ int FLC_BoosterPredictOrdinalMeanForMatCUDA(BoosterHandle handle,
     parsed->SetForPrediction(Config::Str2Map(parameter));
   }
   const Config& config = parsed != nullptr ? *parsed : default_config;
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictRequest request;
   request.data = data;
@@ -7562,7 +7559,7 @@ int FLC_BoosterPredictOrdinalMeanForCSRCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDACSRPredictRequest request;
   request.indptr = indptr;
@@ -7642,7 +7639,7 @@ int FLC_BoosterPredictOrdinalMeanForCSCCUDA(BoosterHandle handle,
                            "FLC_BoosterPredictOrdinalMeanForCSCCUDA");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictStats stats;
   ref_booster->PredictCSCCUDA(start_iteration, num_iteration, C_API_PREDICT_NORMAL, num_row, ncol,
@@ -7759,7 +7756,7 @@ int FLC_BoosterPredictForMatCUDA(BoosterHandle handle,
     parsed->SetForPrediction(Config::Str2Map(parameter));
   }
   const Config& config = parsed != nullptr ? *parsed : default_config;
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictRequest request;
   request.data = data;
@@ -7841,7 +7838,7 @@ int FLC_BoosterPredictContribToInputForMatCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictRequest request;
   request.data = data;
@@ -7920,7 +7917,7 @@ int FLC_BoosterPredictForCSRCUDA(BoosterHandle handle,
   const int64_t nrow = nindptr - 1;
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDACSRPredictRequest request;
   request.indptr = indptr;
@@ -8002,7 +7999,7 @@ int FLC_BoosterPredictContribToInputForCSRCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDACSRPredictRequest request;
   request.indptr = indptr;
@@ -8075,7 +8072,7 @@ int FLC_BoosterPredictForCSCCUDA(BoosterHandle handle,
   CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem, "FLC_BoosterPredictForCSCCUDA");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictStats stats;
   ref_booster->PredictCSCCUDA(start_iteration, num_iteration, predict_type, num_row, ncol,
@@ -8144,7 +8141,7 @@ int FLC_BoosterPredictContribToInputForCSCCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictStats stats;
   ref_booster->PredictCSCCUDA(start_iteration, num_iteration, C_API_PREDICT_CONTRIB, num_row, ncol,
@@ -8231,7 +8228,7 @@ int FLC_BoosterPredictSparseOutputCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictStats stats;
   ref_booster->PredictSparseOutputCUDA(start_iteration, num_iteration, predict_type, matrix_type, nrow, ncol,
@@ -8299,7 +8296,7 @@ int FLC_BoostersPredictForMatCUDA(int num_jobs,
     parsed->SetForPrediction(Config::Str2Map(parameter));
   }
   const Config& config = parsed != nullptr ? *parsed : defaults;
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   // each distinct booster is locked once, in address order (two batches never wait on each other's locks)
   std::vector<const Booster*> boosters;
   for (int i = 0; i < num_jobs; ++i) {
@@ -8528,7 +8525,7 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
     config = Config::ForPrediction(nullptr);
   }
   config.deterministic = config.deterministic || (deterministic != 0);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 
   // Lock each distinct booster once in deterministic pointer order (deadlock-free across concurrent batches).
   std::vector<const Booster*> boosters;
@@ -8569,11 +8566,8 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
           nrow[i], ncol[i], is_row_major[i], config, out_result[i], &out_len[i]);
     }
   } else {
-    struct OmpRestoreGuard {
-      int prev;
-      ~OmpRestoreGuard() { OMP_SET_NUM_THREADS(prev); }
-    } omp_guard{orig_omp};
-    OMP_SET_NUM_THREADS(std::max(1, eff_omp / num_workers));
+    const int worker_omp = std::max(1, eff_omp / num_workers);
+    const Falcata::ScopedOmpNumThreads worker_omp_guard(worker_omp);
 
     std::atomic<int> next_job{0};
     std::mutex err_mtx;
@@ -8589,7 +8583,8 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
       }
     } join_guard{&workers};
     for (int w = 0; w < num_workers; ++w) {
-      workers.emplace_back([&]() {
+      workers.emplace_back([&, worker_omp]() {
+        OMP_SET_NUM_THREADS(worker_omp);
         while (true) {
           const int i = next_job.fetch_add(1, std::memory_order_relaxed);
           if (i >= num_jobs) break;
@@ -8770,7 +8765,7 @@ int BoosterPredictEnsembleAggCUDAImpl(const char* api_name,
     parsed->SetForPrediction(Config::Str2Map(parameter));
   }
   const Config& config = parsed != nullptr ? *parsed : default_config;
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 
   int device_id = config.gpu_device_id;
   if (data_on_device != 0 && data != nullptr) {
@@ -9000,7 +8995,7 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
     config = Config::ForPrediction(nullptr);
   }
   config.deterministic = config.deterministic || (deterministic != 0);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 
   // Zero-scratch direct path when returning unmodified raw member margins.
   if (agg_mode == Falcata::kEnsembleAggMembers &&
@@ -9171,7 +9166,7 @@ int FLC_BoosterPredictForMatMetal(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictMetal(start_iteration, num_iteration, predict_type, data, data_type,
                             nrow, ncol, is_row_major, config, out_result, out_len);
@@ -9214,7 +9209,7 @@ int FLC_BoosterPredictLeafForMatMetal(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictLeafMetal(start_iteration, num_iteration, data, data_type, nrow, ncol,
                                 is_row_major, config, out_result, out_len);
@@ -9270,7 +9265,7 @@ int FLC_BoosterPredictForCSRMetal(BoosterHandle handle,
   Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem, "FLC_BoosterPredictForCSRMetal");
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictCSRMetal(start_iteration, num_iteration, predict_type, nrow, static_cast<int32_t>(num_col),
                                indptr, indptr_type, indices, data, data_type, config, out_result, out_len);
@@ -9318,7 +9313,7 @@ int FLC_BoosterPredictForCSCMetal(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
   Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem, "FLC_BoosterPredictForCSCMetal");
   const int ncol = CheckedRowCount(ncol_ptr - 1, "FLC_BoosterPredictForCSCMetal");
@@ -9376,7 +9371,7 @@ int FLC_BoosterPredictForMTLBuffer(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictMTLBuffer(start_iteration, num_iteration, predict_type, in_mtl_buffer,
                                 in_byte_offset, data_type, nrow, ncol, is_row_major, config,
@@ -9611,7 +9606,7 @@ int FLC_BoosterPredictForMatAutoEx(BoosterHandle handle,
       metal_cfg = Config::ForPrediction(nullptr);
     }
     metal_cfg.deterministic = metal_cfg.deterministic || (deterministic != 0);
-    OMP_SET_NUM_THREADS(metal_cfg.num_threads);
+    const Falcata::ScopedOmpNumThreads omp_guard(metal_cfg.num_threads);
     Falcata::MetalPredictStats stats;
     reinterpret_cast<Booster*>(handle)->PredictMetal(
         start_iteration, num_iteration, predict_type, data, data_type,
@@ -9697,7 +9692,7 @@ int FLC_BoosterPredictForMatSingleRow(BoosterHandle handle,
   API_BEGIN();
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictSingleRowDense(start_iteration, num_iteration, predict_type, data, data_type,
                                      ncol, is_row_major, config, out_result, out_len);
@@ -9719,7 +9714,7 @@ int FLC_BoosterPredictForMatSingleRowFastInit(BoosterHandle handle,
   std::unique_ptr<SingleRowPredictor> single_row_predictor =
     ref_booster->InitSingleRowPredictor(predict_type, start_iteration, num_iteration, data_type, ncol, parameter);
 
-  OMP_SET_NUM_THREADS(single_row_predictor->config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(single_row_predictor->config.num_threads);
 
   *out_fastConfig = single_row_predictor.release();
   API_END();
@@ -9762,7 +9757,7 @@ int FLC_BoosterPredictForMatFastInit(BoosterHandle handle,
       ref_booster->InitSingleRowPredictor(predict_type, start_iteration, num_iteration,
                                           data_type, ncol, parameter, is_row_major);
 
-  OMP_SET_NUM_THREADS(fast_predictor->config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(fast_predictor->config.num_threads);
 
   if (out_num_pred_one_row != nullptr) {
     *out_num_pred_one_row = fast_predictor->num_pred_in_one_row();
@@ -9800,7 +9795,7 @@ int FLC_BoosterPredictForMats(BoosterHandle handle,
   API_BEGIN();
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->PredictDenseRows(start_iteration, num_iteration, predict_type, data, data_type,
                                 nrow, ncol, config, out_result, out_len);
@@ -9824,7 +9819,7 @@ void FLC_BoosterPredictForArrowChunkedArray(BoosterHandle handle,
     parsed_config->SetForPrediction(Config::Str2Map(parameter));
   }
   const Config& config = parsed_config != nullptr ? *parsed_config : default_config;
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 
   // Validate row count first, then run direct columnar chunk-tiled prediction.
   const int32_t total_rows = CheckedRowCount(chunked_array.get_length(), "FLC_BoosterPredictForArrow");
@@ -9908,7 +9903,7 @@ int FLC_BoosterPredictForArrowStreamMetal(BoosterHandle handle,
   ArrowChunkedArray chunked_array(stream);
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   const int32_t total_rows = CheckedRowCount(chunked_array.get_length(), "FLC_BoosterPredictForArrowStreamMetal");
   ref_booster->PredictArrowMetal(start_iteration, num_iteration, predict_type, total_rows, chunked_array,
@@ -9943,7 +9938,7 @@ int FLC_BoosterPredictForArrowStreamCUDA(BoosterHandle handle,
 #else
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   ArrowChunkedArray chunked_array(stream);
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   Falcata::CUDAPredictStats stats;
@@ -9989,7 +9984,7 @@ int FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA(BoosterHandle handle,
   }
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   ArrowChunkedArray chunked_array(stream);
   if (chunked_array.get_length() > 0 && out_result == nullptr) {
     Log::Fatal("FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA: out_result must be non-null when nrow > 0");
@@ -10038,7 +10033,7 @@ int FLC_BoosterPredictContribToInputForArrowStreamCUDA(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   std::unique_ptr<Config> owned_config;
   const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   ArrowChunkedArray chunked_array(stream);
   if (chunked_array.get_length() > 0 && out_result == nullptr) {
     Log::Fatal("FLC_BoosterPredictContribToInputForArrowStreamCUDA: out_result cannot be null");
@@ -10077,7 +10072,7 @@ int FLC_BoosterPredictForColumnArrays(BoosterHandle handle,
   API_BEGIN();
   std::unique_ptr<Config> owned_config;
   const Config& config = GetPredictionConfig(parameter, &owned_config);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   const auto cols = Falcata::ValidateAndBuildColumnDescs(
       nrow, ncol, col_data, col_na_mask, col_dtypes, col_strides, col_flags,
       "FLC_BoosterPredictForColumnArrays");
@@ -10117,7 +10112,7 @@ int FLC_BoosterPredictForColumnArraysFastInit(BoosterHandle handle,
                                           C_API_DTYPE_FLOAT64, ncol, parameter, 1,
                                           Falcata::FastConfigKind::kColumnArrays);
 
-  OMP_SET_NUM_THREADS(fast_predictor->config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(fast_predictor->config.num_threads);
 
   if (out_num_pred_one_row != nullptr) {
     *out_num_pred_one_row = fast_predictor->num_pred_in_one_row();
