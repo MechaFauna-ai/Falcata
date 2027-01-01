@@ -5,7 +5,7 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
-## [1.5.0] - RELEASE DATE NOT SET
+## [1.5.0] - 2027-01-01
 
 - Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
   default on macOS `arm64` with AppleClang (`USE_METAL=ON`), covering training, batched ensembles/CV, standalone
