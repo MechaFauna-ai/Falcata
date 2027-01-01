@@ -2319,21 +2319,40 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   // a sum and no average. Refit treats it as forests only if every member is one: the scales recorded below undo the
   // division. With other members (or softmax-margin merges) it is a boosted model. Forests merged before 1.5.0 can lack
   // the scales.
+  static const std::string kClassShare = " class_share";
+  const bool ref_is_class_share =
+      ref_obj_str.size() > kClassShare.size() &&
+      ref_obj_str.compare(ref_obj_str.size() - kClassShare.size(), kClassShare.size(), kClassShare) == 0;
   bool only_forests = !strided_members && !forest_shares_as_margins && !multiclass_softmax_output;
+  bool all_members_are_forests = only_forests;
   bool scales_known = true;
   bool forest_policy_seen = false;
   bool forest_policy_breiman = false;
   double forest_policy_smoothing = 1.0;
   bool forest_policy_boost_avg = true;
   bool forest_policy_linear = false;
+  bool forest_policy_mismatch = false;
+  bool any_merged_forest_members = false;
   const GBDT* first_used = nullptr;
   for (int k = 0; k < K; ++k) {
     if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
-      const bool scales_known_k = members[k]->average_output_ || members[k]->HasForestTreeScales();
-      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters()) &&
-                     !members[k]->HasMergedMemberTrees();
+      const bool has_merged_k = members[k]->HasMergedMemberTrees();
+      const bool merged_only_forests_k =
+          has_merged_k &&
+          std::all_of(members[k]->merged_member_trees_.begin(),
+                      members[k]->merged_member_trees_.end(),
+                      [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
+      const bool scales_known_k =
+          members[k]->average_output_ || members[k]->HasForestTreeScales() || merged_only_forests_k;
+      const bool is_forest_k =
+          scales_known_k || (!has_merged_k && members[k]->HasForestParameters());
+      all_members_are_forests = all_members_are_forests && is_forest_k;
+      only_forests = only_forests && is_forest_k;
       scales_known = scales_known && scales_known_k;
-      if (only_forests) {
+      if (has_merged_k && merged_only_forests_k) {
+        any_merged_forest_members = true;
+      }
+      if (only_forests && !ref_is_class_share && !has_merged_k) {
         double smooth_k = 1.0;
         const bool breiman_k = members[k]->HasBreimanForestParameters(&smooth_k);
         const bool boost_avg_k = members[k]->HasBoostFromAverage();
@@ -2348,16 +2367,32 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
                    (breiman_k && std::fabs(smooth_k - forest_policy_smoothing) > 1e-12) ||
                    boost_avg_k != forest_policy_boost_avg ||
                    linear_k != forest_policy_linear) {
-          // Forests with differing leaf policies (e.g. Breiman vs honest/linear/monotone/Newton)
-          // must track each member's leaf policy in merged_member_trees_ for refit.
-          only_forests = false;
+          forest_policy_mismatch = true;
         }
       }
       first_used = (first_used == nullptr) ? members[k] : first_used;
     }
   }
-  if (only_forests && first_used != nullptr) {
+  // Heterogeneous forest merges (e.g. Breiman + Newton/honest/linear/different smoothing) track each
+  // member's leaf policy in merged_member_trees_ when every member's scale is known and the objective
+  // is compatible with GBDT-style member refit (not multiclass class_share). When any forest lacks
+  // recorded scales (pre-1.5 merged forest), keep only_forests=true so RF::BeginRefitTrees retains
+  // its missing-scale guard for decay_rate < 1.
+  if (only_forests && scales_known && !ref_is_class_share &&
+      (forest_policy_mismatch || any_merged_forest_members)) {
+    only_forests = false;
+  }
+  if ((only_forests || all_members_are_forests) && first_used != nullptr) {
     merged->loaded_parameter_ = first_used->FormatLoadedParameter();  // the first member can be a boosted one of weight 0
+  }
+  if (only_forests && !scales_known) {
+    // Ensure a scaleless forest-only merge always retains boosting=rf even if first_used came from a
+    // heterogeneous merged forest whose loaded_parameter_ was rewritten to gbdt.
+    const std::string from_gbdt = "[boosting: gbdt]";
+    const size_t pos_gbdt = merged->loaded_parameter_.find(from_gbdt);
+    if (pos_gbdt != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_gbdt, from_gbdt.size(), "[boosting: rf]");
+    }
   }
   if (!only_forests) {
     // With boosting=rf, refit would average the sum again and create an objective for class shares.
@@ -2370,6 +2405,15 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t pos_breiman = merged->loaded_parameter_.find(from_breiman);
     if (pos_breiman != std::string::npos) {
       merged->loaded_parameter_.replace(pos_breiman, from_breiman.size(), "[rf_breiman_leaves: 0]");
+    }
+    if (all_members_are_forests) {
+      // Preserve RF's automatic max_delta_step (0, no step cap) instead of letting boosting=gbdt
+      // resolve [max_delta_step: -1] to GBDT's AutoStepLimit() during refit.
+      const std::string from_auto_mds = "[max_delta_step: -1]";
+      const size_t pos_mds = merged->loaded_parameter_.find(from_auto_mds);
+      if (pos_mds != std::string::npos) {
+        merged->loaded_parameter_.replace(pos_mds, from_auto_mds.size(), "[max_delta_step: 0]");
+      }
     }
     if (multiclass_softmax_output) {
       for (const char* ova_tag : {"[objective: multiclassova]", "[objective: multiclass_ova]",

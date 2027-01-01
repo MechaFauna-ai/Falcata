@@ -853,6 +853,15 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                         tree_leaf_prediction[static_cast<size_t>(start + i) * ncol + static_cast<size_t>(model_index)];
                   }
                   const size_t offset = NCCLClassMajorOffset(tree_id, n_loc);
+                  struct ForestStepLimitGuard {
+                    TreeLearner* learner;
+                    ~ForestStepLimitGuard() noexcept {
+                      if (learner != nullptr) {
+                        learner->SetRefitIgnoreAutoMaxDeltaStep(false);
+                      }
+                    }
+                  } forest_step_guard{thread_data->tree_learner()};
+                  thread_data->tree_learner()->SetRefitIgnoreAutoMaxDeltaStep(true);
                   Tree* new_tree = thread_data->tree_learner()->FitByExistingTree(
                       old_tree.get(), local_leaf_pred,
                       thread_data->gradients() + offset,
@@ -4013,10 +4022,12 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
                 }
               } else {
                 const Metadata& meta = thread_data->dataset()->metadata();
+                const uint8_t* h_rm = thread_data->host_effective_row_mult();
+                const uint8_t* d_rm = (h_rm != nullptr) ? thread_data->cuda_effective_row_mult() : nullptr;
                 thread_data->tree_learner()->RenewTreeOutputBreimanBinary(
-                    tree, meta.label(), meta.weights(), thread_data->host_effective_row_mult(),
+                    tree, meta.label(), meta.weights(), (d_rm != nullptr) ? nullptr : h_rm,
                     breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos,
-                    thread_data->num_data_in_gpu(), nullptr, thread_data->local_bag_cnt());
+                    thread_data->num_data_in_gpu(), nullptr, thread_data->local_bag_cnt(), d_rm);
                 tree->RecomputeInternalValuesFromLeaves();
               }
             } else {

@@ -7540,7 +7540,7 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   if (wide_learner_ != nullptr) {
     wide_learner_->RenewTreeOutputBreimanBinary(
         tree, labels, weights, row_mult, prior, alpha, sigmoid,
-        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt);
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, leaf_ops_.get());
     return;
   }
   EnsureRootIndicesMaterialized();

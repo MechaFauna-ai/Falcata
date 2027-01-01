@@ -84,7 +84,8 @@ Booster::Booster(const Dataset* train_data,
     if (config_.rf_breiman_leaves_from_auto && init_model->boosting_ != nullptr &&
         init_model->boosting_->NumberOfTotalModel() > 0 && init_model->boosting_->IsForestModel()) {
       config_.rf_breiman_leaves =
-          init_model->boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+          init_model->boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+      config_.rf_breiman_leaves_from_auto = false;
     }
   }
   ordinal_thresholds_auto_ =
@@ -128,7 +129,8 @@ void Booster::MergeFrom(const Booster* other) {
   if (continues_other && config_.rf_breiman_leaves_from_auto && other->boosting_ != nullptr &&
       other->boosting_->NumberOfTotalModel() > 0 && other->boosting_->IsForestModel()) {
     const bool desired_breiman =
-        other->boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+        other->boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+    config_.rf_breiman_leaves_from_auto = false;
     if (config_.rf_breiman_leaves != desired_breiman) {
       config_.rf_breiman_leaves = desired_breiman;
       boosting_->ResetConfig(&config_);

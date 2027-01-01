@@ -1538,15 +1538,20 @@ class RF : public GBDT {
     return !IsBreimanBinaryRF(config);
   }
 
+  const Dataset* BreimanLabelDataset() const {
+    return (unviewed_train_data_ != nullptr) ? unviewed_train_data_ : train_data_;
+  }
+
   void EnsureBreimanStats() const {
-    const label_t* labels = train_data_->metadata().label();
-    const label_t* weights = train_data_->metadata().weights();
+    const Dataset* label_ds = BreimanLabelDataset();
+    const label_t* labels = label_ds->metadata().label();
+    const label_t* weights = label_ds->metadata().weights();
     const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
-    const uint64_t field_version = train_data_->field_version();
+    const uint64_t field_version = label_ds->field_version();
     // Cache class weights and weighted training positive rate once per
-    // (train_data_, field_version, base_rm, is_unbalance, scale_pos_weight)
+    // (label_ds, field_version, base_rm, is_unbalance, scale_pos_weight)
     // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
-    if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
+    if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != label_ds ||
         breiman_stats_field_version_ != field_version ||
         breiman_stats_unbal_ != config_->is_unbalance || breiman_stats_spw_ != config_->scale_pos_weight) {
       double w_neg = 1.0;
@@ -1593,7 +1598,7 @@ class RF : public GBDT {
       breiman_prior_ = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
       breiman_const_class_ = (cnt_pos <= 0.0 || cnt_neg <= 0.0);
       breiman_stats_rm_ptr_ = base_rm;
-      breiman_stats_data_ = train_data_;
+      breiman_stats_data_ = label_ds;
       breiman_stats_field_version_ = field_version;
       breiman_stats_unbal_ = config_->is_unbalance;
       breiman_stats_spw_ = config_->scale_pos_weight;
@@ -1606,8 +1611,9 @@ class RF : public GBDT {
     if (tree == nullptr || tree->num_leaves() <= 0) {
       return;
     }
-    const label_t* labels = train_data_->metadata().label();
-    const label_t* weights = train_data_->metadata().weights();
+    const Dataset* label_ds = BreimanLabelDataset();
+    const label_t* labels = label_ds->metadata().label();
+    const label_t* weights = label_ds->metadata().weights();
     const uint8_t* eff_rm = nullptr;
     const uint8_t* cuda_eff_rm = nullptr;
     if (data_sample_strategy_ != nullptr) {

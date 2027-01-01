@@ -672,6 +672,8 @@ void SerialTreeLearner::SetRefitLeafOutputs(Tree* tree, const std::vector<double
   // (the root's output is unsmoothed, every deeper node is smoothed toward its own
   // parent). Rebuild those node outputs from the refit data, top-down. The tree's
   // leaf_parent_ is not used: a tree loaded from model text or FALB does not carry it.
+  const double eff_max_delta_step =
+      (refit_ignore_auto_max_delta_step_ && config_->max_delta_step_from_auto) ? 0.0 : config_->max_delta_step;
   const bool use_smoothing = config_->path_smooth > kEpsilon && num_leaves > 1;
   std::vector<int> leaf_parent;
   std::vector<double> node_output;
@@ -717,11 +719,11 @@ void SerialTreeLearner::SetRefitLeafOutputs(Tree* tree, const std::vector<double
         if (node_parent[node] < 0) {
           node_output[node] = FeatureHistogram::CalculateSplittedLeafOutput<true, true, false>(
               node_sum_grad[node], node_sum_hess[node], config_->lambda_l1, config_->lambda_l2,
-              config_->max_delta_step, config_->path_smooth, node_cnt[node], 0);
+              eff_max_delta_step, config_->path_smooth, node_cnt[node], 0);
         } else {
           node_output[node] = FeatureHistogram::CalculateSplittedLeafOutput<true, true, true>(
               node_sum_grad[node], node_sum_hess[node], config_->lambda_l1, config_->lambda_l2,
-              config_->max_delta_step, config_->path_smooth, node_cnt[node], output_of(node_parent[node]));
+              eff_max_delta_step, config_->path_smooth, node_cnt[node], output_of(node_parent[node]));
         }
         resolved[node] = true;
       }
@@ -736,11 +738,11 @@ void SerialTreeLearner::SetRefitLeafOutputs(Tree* tree, const std::vector<double
     if (use_smoothing) {
       output = FeatureHistogram::CalculateSplittedLeafOutput<true, true, true>(
           leaf_sum_grad[i], leaf_sum_hess[i], config_->lambda_l1, config_->lambda_l2,
-          config_->max_delta_step, config_->path_smooth, leaf_cnt[i], node_output[leaf_parent[i]]);
+          eff_max_delta_step, config_->path_smooth, leaf_cnt[i], node_output[leaf_parent[i]]);
     } else {
       output = FeatureHistogram::CalculateSplittedLeafOutput<true, true, false>(
           leaf_sum_grad[i], leaf_sum_hess[i], config_->lambda_l1, config_->lambda_l2,
-          config_->max_delta_step, config_->path_smooth, leaf_cnt[i], 0);
+          eff_max_delta_step, config_->path_smooth, leaf_cnt[i], 0);
     }
     auto old_leaf_output = tree->LeafOutput(i);
     auto new_leaf_output = output * tree->shrinkage();

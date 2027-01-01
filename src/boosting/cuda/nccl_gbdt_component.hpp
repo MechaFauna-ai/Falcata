@@ -694,6 +694,14 @@ class NCCLGBDTComponent: public NCCLInfo {
   bool has_row_mult() const { return has_row_mult_; }
   bool row_mult_has_gt1() const { return row_mult_has_gt1_; }
   const uint8_t* cuda_row_mult() const { return cuda_row_mult_.RawDataReadOnly(); }
+  const uint8_t* cuda_effective_row_mult() const {
+    if (!has_row_mult_) {
+      return nullptr;
+    }
+    return (cuda_row_mult_eff_.Size() == static_cast<size_t>(num_data_in_gpu_))
+               ? cuda_row_mult_eff_.RawDataReadOnly()
+               : cuda_row_mult_.RawDataReadOnly();
+  }
 
   static void RestoreOriginalColumnViewForDataset(const Dataset* ds) {
     if (ds != nullptr && ds->has_cuda_column_data()) {

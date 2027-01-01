@@ -577,3 +577,316 @@ def test_cuda_small_batch_breiman_exact_parity() -> None:
     assert np.all(np.isfinite(p_small))
     assert int(np.sum(p_small == 1.0)) == 0
     np.testing.assert_allclose(p_small, p_seq, rtol=0.05, atol=0.05)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_feature_views_use_training_labels_not_view_labels(device: str) -> None:
+    """Rotating feature_views must renew Breiman leaves from the training Dataset's labels, not view labels."""
+    rng = np.random.default_rng(301)
+    n, p = 300, 5
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] > 0.0).astype(np.float32)
+    y_inverted = 1.0 - y
+
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": device,
+        "feature_fraction_bynode": 0.8,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0,
+        "num_leaves": 7,
+        "max_depth": 3,
+        "min_data_in_leaf": 10,
+        "rf_leaf_smoothing": 1.0,
+        "seed": 7,
+        "verbose": -1,
+    }
+    if device == "cuda":
+        params["cuda_plan"] = "auto,nonquant_deterministic:on"
+    ds_train = flc.Dataset(X, label=y, params=params).construct()
+    ds_view = flc.Dataset(X, label=y_inverted, reference=ds_train, params=params).construct()
+    bst = flc.Booster(params, ds_train)
+    bst.set_feature_views([ds_train, ds_view])
+    for _ in range(4):
+        bst.update()
+    assert "[rf_breiman_leaves: 1]" in bst.model_to_string()
+    # Every tree (including odd trees grown on ds_view) must predict high prob on y==1, not inverted!
+    pos = y > 0.5
+    for t in range(bst.num_trees()):
+        p_t = bst.predict(X, start_iteration=t, num_iteration=1)
+        assert float(np.mean(p_t[pos])) > 0.70, f"tree {t} used inverted view labels: mean_pos={np.mean(p_t[pos])}"
+        assert float(np.mean(p_t[~pos])) < 0.30, f"tree {t} used inverted view labels: mean_neg={np.mean(p_t[~pos])}"
+    _assert_leaves_match_breiman_formula(
+        bst,
+        X,
+        y,
+        weights=None,
+        is_unbalance=False,
+        scale_pos_weight=1.0,
+        sigmoid=1.0,
+        smoothing=1.0,
+    )
+
+
+def test_merged_breiman_and_newton_rare_positive_refit_no_step_clipping() -> None:
+    """Refitting a merged Breiman + Newton forest on rare positives must not apply GBDT's auto max_delta_step."""
+    rng = np.random.default_rng(307)
+    n, p = 2000, 10
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    # ~1.8% positives
+    logits = 2.4 * X[:, 0] + 1.5 * X[:, 1] - 6.0
+    y = (logits > 0.0).astype(np.float32)
+    assert 0.01 < float(np.mean(y)) < 0.03
+
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "seed": 17,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base).construct()
+    m_breiman = flc.train(base, ds, num_boost_round=4)
+    m_newton = flc.train({**base, "rf_breiman_leaves": False, "seed": 29}, ds, num_boost_round=4)
+
+    merged = flc.merge_boosters([m_breiman, m_newton], weights=[0.5, 0.5])
+    assert "[max_delta_step: 0]" in merged.model_to_string()
+
+    r_breiman = m_breiman.refit(X, y, decay_rate=0.0)
+    r_newton = m_newton.refit(X, y, decay_rate=0.0)
+    r_merged = merged.refit(X, y, decay_rate=0.0)
+
+    expected_raw = 0.5 * (r_breiman.predict(X, raw_score=True) / 4.0) + 0.5 * (
+        r_newton.predict(X, raw_score=True) / 4.0
+    )
+    actual_raw = r_merged.predict(X, raw_score=True)
+    # Newton member's unclipped rare-positive raw scores exceed GBDT's auto cap of 10.
+    assert float(np.max(r_newton.predict(X, raw_score=True) / 4.0)) > 10.0
+    np.testing.assert_allclose(actual_raw, expected_raw, rtol=1e-6, atol=1e-6)
+
+
+def test_merged_multiclass_class_share_rf_different_boost_from_average_refit() -> None:
+    """Merging multiclass class_share RFs with different boost_from_average must stay on a valid RF refit path."""
+    rng = np.random.default_rng(311)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    y = rng.integers(0, 3, size=240).astype(np.float32)
+    base = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "seed": 3,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    m1 = flc.train({**base, "boost_from_average": True}, ds, num_boost_round=3)
+    m2 = flc.train({**base, "boost_from_average": False, "seed": 5}, ds, num_boost_round=3)
+    merged = flc.merge_boosters([m1, m2], weights=[0.4, 0.6])
+    r_keep = merged.refit(X, y, decay_rate=1.0)
+    np.testing.assert_allclose(r_keep.predict(X), merged.predict(X), rtol=1e-10, atol=1e-10)
+    r_new = merged.refit(X, y, decay_rate=0.0)
+    assert np.all(np.isfinite(r_new.predict(X)))
+    np.testing.assert_allclose(np.sum(r_new.predict(X), axis=1), 1.0, rtol=1e-6, atol=1e-6)
+
+
+def test_continued_newton_forest_preserves_leaf_type_across_reset_parameter() -> None:
+    """Unrelated reset_parameter() on a continued/merged Newton forest must not flip it to Breiman."""
+    rng = np.random.default_rng(313)
+    X = rng.standard_normal((200, 6)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * X[:, 1] > 0.2).astype(np.float32)
+    ds = flc.Dataset(X, label=y).construct()
+
+    newton_src = flc.train(
+        {
+            "objective": "binary",
+            "boosting": "rf",
+            "rf_breiman_leaves": False,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "num_leaves": 7,
+            "seed": 11,
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=3,
+    )
+    # Continue via Booster + FLC_BoosterMerge omitting rf_breiman_leaves, then reset unrelated param and update.
+    cont_params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "seed": 11,
+        "verbose": -1,
+    }
+    cont = flc.Booster(cont_params, ds)
+    flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(cont._handle, newton_src._handle))
+    cont.reset_parameter({"num_leaves": 9, "verbosity": -1})
+    cont.update()
+    assert "[rf_breiman_leaves: 0]" in cont.model_to_string()
+
+    # Legacy pre-1.4 model text (no [rf_breiman_leaves: ...] line) through refit -> reset_parameter -> refit.
+    legacy_text = "\n".join(
+        line for line in newton_src.model_to_string().splitlines() if not line.startswith("[rf_breiman_leaves:")
+    )
+    legacy = flc.Booster(model_str=legacy_text)
+    r1 = legacy.refit(X, y, decay_rate=0.0)
+    assert "[rf_breiman_leaves: 0]" in r1.model_to_string()
+    r1.reset_parameter({"verbosity": -1})
+    assert "[rf_breiman_leaves: 0]" in r1.model_to_string()
+    r2 = r1.refit(X, y, decay_rate=0.0)
+    assert "[rf_breiman_leaves: 0]" in r2.model_to_string()
+    np.testing.assert_allclose(r2.predict(X, raw_score=True), r1.predict(X, raw_score=True), rtol=1e-10, atol=1e-10)
+
+
+def test_explicit_breiman_with_regularizers_preserved_on_merge_and_refit_many() -> None:
+    """Explicit Breiman forest with leaf regularizers keeps Breiman when key is omitted on continuation/refit_many."""
+    rng = np.random.default_rng(317)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] > 0.3).astype(np.float32)
+    ds = flc.Dataset(X, label=y).construct()
+
+    for reg_key, reg_val in [("lambda_l2", 1.0), ("max_delta_step", 0.5), ("path_smooth", 1.0)]:
+        train_params = {
+            "objective": "binary",
+            "boosting": "rf",
+            "rf_breiman_leaves": True,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "num_leaves": 7,
+            reg_key: reg_val,
+            "seed": 19,
+            "verbose": -1,
+        }
+        src = flc.train(train_params, ds, num_boost_round=3)
+        assert "[rf_breiman_leaves: 1]" in src.model_to_string()
+
+        # Omit rf_breiman_leaves on continuation FLC_BoosterMerge + reset_parameter.
+        omitted = {k: v for k, v in train_params.items() if k != "rf_breiman_leaves"}
+        cont = flc.Booster(omitted, ds)
+        flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(cont._handle, src._handle))
+        cont.reset_parameter({"verbosity": -1})
+        assert "[rf_breiman_leaves: 1]" in cont.model_to_string()
+
+        # refit_many with rf_breiman_leaves stripped from src.params preserves Breiman leaves.
+        src_no_key = flc.Booster(model_str=src.model_to_string())
+        src_no_key.params.pop("rf_breiman_leaves", None)
+        refitted = src_no_key.refit_many(X, [y], decay_rate=0.0)[0]
+        assert "[rf_breiman_leaves: 1]" in refitted.model_to_string()
+        _assert_leaves_match_breiman_formula(
+            refitted,
+            X,
+            y,
+            weights=None,
+            is_unbalance=False,
+            scale_pos_weight=1.0,
+            sigmoid=1.0,
+            smoothing=1.0,
+        )
+
+
+def test_shuffled_mixed_forest_preserves_refit_metadata() -> None:
+    """Shuffling a merged heterogeneous forest must keep per-tree member metadata for refit(decay_rate=0)."""
+    rng = np.random.default_rng(331)
+    X = rng.standard_normal((240, 6)).astype(np.float32)
+    y = (X[:, 0] + 0.8 * X[:, 1] > 0.2).astype(np.float32)
+    y2 = (X[:, 0] - 0.6 * X[:, 2] > 0.0).astype(np.float32)
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    m1 = flc.train({**base, "rf_leaf_smoothing": 1.0, "seed": 1}, ds, num_boost_round=4)
+    m2 = flc.train({**base, "rf_leaf_smoothing": 5.0, "seed": 2}, ds, num_boost_round=4)
+
+    merged = flc.merge_boosters([m1, m2], weights=[0.4, 0.6])
+    merged_shuf = flc.Booster(model_str=merged.model_to_string())
+    merged_shuf.shuffle_models(0, -1)
+
+    np.testing.assert_allclose(merged_shuf.predict(X), merged.predict(X), rtol=1e-10, atol=1e-10)
+    r_unshuf = merged.refit(X, y2, decay_rate=0.0)
+    r_shuf = merged_shuf.refit(X, y2, decay_rate=0.0)
+    np.testing.assert_allclose(
+        r_shuf.predict(X, raw_score=True), r_unshuf.predict(X, raw_score=True), rtol=1e-10, atol=1e-10
+    )
+
+
+def test_merged_forest_retains_missing_scale_guard_for_legacy_merged_forest() -> None:
+    """Merging a pre-1.5 scaleless merged forest with a Breiman forest must still reject refit(decay_rate<1)."""
+    rng = np.random.default_rng(337)
+    X = rng.standard_normal((200, 6)).astype(np.float32)
+    y = (X[:, 0] > 0.0).astype(np.float32)
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params={"device_type": "cpu"}).construct()
+    m_n1 = flc.train({**base, "rf_breiman_leaves": False, "seed": 1}, ds, num_boost_round=3)
+    m_n2 = flc.train({**base, "rf_breiman_leaves": False, "seed": 2}, ds, num_boost_round=3)
+    m_b = flc.train({**base, "rf_breiman_leaves": True, "seed": 3}, ds, num_boost_round=3)
+
+    # Simulate a pre-1.5 weighted merged forest by stripping merged_forest= from model text
+    # (unequal weights prevent LoadModelFromString from inferring uniform 1/N scales).
+    merged_newton = flc.merge_boosters([m_n1, m_n2], weights=[0.3, 0.7])
+    assert "merged_forest=" in merged_newton.model_to_string()
+    legacy_merged_text = "\n".join(
+        line for line in merged_newton.model_to_string().splitlines() if not line.startswith("merged_forest=")
+    )
+    legacy_merged = flc.Booster(model_str=legacy_merged_text)
+    with pytest.raises(flc.basic.FalcataError, match="does not say how its forests were merged"):
+        legacy_merged.refit(X, y, decay_rate=0.0)
+
+    for pair in ([legacy_merged, m_b], [m_b, legacy_merged]):
+        combined = flc.merge_boosters(pair, weights=[0.5, 0.5])
+        with pytest.raises(flc.basic.FalcataError, match="does not say how its forests were merged"):
+            combined.refit(X, y, decay_rate=0.0)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only Ensemble internal value test")
+def test_cuda_ensemble_binary_rf_internal_values_match_breiman() -> None:
+    """Batched CUDAEnsembleTrainer binary RF members must refresh internal node values after Breiman renewal."""
+    rng = np.random.default_rng(347)
+    n, p = 400, 8
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] + 0.5 * X[:, 1]) > 1.3).astype(np.float32)
+
+    ens = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "boosting": "rf",
+            "device_type": "cuda",
+            "num_leaves": 7,
+            "max_depth": 3,
+            "bagging_fraction": 0.8,
+            "bagging_freq": 1,
+            "verbose": -1,
+        },
+        members=[{"seed": 11}, {"seed": 13}],
+        num_boost_round=4,
+    )
+    ens.fit(X, y)
+    for member in ens.boosters_:
+        assert "[rf_breiman_leaves: 1]" in member.model_to_string()
+        df = member.trees_to_dataframe()
+        roots = df.loc[df["node_depth"] == 1, "value"].to_numpy()
+        # Rare-positive prior log-odds is ~-2.1; unrenewed Newton roots would sit near 0.
+        assert np.all(roots < -1.0), roots

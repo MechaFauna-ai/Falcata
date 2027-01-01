@@ -4952,6 +4952,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         ++result.splitless_warned;
       }
     }
+    if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary && !soft_labels_) {
+      for (auto& tree : m.trees) {
+        if (tree != nullptr) {
+          tree->RecomputeInternalValuesFromLeaves();
+        }
+      }
+    }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
         m.config, *train_data_, member_obj, std::move(m.trees), /*num_tree_per_iteration=*/num_class_);
   }

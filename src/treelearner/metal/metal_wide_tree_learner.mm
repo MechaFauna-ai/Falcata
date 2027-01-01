@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "../../metal/metal_context.hpp"
+#include "metal_leaf_ops.hpp"
 
 namespace Falcata {
 namespace {
@@ -1794,7 +1795,8 @@ void MetalWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                         const double label_w_pos,
                                                         const data_size_t total_num_data,
                                                         const data_size_t* bag_indices,
-                                                        const data_size_t bag_cnt) const {
+                                                        const data_size_t bag_cnt,
+                                                        metal::MetalLeafOps* leaf_ops) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
@@ -1809,43 +1811,57 @@ void MetalWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const double safe_alpha = std::max(0.0, alpha);
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
-  const int32_t* idx_ptr =
+  const data_size_t* idx_ptr =
       (state_ != nullptr && state_->buf_data_indices != nil)
-          ? reinterpret_cast<const int32_t*>(state_->buf_data_indices.contents)
+          ? reinterpret_cast<const data_size_t*>(state_->buf_data_indices.contents)
           : nullptr;
   std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
   std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  data_size_t total_rows = 0;
   for (int l = 0; l < n_leaves; ++l) {
-    const int32_t st = h_last_leaf_starts_[static_cast<size_t>(l)];
-    const int32_t cnt = h_last_leaf_counts_[static_cast<size_t>(l)];
-    double l_wy = 0.0;
-    double l_w = 0.0;
-    if (idx_ptr != nullptr) {
-      for (int32_t j = 0; j < cnt; ++j) {
-        const data_size_t raw_idx = static_cast<data_size_t>(idx_ptr[st + j]);
-        const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[raw_idx] : raw_idx;
-        const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
-        if (rm == 0u) {
-          continue;
-        }
-        const bool is_pos = (labels[r] > 0);
-        double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
-        if (rm > 1u) {
-          w *= static_cast<double>(rm);
-        }
-        w *= is_pos ? label_w_pos : label_w_neg;
-        if (w <= 0.0) {
-          continue;
-        }
-        l_w += w;
-        if (is_pos) {
-          l_wy += w;
+    total_rows = std::max(total_rows,
+                          static_cast<data_size_t>(h_last_leaf_starts_[static_cast<size_t>(l)] +
+                                                   h_last_leaf_counts_[static_cast<size_t>(l)]));
+  }
+  const bool gpu_breiman_ok =
+      (leaf_ops != nullptr && idx_ptr != nullptr) &&
+      leaf_ops->RenewBreimanBinary(
+          idx_ptr, h_last_leaf_starts_, h_last_leaf_counts_, n_leaves, total_rows,
+          labels, weights, row_mult, bag_mapper, total_num_data,
+          label_w_neg, label_w_pos, &sum_wy, &sum_w);
+  if (!gpu_breiman_ok) {
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int l = 0; l < n_leaves; ++l) {
+      const int32_t st = h_last_leaf_starts_[static_cast<size_t>(l)];
+      const int32_t cnt = h_last_leaf_counts_[static_cast<size_t>(l)];
+      double l_wy = 0.0;
+      double l_w = 0.0;
+      if (idx_ptr != nullptr) {
+        for (int32_t j = 0; j < cnt; ++j) {
+          const data_size_t raw_idx = idx_ptr[st + j];
+          const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[raw_idx] : raw_idx;
+          const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+          if (rm == 0u) {
+            continue;
+          }
+          const bool is_pos = (labels[r] > 0);
+          double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+          if (rm > 1u) {
+            w *= static_cast<double>(rm);
+          }
+          w *= is_pos ? label_w_pos : label_w_neg;
+          if (w <= 0.0) {
+            continue;
+          }
+          l_w += w;
+          if (is_pos) {
+            l_wy += w;
+          }
         }
       }
+      sum_wy[static_cast<size_t>(l)] = l_wy;
+      sum_w[static_cast<size_t>(l)] = l_w;
     }
-    sum_wy[static_cast<size_t>(l)] = l_wy;
-    sum_w[static_cast<size_t>(l)] = l_w;
   }
   for (int l = 0; l < n_leaves; ++l) {
     const double denom = sum_w[static_cast<size_t>(l)] + safe_alpha;

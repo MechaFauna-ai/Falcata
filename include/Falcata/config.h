@@ -1830,8 +1830,9 @@ struct Config {
   bool HasMonotoneConstraint() const {
     return std::any_of(monotone_constraints.begin(), monotone_constraints.end(), [](int8_t type) { return type != 0; });
   }
-  /*! \brief Whether plain binary RF Breiman empirical log-odds leaves are applicable and supported. */
-  bool CanAutoEnableBreimanBinaryRF() const {
+  /*! \brief Whether Breiman empirical log-odds binary RF leaves are supported for this config
+   *         (including when explicitly requested alongside leaf regularizers). */
+  bool CanUseBreimanBinaryRF() const {
     const bool is_plain_binary =
         (objective == std::string("binary") || objective == std::string("binary_logloss")) &&
         focal_gamma <= 0.0 && focal_alpha < 0.0 &&
@@ -1841,7 +1842,11 @@ struct Config {
            is_plain_binary &&
            !honest &&
            !linear_tree &&
-           !HasMonotoneConstraint() &&
+           !HasMonotoneConstraint();
+  }
+  /*! \brief Whether plain binary RF Breiman empirical log-odds leaves should be auto-enabled by default. */
+  bool CanAutoEnableBreimanBinaryRF() const {
+    return CanUseBreimanBinaryRF() &&
            UserMaxDeltaStep() <= 0.0 &&
            lambda_l1 <= 0.0 &&
            lambda_l2 <= 0.0 &&

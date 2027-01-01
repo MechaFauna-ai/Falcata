@@ -13616,7 +13616,7 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   if (cuda_wide_tree_learner_ != nullptr) {
     cuda_wide_tree_learner_->RenewTreeOutputBreimanBinary(
         tree, labels, weights, row_mult, prior, alpha, sigmoid,
-        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, cuda_row_mult);
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, cuda_row_mult, label_metadata_);
     return;
   }
   EnsureObliviousPartitionMaterialized();
@@ -13629,12 +13629,15 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
 
   cuda_data_partition_->EnsureLevelPartitioned();
 
+  const Metadata* label_meta =
+      (label_metadata_ != nullptr) ? label_metadata_
+                                   : ((train_data_ != nullptr) ? &train_data_->metadata() : nullptr);
   const CUDAMetadata* cuda_meta =
-      (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+      (label_meta != nullptr) ? label_meta->cuda_metadata() : nullptr;
   const bool labels_match_meta =
-      (train_data_ != nullptr && labels == train_data_->metadata().label());
+      (label_meta != nullptr && labels == label_meta->label());
   const bool weights_match_meta =
-      (train_data_ != nullptr && weights == train_data_->metadata().weights());
+      (label_meta != nullptr && weights == label_meta->weights());
   const label_t* d_labels =
       (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
   const label_t* d_weights =

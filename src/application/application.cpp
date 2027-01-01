@@ -222,7 +222,8 @@ void Application::InitTrain() {
     boosting_->ConvertAveragedToSum();
   }
   if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
-    config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+    config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+    config_.rf_breiman_leaves_from_auto = false;
   }
   // load training data
   LoadData();
@@ -308,7 +309,8 @@ void Application::Predict() {
     train_metric_.clear();
     AdoptOrdinalThresholds(&config_, *boosting_);
     if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
-      config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanAutoEnableBreimanBinaryRF();
+      config_.rf_breiman_leaves = boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+      config_.rf_breiman_leaves_from_auto = false;
     }
     ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
     objective_fun_.reset(ObjectiveFunction::CreateObjectiveFunction(config_.objective,

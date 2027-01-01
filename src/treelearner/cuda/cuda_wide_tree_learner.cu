@@ -1331,7 +1331,8 @@ void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                        const data_size_t total_num_data,
                                                        const data_size_t* bag_indices,
                                                        const data_size_t bag_cnt,
-                                                       const uint8_t* cuda_row_mult) const {
+                                                       const uint8_t* cuda_row_mult,
+                                                       const Metadata* label_metadata) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
@@ -1341,12 +1342,15 @@ void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const double safe_alpha = std::max(0.0, alpha);
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
+  const Metadata* label_meta =
+      (label_metadata != nullptr) ? label_metadata
+                                  : ((train_data_ != nullptr) ? &train_data_->metadata() : nullptr);
   const CUDAMetadata* cuda_meta =
-      (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+      (label_meta != nullptr) ? label_meta->cuda_metadata() : nullptr;
   const bool labels_match_meta =
-      (train_data_ != nullptr && labels == train_data_->metadata().label());
+      (label_meta != nullptr && labels == label_meta->label());
   const bool weights_match_meta =
-      (train_data_ != nullptr && weights == train_data_->metadata().weights());
+      (label_meta != nullptr && weights == label_meta->weights());
   const label_t* d_labels =
       (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
   const label_t* d_weights =

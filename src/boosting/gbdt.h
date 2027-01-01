@@ -352,7 +352,13 @@ class GBDT : public GBDTBase {
     models_ = std::vector<std::unique_ptr<Tree>>();
     const auto original_scales = std::move(forest_tree_scales_);
     forest_tree_scales_.clear();
+    const auto original_merged_members = std::move(merged_member_trees_);
     merged_member_trees_.clear();
+    const bool preserve_merged_forest_members =
+        original_merged_members.size() == original_models.size() &&
+        !original_merged_members.empty() &&
+        std::all_of(original_merged_members.begin(), original_merged_members.end(),
+                    [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
     if (!boost_from_average_bias_.empty() &&
         boost_from_average_iter_ >= 0 && boost_from_average_iter_ < total_iter) {
       for (int i = 0; i < total_iter; ++i) {
@@ -367,6 +373,9 @@ class GBDT : public GBDTBase {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
         if (original_scales.size() == original_models.size()) {
           forest_tree_scales_.push_back(original_scales[tree_idx]);
+        }
+        if (preserve_merged_forest_members) {
+          merged_member_trees_.push_back(original_merged_members[tree_idx]);
         }
         auto new_tree = std::unique_ptr<Tree>(new Tree(*(original_models[tree_idx].get())));
         models_.push_back(std::move(new_tree));

@@ -22,6 +22,10 @@
 
 namespace Falcata {
 
+namespace metal {
+class MetalLeafOps;
+}
+
 struct WideMetalFeatureMeta {
   uint64_t col_byte_offset;
   uint32_t num_bin;
@@ -102,7 +106,8 @@ class MetalWideTreeLearner {
                                     double label_w_pos,
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
-                                    data_size_t bag_cnt) const;
+                                    data_size_t bag_cnt,
+                                    metal::MetalLeafOps* leaf_ops = nullptr) const;
 
   bool is_streaming_columns() const { return streaming_mode_; }
 

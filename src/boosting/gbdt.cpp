@@ -2952,6 +2952,18 @@ void GBDT::RefitMergedMembers(
     }
 
     if (IsForestMemberKind(kind)) {
+      // Forest members do not receive GBDT's automatic max_delta_step cap; keep only user-set limits.
+      struct ForestStepLimitGuard {
+        TreeLearner* learner;
+        ~ForestStepLimitGuard() noexcept {
+          if (learner != nullptr) {
+            learner->SetRefitIgnoreAutoMaxDeltaStep(false);
+          }
+        }
+      } forest_step_guard{tree_learner_.get()};
+      if (tree_learner_ != nullptr) {
+        tree_learner_->SetRefitIgnoreAutoMaxDeltaStep(true);
+      }
       const bool use_breiman =
           (kind == MergedMemberKind::kForestBreiman) && num_tree_per_iteration_ == 1 &&
           (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&

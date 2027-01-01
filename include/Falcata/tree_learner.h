@@ -201,6 +201,9 @@ class TreeLearner {
   /*! \brief Skip host readback inside RenewTreeOutputForClass when caller blends CUDA leaf outputs on device. */
   virtual void SetSkipRenewalHostSync(bool /*skip*/) const {}
 
+  /*! \brief Ignore automatic GBDT max_delta_step during refit of forest members inside merged ensembles. */
+  void SetRefitIgnoreAutoMaxDeltaStep(bool ignore) const { refit_ignore_auto_max_delta_step_ = ignore; }
+
   virtual void RenewTreeOutputVector(Tree* /*tree*/, const ObjectiveFunction* /*obj*/,
                                      const double* /*train_score*/) const {
     Log::Fatal("RenewTreeOutputVector is not implemented for this tree learner.");
@@ -281,6 +284,8 @@ class TreeLearner {
   const Metadata* label_metadata_ = nullptr;
   /*! \brief See SetTrainableTargets */
   std::vector<bool> trainable_targets_;
+  /*! \brief See SetRefitIgnoreAutoMaxDeltaStep */
+  mutable bool refit_ignore_auto_max_delta_step_ = false;
 };
 
 }  // namespace Falcata
