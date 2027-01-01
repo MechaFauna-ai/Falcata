@@ -113,6 +113,13 @@ class DataParallelTreeLearner: public TREELEARNER_T {
   void ResetConfig(const Config* config) override;
 
  protected:
+  void ResetTrainingDataInner(const Dataset* train_data, bool is_constant_hessian, bool reset_multi_val_bin) override {
+    TREELEARNER_T::ResetTrainingDataInner(train_data, is_constant_hessian, reset_multi_val_bin);
+    if (reset_multi_val_bin) {
+      ResetBuffers();
+    }
+  }
+
   // the global counts of the children: every machine partitions its rows by the same split
   void PartitionedChildCounts(int left_leaf, int right_leaf, data_size_t* left_count,
                               data_size_t* right_count) const override {
@@ -151,6 +158,8 @@ class DataParallelTreeLearner: public TREELEARNER_T {
     size_t hist_entry_size);
 
  private:
+  /*! \brief Size the collective buffers from the histogram layout of the training data */
+  void ResetBuffers();
   /*! \brief Rank of local machine */
   int rank_;
   /*! \brief Number of machines of this parallel task */
@@ -193,6 +202,8 @@ class VotingParallelTreeLearner: public TREELEARNER_T {
   void RestoreDrawState(const TreeLearner::DrawState* state) override;
 
  protected:
+  void ResetTrainingDataInner(const Dataset* train_data, bool is_constant_hessian, bool reset_multi_val_bin) override;
+
   // the global counts of the children: every machine partitions its rows by the same split
   void PartitionedChildCounts(int left_leaf, int right_leaf, data_size_t* left_count,
                               data_size_t* right_count) const override {
@@ -241,6 +252,8 @@ class VotingParallelTreeLearner: public TREELEARNER_T {
  private:
   /*! \brief Clamp top_k_ from config_ and size the collective buffers from it and max_cat_threshold */
   void ResetTopKAndBuffers();
+  /*! \brief Lay the global histograms out like the training data's and point them at feature_metas_ */
+  void ResetGlobalHistograms();
   /*! \brief Tree config used in local mode */
   Config local_config_;
   /*! \brief Voting size */

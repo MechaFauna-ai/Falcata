@@ -50,15 +50,35 @@ void VotingParallelTreeLearner<TREELEARNER_T>::Init(const Dataset* train_data, b
   // initialize histograms for global
   smaller_leaf_histogram_array_global_.reset(new FeatureHistogram[this->num_features_]);
   larger_leaf_histogram_array_global_.reset(new FeatureHistogram[this->num_features_]);
-  std::vector<uint32_t> offsets = this->share_state_->feature_hist_offsets();
-  int num_total_bin = this->share_state_->num_hist_total_bin();
+  HistogramPool::SetFeatureInfo<true, true>(train_data, this->config_, &feature_metas_);
+  ResetGlobalHistograms();
+}
+
+template <typename TREELEARNER_T>
+void VotingParallelTreeLearner<TREELEARNER_T>::ResetGlobalHistograms() {
+  const std::vector<uint32_t>& offsets = this->share_state_->feature_hist_offsets();
+  const int num_total_bin = this->share_state_->num_hist_total_bin();
   smaller_leaf_histogram_data_.resize(num_total_bin * 2);
   larger_leaf_histogram_data_.resize(num_total_bin * 2);
-  HistogramPool::SetFeatureInfo<true, true>(train_data, this->config_, &feature_metas_);
-  for (int j = 0; j < train_data->num_features(); ++j) {
+  for (int j = 0; j < this->num_features_; ++j) {
     smaller_leaf_histogram_array_global_[j].Init(smaller_leaf_histogram_data_.data() + offsets[j] * 2, &feature_metas_[j]);
     larger_leaf_histogram_array_global_[j].Init(larger_leaf_histogram_data_.data() + offsets[j] * 2, &feature_metas_[j]);
   }
+}
+
+template <typename TREELEARNER_T>
+void VotingParallelTreeLearner<TREELEARNER_T>::ResetTrainingDataInner(const Dataset* train_data, bool is_constant_hessian,
+                                                                      bool reset_multi_val_bin) {
+  TREELEARNER_T::ResetTrainingDataInner(train_data, is_constant_hessian, reset_multi_val_bin);
+  if (!reset_multi_val_bin) {
+    return;
+  }
+  // new data with the same bins can still have another most frequent bin and another histogram layout
+  // (the Dataset's fields only: the configs and the extra_trees streams stay)
+  HistogramPool::SetFeatureInfo<true, false>(this->train_data_, this->config_, &feature_metas_);
+  smaller_leaf_splits_global_->ResetNumData(this->num_data_);
+  larger_leaf_splits_global_->ResetNumData(this->num_data_);
+  ResetGlobalHistograms();
 }
 
 template <typename TREELEARNER_T>

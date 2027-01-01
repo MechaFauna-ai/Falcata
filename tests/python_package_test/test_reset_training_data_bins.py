@@ -54,7 +54,7 @@ def test_other_columns_are_refused_and_the_booster_stays_usable(device, categori
     params = _params(device, tree_growth="oblivious")
     booster = flc.Booster(params, _data(_columns(200, 0, categorical), params, categorical_feature=categorical))
     booster.update()
-    with pytest.raises(flc.basic.FalcataError, match="different bin mappers"):
+    with pytest.raises(flc.basic.FalcataError, match="different bin mappers.*reference="):
         booster.update(train_set=_data(_columns(100, 1, categorical), params, categorical_feature=categorical))
     booster.update()
     assert booster.current_iteration() == 2
@@ -132,8 +132,8 @@ def _like_train(source, train, x, params, path):
 @pytest.mark.parametrize("source", ["reference", "subset", "binary", "parts"])
 def test_data_binned_like_the_training_data_is_accepted(device, source, tmp_path):
     """As validation data and as new training data."""
-    params = _params(device, categorical_feature=[2], metric="binary_logloss", min_data_per_group=1)
-    train = _data(_mixed(400, 0), params).construct()
+    params = _params(device, metric="binary_logloss", min_data_per_group=1)
+    train = _data(_mixed(400, 0), params, categorical_feature=[2]).construct()
     x = _mixed(200, 1)
     booster = flc.Booster(params, train)
     booster.add_valid(_like_train(source, train, x, params, tmp_path / "valid.bin"), "valid")
@@ -153,7 +153,7 @@ def test_data_binned_like_the_training_data_is_accepted(device, source, tmp_path
 def test_validation_data_using_other_columns_is_refused(device, categorical):
     params = _params(device)
     booster = flc.Booster(params, _data(_columns(200, 0, categorical), params, categorical_feature=categorical))
-    with pytest.raises(flc.basic.FalcataError, match="different bin mappers"):
+    with pytest.raises(flc.basic.FalcataError, match="different bin mappers.*reference="):
         booster.add_valid(_data(_columns(100, 1, categorical), params, categorical_feature=categorical), "bad")
     booster.update()
     assert booster.eval_valid() == []
