@@ -1201,8 +1201,7 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
         !get_low("forcedsplits_filename").empty() ||
         !get_low("interaction_constraints").empty() ||
         is_true("honest") ||
-        is_true("pgbm_leaf_variance") ||
-        is_true("rf_breiman_leaves")) {
+        is_true("pgbm_leaf_variance")) {
       return "cpu";
     }
   }

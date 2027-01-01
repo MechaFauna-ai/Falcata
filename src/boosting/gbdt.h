@@ -545,6 +545,7 @@ class GBDT : public GBDTBase {
     param_types.emplace("oob_early_stopping_window", "int");  // the same, above 0
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
+    bool has_rf_breiman_leaves = false;
     std::stringstream str_buf;
     str_buf << "{";
     for (const auto& line : lines) {
@@ -565,6 +566,9 @@ class GBDT : public GBDTBase {
       if (param == "use_quantized_grad" && value_str == "0" &&
           loaded_parameter_.find("[quant_mode: ") == std::string::npos) {
         continue;
+      }
+      if (param == "rf_breiman_leaves") {
+        has_rf_breiman_leaves = true;
       }
       auto iter = param_types.find(param);
       if (iter == param_types.end()) {
@@ -606,6 +610,19 @@ class GBDT : public GBDTBase {
         }
         str_buf << "]";
       }
+    }
+    // A pre-1.4 / LightGBM binary RF model file has no [rf_breiman_leaves: ...] entry because it used
+    // 1-step Newton leaves. Expose rf_breiman_leaves: false so refit() / refit_many() preserve those
+    // leaves instead of auto-enabling Breiman leaves when re-parsing Booster.params.
+    if (!has_rf_breiman_leaves &&
+        (average_output_ || loaded_parameter_.find("[boosting: rf]") != std::string::npos)) {
+      if (first) {
+        first = false;
+        str_buf << "\"";
+      } else {
+        str_buf << ",\"";
+      }
+      str_buf << "rf_breiman_leaves\": false";
     }
     str_buf << "}";
     return str_buf.str();

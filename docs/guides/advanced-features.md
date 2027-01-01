@@ -35,11 +35,13 @@ rf_booster = flc.train(params, dtrain, num_boost_round=500)
 
 ### Breiman Empirical Log-Odds Binary RF Leaves (`rf_breiman_leaves`, Falcata 1.4.0+)
 
-Standard LightGBM-style binary Random Forests compute 1-step Newton leaf values, which saturate near `±2` in log-odds space and compress extreme probabilities. Setting `rf_breiman_leaves=True` replaces 1-step Newton leaves with prior-smoothed Breiman empirical log-odds:
+Standard LightGBM-style binary Random Forests compute 1-step Newton leaf values `(q - p) / (p (1 - p))` on top of the training prior's log-odds `logit(p)`, then average raw scores across trees and apply the sigmoid once. That fails in both class-balance regimes: on balanced classes (`p ≈ 0.5`), leaf values saturate near `±2` in log-odds space and compress extreme probabilities; on imbalanced classes (`p ≪ 0.5` or `p ≫ 0.5`), rare-class leaves scale by `1 / (p (1 - p))` (e.g., `+580` for a pure positive leaf at `p = 0.0017`), causing predicted probabilities to round to `1.0` (or `0.0`) for many rows and destroying their ranking order (PR-AUC).
+
+`rf_breiman_leaves=True` replaces 1-step Newton leaves with prior-smoothed Breiman empirical log-odds:
 
 $$\text{leaf} = \frac{1}{\text{sigmoid}} \log\!\left(\frac{\hat{p}}{1 - \hat{p}}\right), \qquad \hat{p} = \frac{n_+ + \alpha \cdot \bar{p}}{n + \alpha}$$
 
-where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-centered Beta pseudo-count that shrinks small leaves smoothly toward the training positive rate $\bar{p}$). This removes the `±2` logit saturation and substantially improves binary RF probability calibration (Brier/log-loss).
+where $\alpha$ is controlled by `rf_leaf_smoothing` (default `1.0`, a prior-centered Beta pseudo-count that shrinks small leaves smoothly toward the training positive rate $\bar{p}$). This is **enabled by default** for plain binary Random Forests (`boosting="rf"`, `objective="binary"`, when `honest=False`, `linear_tree=False`, `monotone_constraints` is unset, and focal/ASL/margin terms are unset), improving both binary RF probability calibration (Brier/log-loss) and rare-positive ranking. Pass `rf_breiman_leaves=False` to opt back into 1-step Newton leaves (for example, to match stock LightGBM).
 
 ### Multiclass Random Forests (`class_share`, Falcata 1.3.0+)
 

@@ -591,6 +591,15 @@ TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
                                             obliv_dev_len, &obliv_dev_len, &obliv_dev_buf[0]), 0);
     EXPECT_STREQ(obliv_dev_buf.c_str(), "metal");
 
+    // MetalWideTreeLearner now supports rf_breiman_leaves, so custom per-node sampling + Breiman RF stays on Metal.
+    int64_t breiman_wide_dev_len = 0;
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "split_select_weights=1,1 rf_breiman_leaves=true",
+                                            0, &breiman_wide_dev_len, nullptr), 0);
+    std::string breiman_wide_dev_buf(static_cast<size_t>(breiman_wide_dev_len), '\0');
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "split_select_weights=1,1 rf_breiman_leaves=true",
+                                            breiman_wide_dev_len, &breiman_wide_dev_len, &breiman_wide_dev_buf[0]), 0);
+    EXPECT_STREQ(breiman_wide_dev_buf.c_str(), "metal");
+
     int64_t fam_len = 0;
     ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
                                                      "", "metal", 0, &fam_len, nullptr), 0);

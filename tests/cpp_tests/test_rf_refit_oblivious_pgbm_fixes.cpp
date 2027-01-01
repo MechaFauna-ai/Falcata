@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <Falcata/c_api.h>
+#include <Falcata/config.h>
 
 #ifdef USE_CUDA
 #include <cuda_runtime_api.h>
@@ -959,6 +960,61 @@ void RunRefitInitEvalMergedFixes(const char* device_type) {
 
 TEST(RefitInitEvalMerged, CPUAllFourFixes) {
   RunRefitInitEvalMergedFixes("cpu");
+}
+
+TEST(RFBreimanDefaultConfig, AutoEnableAndExplicitOverride) {
+  auto parse = [](const char* str) {
+    Falcata::Config cfg;
+    cfg.Set(Falcata::Config::Str2Map(str));
+    return cfg;
+  };
+
+  // Plain binary RF auto-enables rf_breiman_leaves.
+  EXPECT_TRUE(parse("boosting=rf objective=binary").rf_breiman_leaves);
+  EXPECT_TRUE(parse("boosting=random_forest objective=binary").rf_breiman_leaves);
+  EXPECT_TRUE(parse("boosting=rf objective=binary monotone_constraints=0,0,0").rf_breiman_leaves);
+
+  // Explicit false opts out and survives subsequent unrelated partial Config::Set updates.
+  {
+    Falcata::Config cfg = parse("boosting=rf objective=binary rf_breiman_leaves=false");
+    EXPECT_FALSE(cfg.rf_breiman_leaves);
+    cfg.Set(Falcata::Config::Str2Map("num_leaves=15"));
+    EXPECT_FALSE(cfg.rf_breiman_leaves);
+  }
+
+  // Non-RF, non-binary, focal/ASL/margin, and incompatible tree modes stay false when unset.
+  EXPECT_FALSE(parse("boosting=gbdt objective=binary").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=dart objective=binary").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=regression").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=multiclass num_class=3").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=cross_entropy").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=focal").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary focal_gamma=2.0").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary focal_alpha=0.25").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary asl_gamma_neg=1.0").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary binary_pos_margin=0.5").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary honest=true").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary linear_tree=true").rf_breiman_leaves);
+  EXPECT_FALSE(parse("boosting=rf objective=binary monotone_constraints=1,0").rf_breiman_leaves);
+
+  // Auto-enabled config adapts cleanly across partial Config::Set transitions.
+  {
+    Falcata::Config cfg = parse("boosting=rf objective=binary");
+    EXPECT_TRUE(cfg.rf_breiman_leaves);
+    cfg.Set(Falcata::Config::Str2Map("honest=true"));
+    EXPECT_FALSE(cfg.rf_breiman_leaves);
+    cfg.Set(Falcata::Config::Str2Map("honest=false"));
+    EXPECT_TRUE(cfg.rf_breiman_leaves);
+    cfg.Set(Falcata::Config::Str2Map("monotone_constraints=1,0"));
+    EXPECT_FALSE(cfg.rf_breiman_leaves);
+    cfg.Set(Falcata::Config::Str2Map("monotone_constraints=0,0"));
+    EXPECT_TRUE(cfg.rf_breiman_leaves);
+  }
+
+  // Explicit rf_breiman_leaves=true with incompatible options stays true so RF::CheckBreimanConfig rejects it.
+  EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true honest=true").rf_breiman_leaves);
+  EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true linear_tree=true").rf_breiman_leaves);
+  EXPECT_TRUE(parse("boosting=rf objective=binary rf_breiman_leaves=true monotone_constraints=1,0").rf_breiman_leaves);
 }
 
 #ifdef USE_CUDA

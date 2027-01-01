@@ -7537,6 +7537,12 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
+  if (wide_learner_ != nullptr) {
+    wide_learner_->RenewTreeOutputBreimanBinary(
+        tree, labels, weights, row_mult, prior, alpha, sigmoid,
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt);
+    return;
+  }
   EnsureRootIndicesMaterialized();
   EnsureObliviousIndicesMaterialized(tree->num_leaves());
   const int n_leaves = tree->num_leaves();

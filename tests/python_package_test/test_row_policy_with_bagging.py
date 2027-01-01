@@ -175,6 +175,7 @@ def test_relabelled_forest_ignores_previous_bag(bagging, device):
         "min_data_in_leaf": 1,
         "min_sum_hessian_in_leaf": 0,
         "verbosity": -1,
+        **({"rf_breiman_leaves": False} if balanced else {}),
         **bagging,
     }
     train = flc.Dataset(x[:, None], label=1.0 - x, params=params, free_raw_data=False)

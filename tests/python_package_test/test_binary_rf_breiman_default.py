@@ -1,0 +1,359 @@
+# coding: utf-8
+"""Tests for default Breiman binary RF leaves (#1594) and GPU wide-learner Breiman renewal."""
+
+import os
+
+import numpy as np
+import pytest
+from sklearn.metrics import average_precision_score, log_loss
+
+import falcata as flc
+
+_DEVICES = ["cpu", "cuda"] if os.environ.get("TASK", "") == "cuda" else ["cpu"]
+
+
+def _base_rf_params(device: str, **extra):
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": device,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 5,
+        "seed": 7,
+        "deterministic": True,
+        "verbose": -1,
+    }
+    params.update(extra)
+    return params
+
+
+def _assert_leaves_match_breiman_formula(
+    booster: flc.Booster,
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    weights: np.ndarray | None,
+    is_unbalance: bool,
+    scale_pos_weight: float,
+    sigmoid: float,
+    smoothing: float,
+) -> None:
+    """Verify every leaf matches log(clip(p_hat, 1e-6, 1-1e-6) / (1 - clip)) / sigmoid."""
+    pos = y > 0.5
+    w_base = np.ones(len(y), dtype=np.float64) if weights is None else weights.astype(np.float64)
+    w_pos = 1.0
+    w_neg = 1.0
+    if is_unbalance:
+        cnt_pos = float(np.sum(pos))
+        cnt_neg = float(np.sum(~pos))
+        if cnt_pos > 0.0 and cnt_neg > 0.0:
+            if cnt_pos > cnt_neg:
+                w_neg = cnt_pos / cnt_neg
+            else:
+                w_pos = cnt_neg / cnt_pos
+    w_pos *= scale_pos_weight
+    w_eff = np.where(w_base > 0.0, w_base * np.where(pos, w_pos, w_neg), 0.0)
+    tot_w = float(np.sum(w_eff))
+    prior = float(np.sum(w_eff[pos]) / tot_w) if tot_w > 0.0 else 0.5
+    safe_prior = float(np.clip(prior, 1e-6, 1.0 - 1e-6))
+
+    leaf_ids = np.asarray(booster.predict(X, pred_leaf=True, device="cpu"))
+    if leaf_ids.ndim == 1:
+        leaf_ids = leaf_ids[:, None]
+    for t in range(booster.num_trees()):
+        pred_t = np.asarray(
+            booster.predict(X, start_iteration=t, num_iteration=1, raw_score=True, device="cpu"),
+            dtype=np.float64,
+        )
+        for leaf in np.unique(leaf_ids[:, t]):
+            mask = leaf_ids[:, t] == leaf
+            wy = float(np.sum(w_eff[mask & pos]))
+            wt = float(np.sum(w_eff[mask]))
+            denom = wt + smoothing
+            p_hat = (wy + smoothing * safe_prior) / denom if denom > 0.0 else safe_prior
+            p_clamped = float(np.clip(p_hat, 1e-6, 1.0 - 1e-6))
+            expected = float(np.log(p_clamped / (1.0 - p_clamped)) / sigmoid)
+            np.testing.assert_allclose(pred_t[mask], expected, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rare_positive_default_binary_rf_avoids_prob_one_saturation(device: str) -> None:
+    """Regression test for #1594: default binary RF must not saturate rare positives to 1.0."""
+    rng = np.random.default_rng(1)
+    n_tr, n_te, p = 20000, 10000, 10
+    X = rng.standard_normal((n_tr + n_te, p)).astype(np.float32)
+    # Cleanly separable rare-positive regime (~0.2% positives) so Newton leaves saturate to 1.0 and collapse PR-AUC.
+    signal = X[:, 0] + 0.8 * X[:, 1]
+    thresh = float(np.quantile(signal, 0.998))
+    y = (signal + 0.08 * rng.standard_normal(n_tr + n_te) > thresh).astype(np.float32)
+    X_tr, y_tr, X_te, y_te = X[:n_tr], y[:n_tr], X[n_tr:], y[n_tr:]
+
+    base = _base_rf_params(
+        device,
+        max_depth=8,
+        num_leaves=63,
+        bagging_fraction=0.632,
+        feature_fraction=1.0,
+        feature_fraction_bynode=0.4,
+        quant_mode="none",
+        seed=1,
+    )
+    ds = flc.Dataset(X_tr, label=y_tr, params=base).construct()
+
+    bst_default = flc.train(base, ds, num_boost_round=60)
+    bst_breiman = flc.train({**base, "rf_breiman_leaves": True}, ds, num_boost_round=60)
+    bst_newton = flc.train({**base, "rf_breiman_leaves": False}, ds, num_boost_round=60)
+
+    prob_default = bst_default.predict(X_te)
+    raw_default = bst_default.predict(X_te, raw_score=True)
+    prob_breiman = bst_breiman.predict(X_te)
+    prob_newton = bst_newton.predict(X_te)
+    raw_newton = bst_newton.predict(X_te, raw_score=True)
+
+    # Default matches explicit rf_breiman_leaves=True bit-for-bit and persists [rf_breiman_leaves: 1].
+    np.testing.assert_array_equal(prob_default, prob_breiman)
+    assert "[rf_breiman_leaves: 1]" in bst_default.model_to_string()
+    assert "[rf_breiman_leaves: 0]" in bst_newton.model_to_string()
+
+    # Default avoids probability saturation to exact 1.0 and preserves raw-score ranking.
+    assert int(np.sum(prob_default == 1.0)) == 0
+    assert int(np.sum(prob_newton == 1.0)) > 10
+    ap_def = average_precision_score(y_te, prob_default)
+    ap_def_raw = average_precision_score(y_te, raw_default)
+    ap_newt = average_precision_score(y_te, prob_newton)
+    ap_newt_raw = average_precision_score(y_te, raw_newton)
+    assert abs(ap_def - ap_def_raw) < 1e-12
+    assert ap_def > ap_newt + 0.05
+    assert ap_newt_raw > ap_newt + 0.02
+
+    ll_def = log_loss(y_te, np.clip(prob_default, 1e-15, 1.0 - 1e-15))
+    ll_newt = log_loss(y_te, np.clip(prob_newton, 1e-15, 1.0 - 1e-15))
+    assert ll_def < ll_newt * 0.25
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_default_rf_breiman_auto_disabled_on_incompatible_modes(device: str) -> None:
+    """Incompatible modes work cleanly when rf_breiman_leaves is unset, and still reject explicit True."""
+    rng = np.random.default_rng(11)
+    n, p = 400, 6
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1] + 0.3 * rng.standard_normal(n)) > 0.0).astype(np.float32)
+
+    incompatible_cases = [
+        ("honest", {"honest": True}),
+        ("linear_tree", {"linear_tree": True}),
+        ("monotone_constraints", {"monotone_constraints": [1] + [0] * (p - 1)}),
+        ("focal_gamma", {"focal_gamma": 2.0}),
+        ("focal_alias", {"objective": "focal"}),
+        ("focal_alpha", {"focal_alpha": 0.25}),
+        ("asl_gamma_neg", {"asl_gamma_neg": 1.0}),
+        ("binary_pos_margin", {"binary_pos_margin": 0.5}),
+        ("cross_entropy", {"objective": "cross_entropy"}),
+    ]
+    for name, extra in incompatible_cases:
+        params = _base_rf_params(device, **extra)
+        ds = flc.Dataset(X, label=y, params=params).construct()
+        bst = flc.train(params, ds, num_boost_round=5)
+        preds = bst.predict(X)
+        assert np.all(np.isfinite(preds)), f"{name} produced non-finite predictions"
+        assert "[rf_breiman_leaves: 0]" in bst.model_to_string(), f"{name} unexpectedly enabled rf_breiman_leaves"
+
+    # Explicit rf_breiman_leaves=True must still fail loudly on unsupported modes.
+    for key, extra in (
+        ("honest", {"honest": True}),
+        ("linear_tree", {"linear_tree": True}),
+        ("monotone_constraints", {"monotone_constraints": [1] + [0] * (p - 1)}),
+    ):
+        params = _base_rf_params(device, rf_breiman_leaves=True, **extra)
+        ds = flc.Dataset(X, label=y, params=params).construct()
+        with pytest.raises(flc.basic.FalcataError, match=key):
+            flc.train(params, ds, num_boost_round=2)
+
+    # Soft-label sklearn classifier with boosting_type="rf" must also work by default.
+    y_soft = 1.0 / (1.0 + np.exp(-(X[:, 0] - 0.5 * X[:, 1])))
+    clf = flc.FalcataClassifier(
+        boosting_type="rf",
+        soft_labels=True,
+        n_estimators=5,
+        subsample=0.8,
+        subsample_freq=1,
+        colsample_bytree=0.8,
+        num_leaves=7,
+        min_child_samples=5,
+        device_type=device,
+        verbose=-1,
+        random_state=3,
+    )
+    clf.fit(X, y_soft)
+    proba = clf.predict_proba(X)
+    assert proba.shape == (n, 2)
+    assert np.all(np.isfinite(proba))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rf_breiman_reset_parameter_preserves_explicit_and_adapts_auto(device: str) -> None:
+    """Partial reset_parameter keeps explicit False and adapts auto mode when incompatibilities appear."""
+    rng = np.random.default_rng(29)
+    n, p = 300, 6
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] + 0.4 * X[:, 1] + 0.2 * rng.standard_normal(n)) > 0.0).astype(np.float32)
+
+    # 1. Explicit False stays False across unrelated reset_parameter calls.
+    params_false = _base_rf_params(device, rf_breiman_leaves=False)
+    ds = flc.Dataset(X, label=y, params=params_false, free_raw_data=False).construct()
+    bst_false = flc.Booster(params_false, ds)
+    bst_false.update()
+    bst_false.reset_parameter({"num_leaves": 9})
+    bst_false.update()
+    assert "[rf_breiman_leaves: 0]" in bst_false.model_to_string()
+
+    # 2. Auto-enabled Breiman RF adapts cleanly when monotone_constraints or honest is turned on via reset_parameter.
+    params_auto = _base_rf_params(device)
+    ds_auto = flc.Dataset(X, label=y, params=params_auto, free_raw_data=False).construct()
+    bst_auto = flc.Booster(params_auto, ds_auto)
+    bst_auto.update()
+    assert "[rf_breiman_leaves: 1]" in bst_auto.model_to_string()
+    bst_auto.reset_parameter({"monotone_constraints": [1] + [0] * (p - 1)})
+    bst_auto.update()
+    assert "[rf_breiman_leaves: 0]" in bst_auto.model_to_string()
+    assert np.all(np.isfinite(bst_auto.predict(X)))
+
+    # 3. Auto-enabled Breiman RF can be explicitly turned off mid-training and stays off.
+    ds_off = flc.Dataset(X, label=y, params=params_auto, free_raw_data=False).construct()
+    bst_off = flc.Booster(params_auto, ds_off)
+    bst_off.update()
+    bst_off.reset_parameter({"rf_breiman_leaves": False})
+    bst_off.reset_parameter({"num_leaves": 9})
+    bst_off.update()
+    assert "[rf_breiman_leaves: 0]" in bst_off.model_to_string()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_rf_breiman_default_save_load_refit_and_legacy_model_text(device: str) -> None:
+    """Saved default models keep Breiman leaves across refit; legacy text without the key stays Newton."""
+    rng = np.random.default_rng(43)
+    n, p = 400, 6
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] - 0.8 * X[:, 1]) > 0.4).astype(np.float32)
+
+    params = _base_rf_params(device, bagging_fraction=1.0, bagging_freq=0, quant_mode="none")
+    ds = flc.Dataset(X, label=y, params=params).construct()
+
+    bst_def = flc.train(params, ds, num_boost_round=4)
+    reloaded_def = flc.Booster(model_str=bst_def.model_to_string())
+    refit_def = reloaded_def.refit(X, y, decay_rate=0.0)
+    _assert_leaves_match_breiman_formula(
+        refit_def,
+        X,
+        y,
+        weights=None,
+        is_unbalance=False,
+        scale_pos_weight=1.0,
+        sigmoid=1.0,
+        smoothing=1.0,
+    )
+
+    # Simulate a pre-1.4 / LightGBM binary RF model text lacking [rf_breiman_leaves: ...].
+    bst_newt = flc.train({**params, "rf_breiman_leaves": False}, ds, num_boost_round=4)
+    legacy_str = "\n".join(
+        line for line in bst_newt.model_to_string().splitlines() if not line.startswith("[rf_breiman_leaves:")
+    )
+    reloaded_legacy = flc.Booster(model_str=legacy_str)
+    refit_legacy = reloaded_legacy.refit(X, y, decay_rate=0.0)
+    np.testing.assert_allclose(refit_legacy.predict(X), bst_newt.predict(X), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only wide learner test")
+@pytest.mark.parametrize("use_weights", [False, True])
+@pytest.mark.parametrize("is_unbalance", [False, True])
+@pytest.mark.parametrize("smoothing", [0.0, 2.5])
+def test_cuda_wide_tree_learner_breiman_rf_exact(use_weights: bool, is_unbalance: bool, smoothing: float) -> None:
+    """CUDAWideTreeLearner supports default and explicit rf_breiman_leaves with exact analytical leaf values."""
+    rng = np.random.default_rng(77)
+    n, p = 240, 1100
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.3 * rng.standard_normal(n)) > 0.6).astype(np.float32)
+    w = None
+    if use_weights:
+        w = rng.uniform(0.2, 2.5, size=n).astype(np.float32)
+        w[::13] = 0.0
+
+    spw = 1.0 if is_unbalance else 1.8
+    sig = 1.3
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cuda",
+        "wide_bynode_histograms": True,
+        "feature_fraction_bynode": 0.1,
+        "bagging_fraction": 1.0,
+        "bagging_freq": 0,
+        "num_leaves": 7,
+        "max_depth": 3,
+        "min_data_in_leaf": 5,
+        "rf_leaf_smoothing": smoothing,
+        "is_unbalance": is_unbalance,
+        "scale_pos_weight": spw,
+        "sigmoid": sig,
+        "seed": 5,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, weight=w, params=params).construct()
+    bst_default = flc.train(params, ds, num_boost_round=4)
+    bst_explicit = flc.train({**params, "rf_breiman_leaves": True}, ds, num_boost_round=4)
+    bst_newton = flc.train({**params, "rf_breiman_leaves": False}, ds, num_boost_round=4)
+
+    p_def = bst_default.predict(X)
+    p_exp = bst_explicit.predict(X)
+    p_newt = bst_newton.predict(X)
+    assert np.all(np.isfinite(p_def))
+    assert np.all(np.isfinite(p_newt))
+    np.testing.assert_allclose(p_def, p_exp, rtol=1e-12, atol=1e-12)
+    _assert_leaves_match_breiman_formula(
+        bst_default,
+        X,
+        y,
+        weights=w,
+        is_unbalance=is_unbalance,
+        scale_pos_weight=spw,
+        sigmoid=sig,
+        smoothing=smoothing,
+    )
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA-only wide learner test")
+def test_cuda_wide_custom_bio_controls_and_streaming_with_default_binary_rf(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Custom per-node controls (split_select_weights, always_split_variables, feature_groups) + streaming work with default binary RF on CUDA."""
+    rng = np.random.default_rng(91)
+    n, p = 200, 1100
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((X[:, 0] + X[:, 3] - 0.5 * X[:, 7]) > 0.2).astype(np.float32)
+    weights_f = np.ones(p, dtype=np.float64)
+    weights_f[:10] = 5.0
+
+    monkeypatch.setenv("FALCATA_WIDE_GPU_COL_BUDGET_MB", "1")
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cuda",
+        "wide_bynode_histograms": True,
+        "feature_fraction_bynode": 0.08,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "split_select_weights": weights_f.tolist(),
+        "always_split_variables": [0, 3],
+        "num_leaves": 7,
+        "min_data_in_leaf": 5,
+        "seed": 11,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=params).construct()
+    bst = flc.train(params, ds, num_boost_round=5)
+    preds = bst.predict(X)
+    assert np.all(np.isfinite(preds))
+    assert np.all((preds >= 0.0) & (preds <= 1.0))
+    assert "[rf_breiman_leaves: 1]" in bst.model_to_string()

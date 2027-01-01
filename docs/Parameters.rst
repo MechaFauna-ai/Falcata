@@ -781,11 +781,13 @@ Learning Control Parameters
 
    -  random seed for honest tree structure/estimation row separation
 
--  ``rf_breiman_leaves`` :raw-html:`<a id="rf_breiman_leaves" title="Permalink to this parameter" href="#rf_breiman_leaves">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
+-  ``rf_breiman_leaves`` :raw-html:`<a id="rf_breiman_leaves" title="Permalink to this parameter" href="#rf_breiman_leaves">&#x1F517;&#xFE0E;</a>`, default = ``true (for plain boosting=rf, objective=binary)``, type = bool
 
    -  if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
 
-   -  removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+   -  enabled by default for plain ``boosting = rf`` with ``objective = binary`` (when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, and focal/ASL/margin terms are unset); pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves
+
+   -  avoids both the ``+-2`` logit saturation of 1-step Newton binary RF leaves on balanced classes and severe probability saturation to ``1.0`` / ``0.0`` (which ties rows and loses ranking order) when classes are imbalanced
 
 -  ``rf_leaf_smoothing`` :raw-html:`<a id="rf_leaf_smoothing" title="Permalink to this parameter" href="#rf_leaf_smoothing">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``rf_leaf_smoothing >= 0.0``
 

@@ -350,7 +350,7 @@ def test_metal_wide_resident_vs_streaming_exact_parity(monkeypatch: pytest.Monke
 
 def test_metal_wide_edge_cases_and_transitions():
     """Verify wide edge cases: Breiman RF, PGBM, refit, finite-vs-NaN, row_mult, wide->normal reset."""
-    # 1. Binary RF with rf_breiman_leaves=True on wide shape must not crash (safely uses standard learner).
+    # 1. Binary RF with rf_breiman_leaves=True on wide shape runs cleanly on MetalWideTreeLearner.
     X, y_reg = _make_wide_omics(n=300, p=1200, n_planted=4, seed=12)
     y_bin = (y_reg > np.median(y_reg)).astype(np.float32)
     bst_breiman = flc.train(

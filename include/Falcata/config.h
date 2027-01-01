@@ -688,8 +688,10 @@ struct Config {
   // desc = random seed for honest tree structure/estimation row separation
   int honest_seed = 23;
 
+  // default = true (for plain boosting=rf, objective=binary)
   // desc = if ``true`` with ``boosting = rf`` and ``objective = binary``, replaces 1-step Newton RF leaf values with prior-smoothed Breiman empirical log-odds ``log(p_hat / (1 - p_hat)) / sigmoid``
-  // desc = removes the ``+-2`` logit saturation of standard Newton binary RF leaves and improves probability calibration
+  // desc = enabled by default for plain ``boosting = rf`` with ``objective = binary`` (when ``honest = false``, ``linear_tree = false``, ``monotone_constraints`` is unset, and focal/ASL/margin terms are unset); pass ``rf_breiman_leaves = false`` to use 1-step Newton leaves
+  // desc = avoids both the ``+-2`` logit saturation of 1-step Newton binary RF leaves on balanced classes and severe probability saturation to ``1.0`` / ``0.0`` (which ties rows and loses ranking order) when classes are imbalanced
   bool rf_breiman_leaves = false;
 
   // check = >=0.0
@@ -1763,6 +1765,14 @@ struct Config {
   // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
   bool quant_train_renew_leaf_from_auto = true;
 
+  // NOT a parameter: records whether rf_breiman_leaves was left unset rather than
+  // explicitly passed by the user, so plain boosting=rf + objective=binary enables
+  // Breiman leaves automatically without breaking incompatible modes (honest,
+  // linear_tree, monotone_constraints, soft labels, focal/ASL/margin) or
+  // overriding an explicit rf_breiman_leaves=false.
+  // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
+  bool rf_breiman_leaves_from_auto = true;
+
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.
   bool max_delta_step_from_auto = false;
@@ -1819,6 +1829,18 @@ struct Config {
   /*! \brief Whether monotone_constraints constrains any feature */
   bool HasMonotoneConstraint() const {
     return std::any_of(monotone_constraints.begin(), monotone_constraints.end(), [](int8_t type) { return type != 0; });
+  }
+  /*! \brief Whether plain binary RF Breiman empirical log-odds leaves are applicable and supported. */
+  bool CanAutoEnableBreimanBinaryRF() const {
+    const bool is_plain_binary =
+        (objective == std::string("binary") || objective == std::string("binary_logloss")) &&
+        focal_gamma <= 0.0 && focal_alpha < 0.0 &&
+        asl_gamma_neg <= 0.0 && binary_pos_margin <= 0.0;
+    return boosting == std::string("rf") &&
+           is_plain_binary &&
+           !honest &&
+           !linear_tree &&
+           !HasMonotoneConstraint();
   }
   /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
    *         random_sample (the one rule for every device). labels_differ: targets miss their labels in different rows,

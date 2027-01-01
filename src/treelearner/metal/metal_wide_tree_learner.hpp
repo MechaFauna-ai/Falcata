@@ -91,6 +91,19 @@ class MetalWideTreeLearner {
 
   void AddPredictionToScore(const Tree* tree, double* out_score) const;
 
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt) const;
+
   bool is_streaming_columns() const { return streaming_mode_; }
 
  private:
