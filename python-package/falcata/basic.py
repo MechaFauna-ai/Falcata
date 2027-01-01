@@ -633,6 +633,11 @@ def _is_2d_collection(data: Any) -> bool:
     return _is_numpy_2d_array(data) or _is_2d_list(data) or isinstance(data, pd_DataFrame)
 
 
+def _arrow_label_columns(frame: Any) -> List[Any]:
+    """Return the columns of a Polars frame or an Arrow table."""
+    return frame.get_columns() if hasattr(frame, "get_columns") else frame.columns
+
+
 def _label_matrix_to_numpy(label: Any, dtype: "np.typing.DTypeLike" = np.float32) -> Optional[np.ndarray]:
     """Return a label with several columns as a 2-D array [n_samples, n_targets], and None for any other label.
 
@@ -652,10 +657,9 @@ def _label_matrix_to_numpy(label: Any, dtype: "np.typing.DTypeLike" = np.float32
         shape = _arrow_dataframe_shape(label)
         if shape is None or shape[1] <= 1:
             return None
-        frame: Any = label
         # column by column: the to_numpy() of polars Series and pyarrow ChunkedArrays turns nulls into NaN (None in an
         # object array) and needs neither pandas nor pyarrow
-        columns = frame.get_columns() if hasattr(frame, "get_columns") else frame.columns
+        columns = _arrow_label_columns(label)
         matrix = np.column_stack([np.asarray(column.to_numpy(), dtype=dtype) for column in columns])
     elif isinstance(label, list) and len(label) > 0 and isinstance(label[0], (list, tuple, np.ndarray)):
         matrix = np.asarray(label)
@@ -2930,7 +2934,7 @@ class Dataset:
         """
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
-        self.label = label
+        self._label: Optional[_FALCATA_LabelType] = label
         self._raw_label: Optional[_FALCATA_LabelType] = label
         self.reference = reference
         self.weight = weight
@@ -2974,6 +2978,31 @@ class Dataset:
             self._free_handle()
         except AttributeError:
             pass
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        """Accept unconstructed datasets pickled with a public label field."""
+        if "label" in state:
+            state["_label"] = state.pop("label")
+        if "_raw_label" not in state:
+            Dataset.__init__(self, data=state["data"], label=state.get("_label"))
+        self.__dict__.update(state)
+
+    @property
+    def label(self) -> Optional[_FALCATA_LabelType]:
+        """The input before construction, then a detached copy of the native first target on demand."""
+        if self._label is None:
+            if self._handle is not None:
+                self._label = self.get_field("label")
+            elif isinstance(self._raw_label, np.ndarray):
+                # Between freeing the handle and rebuilding, expose the same first target as get_field("label").
+                raw = self._raw_label
+                first = raw[:, 0] if raw.ndim == 2 else raw
+                self._label = np.nan_to_num(first, posinf=1e38, neginf=-1e38)
+        return self._label
+
+    @label.setter
+    def label(self, value: Optional[_FALCATA_LabelType]) -> None:
+        self._label = value
 
     def _create_sample_indices(self, *, total_nrow: int) -> np.ndarray:
         """Get an array of randomly chosen indices from this ``Dataset``.
@@ -3391,7 +3420,7 @@ class Dataset:
                 raise TypeError(f"Cannot initialize Dataset from {type(data_obj).__name__}") from err
         if label is not None:
             self.set_label(label)
-        if self.get_label() is None:
+        if self._field_length("label") == 0:
             raise ValueError("Label should not be None")
         if weight is not None:
             self.set_weight(weight)
@@ -3896,7 +3925,7 @@ class Dataset:
             return self
         saved_state = (
             self.data,
-            self.label,
+            self._label,
             self._raw_label,
             self.weight,
             self.group,
@@ -3936,7 +3965,7 @@ class Dataset:
                 self._handle = None
                 (
                     self.data,
-                    self.label,
+                    self._label,
                     self._raw_label,
                     self.weight,
                     self.group,
@@ -4049,7 +4078,7 @@ class Dataset:
                         self.set_weight(self.weight)
                     elif self._weight_cleared:
                         self.set_field("weight", None)
-                    if self.get_label() is None:
+                    if self._field_length("label") == 0:
                         raise ValueError("Label should not be None.")
                     if (
                         isinstance(self._predictor, _InnerPredictor)
@@ -4219,7 +4248,7 @@ class Dataset:
 
     def _free_handle_to_rebuild(self) -> "Dataset":
         """Keep the native labels for reconstruction, including all targets and missing values."""
-        if self._handle is not None and self.label is not None:
+        if self._handle is not None:
             labels = self.get_field("label_matrix")
             if labels is not None:
                 # Restore infinities for native validation. Finite labels at the clamp limit are
@@ -4266,6 +4295,12 @@ class Dataset:
             self._params_back_up = None
         return self
 
+    def _field_updated(self, field_name: str) -> None:
+        self.version += 1
+        if field_name.strip() in {"label", "target"}:
+            self._label = None
+            self._raw_label = None
+
     def set_field(
         self,
         field_name: str,
@@ -4310,7 +4345,7 @@ class Dataset:
                     _extract_arrow_stream_capsule_pointer(pycapsule),
                 )
             )
-            self.version += 1
+            self._field_updated(field_name)
             return self
 
         dtype: "np.typing.DTypeLike"
@@ -4364,7 +4399,7 @@ class Dataset:
                 ctypes.c_int(type_data),
             )
         )
-        self.version += 1
+        self._field_updated(field_name)
         return self
 
     def get_field(self, field_name: str) -> Optional[np.ndarray]:
@@ -4593,13 +4628,16 @@ class Dataset:
                 label_array = np.ravel(label_matrix, order="F")
             elif isinstance(label, pd_DataFrame):
                 label_array = np.ravel(_pandas_to_numpy(label, target_dtype=np.float32))
+            elif _is_arrow_dataframe(label):
+                columns = _arrow_label_columns(label)
+                if len(columns) != 1:
+                    raise ValueError("Expected at least one label column")
+                label_array = np.asarray(columns[0].to_numpy(), dtype=np.float32)
             elif _is_arrow_object(label):
                 label_array = label
             else:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
             self.set_field("label", label_array)
-            self.label = self.get_field("label")  # original values can be modified at cpp side
-            self._raw_label = None
         else:
             self.label = label
             self._raw_label = label
@@ -4964,9 +5002,10 @@ class Dataset:
             For a constructed ``Dataset``, this will only return a numpy array. For multi-target labels it holds the
             first target only: ``get_field("label_matrix")`` returns all of them, with NaN for missing labels.
         """
-        if self.label is None:
-            self.label = self.get_field("label")
-        return self.label
+        label = self.label
+        if label is None and self._handle is None:
+            raise Exception("Cannot get label before construct Dataset")
+        return label
 
     def get_weight(self) -> Optional[_FALCATA_WeightType]:
         """Get the weight of the Dataset.

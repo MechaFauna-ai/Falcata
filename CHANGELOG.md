@@ -158,6 +158,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: early stopping on `metric=r2` in Python used the wrong direction (#1082), and `cv` and `Dataset.subset` dropped
   ranking positions (#920).
 - Fixed: `rollback_one_iter` with `boosting=dart` did not restore the earlier model (#1436).
+- **Refitted probabilities change:** `refit` of an ordinary binary random forest starts from the positive rate in the
+  refit data when `boost_from_average=true`. In 1.4.0 it started from 50%, so the difference can be large for rare
+  classes (#1406). Loading a saved model without refitting it gives the same probabilities.
 - Fixed: `refit` replaced the leaves of `rf_breiman_leaves` forests by ordinary leaves (#1435). `refit` of a boosted model
   whose first tree holds no average (for example trained on exactly 50% positives) can change too (#1468).
 - Fixed: `refit` of a `linear_tree` model on data in which a feature of the model is constant could leave coefficients on
@@ -176,6 +179,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: rebuilding a Python `Dataset` with `free_raw_data=False` keeps the labels it was built with even if the caller
   edits the original array. Only development versions after 1.4.0 were affected (#1612).
 - Changed: a rebuilt subset keeps its own labels even if its parent received new labels through `set_label` (#1612).
+- Fixed: Python `Dataset.get_label()` and `Dataset.label` reflect replacements made with `set_field("label", ...)`.
+  Python copies the labels from the native dataset on first access (#1583). Editing the array returned by
+  `get_label()` leaves the dataset's labels unchanged, even on a rebuild. In 1.4.0 a rebuild used those edits.
+  Use `set_label()` to replace the labels.
+- Fixed: Python accepts a single-column PyArrow table or Polars frame as a label.
 - Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
   (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).

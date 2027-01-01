@@ -329,6 +329,132 @@ def test_rebuilt_subset_keeps_labels_after_parent_update():
     np.testing.assert_array_equal(subset.get_field("label"), [1, 3, 5])
 
 
+def test_label_attribute_reads_lazily_and_returns_detached_snapshot(monkeypatch):
+    original_get_field = lgb.Dataset.get_field
+    reads = []
+
+    def counted_get_field(self, name):
+        if name in {"label", "label_matrix"}:
+            reads.append(name)
+        return original_get_field(self, name)
+
+    monkeypatch.setattr(lgb.Dataset, "get_field", counted_get_field)
+    y = np.arange(100, dtype=np.float32)
+    data = lgb.Dataset(y.reshape(-1, 1).copy(), label=y).construct()
+    subset = data.subset([1, 3, 5]).construct()
+    y[0] = 42
+    assert reads == []
+    first = data.label
+    assert first[0] == 0
+    assert data.get_label() is first
+    first[0] = 123
+    assert original_get_field(data, "label")[0] == 0
+    assert reads == ["label"]
+
+    data.set_label(y)
+    assert reads == ["label"]
+    assert data.get_label()[0] == 42
+    np.testing.assert_array_equal(subset.label, [1, 3, 5])
+    assert reads == ["label"] * 3
+
+
+def test_label_available_while_rebuild_pending():
+    y = np.arange(100, dtype=np.float32)
+    labels = np.column_stack([y, y + 1])
+    labels[:3, 0] = [np.nan, np.inf, -np.inf]
+    data = lgb.Dataset(y.reshape(-1, 1), labels, free_raw_data=False).construct()
+    expected = data.get_field("label")
+    data.set_categorical_feature([0])
+    np.testing.assert_array_equal(data.get_label(), expected)
+    data.label[4] = -1
+    np.testing.assert_array_equal(data.construct().get_label(), expected)
+
+
+@pytest.mark.parametrize(("field", "arrow"), [("label", False), ("label", True), ("target", True)])
+def test_set_field_replaces_cached_label(field, arrow):
+    y = np.arange(100, dtype=np.float32)
+    data = lgb.Dataset(y.reshape(-1, 1), label=y).construct()
+    first = data.get_label()
+    replacement = y + 10
+    data.set_field(field, pytest.importorskip("pyarrow").array(replacement) if arrow else replacement)
+    replacement[:] = -1
+    np.testing.assert_array_equal(first, y)
+    np.testing.assert_array_equal(data.label, y + 10)
+    assert data.get_label() is data.label
+    with pytest.raises(lgb.basic.FalcataError, match="Length of labels"):
+        data.set_field("label", y[:-1])
+    np.testing.assert_array_equal(data.get_label(), y + 10)
+
+
+@pytest.mark.parametrize(
+    ("source", "initial", "requested"),
+    [
+        ("binary", None, 1),
+        ("binary", None, "name:y"),
+        ("header", None, "name:y"),
+        ("header", "name:y", 0),
+        ("text", None, ""),
+        ("array", None, 1),
+        ("set_label", None, 1),
+        ("set_field", None, 1),
+    ],
+)
+def test_file_dataset_rebuild_matches_fresh_training(tmp_path, source, initial, requested):
+    path = tmp_path / "labels.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    params = {"device_type": "cpu", "num_threads": 2, "verbosity": -1}
+    if source == "binary":
+        lgb.Dataset(values[:, 1:], y, params=params).save_binary(path)
+    else:
+        header = "y,a,b" if source == "header" else ""
+        np.savetxt(path, values, fmt="%d", delimiter=",", header=header, comments="")
+        params["header"] = bool(header)
+    original = params.copy()
+    if initial is not None:
+        original["label_column"] = initial
+    own = y + 50 if source in {"array", "set_label", "set_field"} else None
+    data = lgb.Dataset(path, own if source == "array" else None, params=original, free_raw_data=False).construct()
+    if source == "set_label":
+        data.set_label(own)
+    elif source == "set_field":
+        data.set_field("label", own)
+    params["label_column"] = requested
+    rebuilt = lgb.train(params, data, 3)
+    fresh = lgb.Dataset(path, own, params=params, free_raw_data=False)
+    expected = lgb.train(params, fresh, 3)
+    np.testing.assert_array_equal(fresh.get_label(), y if own is None else own)
+    np.testing.assert_array_equal(data.get_label(), fresh.get_label())
+    np.testing.assert_array_equal(data.get_field("label"), fresh.get_field("label"))
+    assert rebuilt.model_to_string().split("\nparameters:")[0] == expected.model_to_string().split("\nparameters:")[0]
+
+
+def test_missing_labels_before_construction(tmp_path):
+    y = np.arange(100, dtype=np.float32)
+    parent = lgb.Dataset(y.reshape(-1, 1), y)
+    for data in [lgb.Dataset(tmp_path / "train.csv"), parent.subset([1, 3, 5])]:
+        assert data.label is None
+        with pytest.raises(Exception, match="Cannot get label before construct Dataset"):
+            data.get_label()
+
+
+def test_unconstructed_dataset_with_public_label_pickle_state():
+    y = np.arange(100, dtype=np.float32)
+    data = lgb.Dataset.__new__(lgb.Dataset)
+    data.__setstate__({"data": y.reshape(-1, 1), "label": y, "free_raw_data": False})
+    np.testing.assert_array_equal(data.construct().get_label(), y)
+    np.testing.assert_array_equal(data.set_categorical_feature([0]).construct().get_label(), y)
+
+
+@pytest.mark.parametrize("module", ["pyarrow", "polars"])
+def test_single_column_table_labels(module):
+    lib = pytest.importorskip(module)
+    y = np.arange(100, dtype=np.float32)
+    make_table = lib.table if module == "pyarrow" else lib.DataFrame
+    data = lgb.Dataset(y.reshape(-1, 1), label=make_table({"target": y})).construct()
+    np.testing.assert_array_equal(data.get_label(), y)
+
+
 def test_subset_group():
     rank_example_dir = Path(__file__).absolute().parents[2] / "examples" / "lambdarank"
     X_train, y_train = load_svmlight_file(str(rank_example_dir / "rank.train"))
