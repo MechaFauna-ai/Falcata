@@ -272,6 +272,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that
   find no split can now stop earlier than in 1.4.0.
+- CUDA `Ensemble` on one card now refuses a member that sets `gpu_device_id` or `gpu_device_id_list` to another
+  card. Such a member's learner ran on that card while the data stayed on the ensemble's.
 - Fixed: CUDA ensemble fits with non-integer row weights could differ in the last
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
   Weighted ensemble fits can change in the last digits, and so can Breiman forest

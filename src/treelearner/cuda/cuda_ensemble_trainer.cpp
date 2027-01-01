@@ -5439,6 +5439,25 @@ void ValidateMultiGPUMemberOverrides(const std::vector<EnsembleMemberSpec>& memb
   }
 }
 
+// The ensemble's data is on one card: a member cannot name another.
+void ValidateSingleGPUMemberDevices(const std::vector<EnsembleMemberSpec>& members, const int dev) {
+  for (size_t k = 0; k < members.size(); ++k) {
+    if (members[k].param_overrides.empty()) continue;
+    auto ov = Config::Str2Map(members[k].param_overrides.c_str());
+    ParameterAlias::KeyAliasTransform(&ov);
+    int member_dev = 0;
+    if (Config::GetInt(ov, "gpu_device_id", &member_dev) && std::max(0, member_dev) != dev) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu sets gpu_device_id=%d, but the ensemble trains on device %d.",
+                 k, member_dev, dev);
+    }
+    std::string member_list;
+    if (Config::GetString(ov, "gpu_device_id_list", &member_list) && member_list != std::to_string(dev)) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu sets gpu_device_id_list=%s, but the ensemble trains on device %d.",
+                 k, member_list.c_str(), dev);
+    }
+  }
+}
+
 EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
     const Dataset* train_data,
     const std::string& single_params,
@@ -5457,6 +5476,7 @@ EnsembleTrainResult RunSingleGPUWithDeviceIsolation(
     const int num_oof_groups,
     const bool need_valid_metrics,
     const double time_limit_sec) {
+  ValidateSingleGPUMemberDevices(members, dev);
   ScopedCUDADeviceRestore dev_guard;
   SetCUDADevice(dev, __FILE__, __LINE__);
   const int parent_dev = train_data->gpu_device_id();

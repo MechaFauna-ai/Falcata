@@ -2285,3 +2285,17 @@ def test_cuda_binary_all_zero_weights_init_score_finite():
     bst = flc.train(params, flc.Dataset(X, label=y, weight=w, params=params), num_boost_round=1)
     preds = bst.predict(X, raw_score=True)
     assert np.all(np.isfinite(preds))
+
+
+@cuda_only
+@pytest.mark.parametrize("key", ["gpu_device_id", "gpu_device_id_list"])
+def test_member_on_another_device_than_the_ensemble_is_refused(key):
+    X, y = _make_regression_data(n=200, f=5)
+    params = {"objective": "regression", "device_type": "cuda", "verbosity": -1}
+    members = flc.Bags(k=2, rows=None, seeds="per_member", base_seed=1)
+    data = flc.Dataset(X, label=y, params=dict(params))
+    refused = flc.Ensemble(params=params, members=members, overrides={key: [0, 1]}, num_boost_round=2)
+    with pytest.raises(flc.basic.FalcataError, match=f"member 1 sets {key}=1"):
+        refused.fit(data)
+    # the ensemble's own device may be named
+    flc.Ensemble(params=params, members=members, overrides={key: [0, 0]}, num_boost_round=2).fit(data)
