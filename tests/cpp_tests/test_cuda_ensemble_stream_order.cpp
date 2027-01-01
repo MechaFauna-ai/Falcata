@@ -4,7 +4,7 @@
  *
  * The trees of batched ensemble members grow on non-blocking streams, which do not wait for the default stream.
  * FALCATA_DEBUG=memberstall makes the default stream late before every member's tree, so a tree that reads something
- * the default stream has yet to write (as the constant Hessians of trees_per_gradient > 1 once were) comes out wrong.
+ * the default stream has yet to write comes out wrong.
  */
 
 #include <gtest/gtest.h>

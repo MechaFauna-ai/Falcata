@@ -44,18 +44,6 @@ namespace Falcata {
 
 namespace {
 
-// FALCATA_DEBUG=memberstall=N
-void CUDART_CB PauseDefaultStream(void* microseconds) {
-  std::this_thread::sleep_for(std::chrono::microseconds(*static_cast<const int*>(microseconds)));
-}
-
-void MaybeStallDefaultStream() {
-  const int& microseconds = FalcataDebug().memberstall_us;
-  if (microseconds > 0) {
-    CUDASUCCESS_OR_FATAL(cudaLaunchHostFunc(nullptr, &PauseDefaultStream, const_cast<int*>(&microseconds)));
-  }
-}
-
 // These quantities overlap on UMA. Never sum them or use them to estimate headroom.
 void LogMemorySnapshot(const char* phase, size_t cuda_free) {
 #if defined(__linux__)
@@ -2307,8 +2295,6 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
   }
   const int S = EnsureSlots(wanted_slots, effective_max_slots);
-  // the slots' constant Hessians are written on the default stream, for which the slots' own streams do not wait
-  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
   if (requested_ap_valid_cnt_ > 0) {
     for (int s = 0; s < S; ++s) {
       slot_binary_rank_ws_[static_cast<size_t>(s)]->Reserve(static_cast<data_size_t>(requested_ap_valid_cnt_));
@@ -2325,6 +2311,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
   }
+  // the slots' constant Hessians and the ranking objectives' uploads are written on the default stream, for which the
+  // slots' own streams do not wait
+  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
   const auto t_train_start = std::chrono::steady_clock::now();
 
   EnsembleTrainResult result;
@@ -2472,7 +2461,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     MemberState& m = *members_[k];
     CUDASingleGPUTreeLearner* const slot = slots_[w];
     cudaStream_t exec_stream = slot->multiclass_exec_stream();
-    MaybeStallDefaultStream();
+    MaybeStallCUDAStream(nullptr, &FalcataDebug().memberstall_us);  // FALCATA_DEBUG=memberstall=N
 
     if (need_dyn_bag) {
       slot->SetBaggingData(nullptr, m.dyn_bag_indices.RawDataReadOnly(), m.dyn_bag_cnt);

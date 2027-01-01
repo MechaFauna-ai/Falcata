@@ -411,6 +411,11 @@ bool VerifyFromEnv() {
   return env != nullptr && std::string(env) == std::string("1");
 }
 
+// a treestall/memberstall pause: [0, 100000] microseconds; strtoll saturates, so a huge number clamps too
+int StallMicroseconds(const char* value) {
+  return static_cast<int>(std::min<int64_t>(std::max<int64_t>(0, std::strtoll(value, nullptr, 10)), 100000));
+}
+
 FalcataDebugOptions DebugFromEnv() {
   FalcataDebugOptions o;
   const char* env = std::getenv("FALCATA_DEBUG");
@@ -435,9 +440,9 @@ FalcataDebugOptions DebugFromEnv() {
     } else if (token == std::string("r3rebuild")) {
       o.r3rebuild = true;
     } else if (token.rfind("treestall=", 0) == 0) {
-      o.treestall_us = std::min(std::max(0, std::atoi(token.c_str() + 10)), 100000);
+      o.treestall_us = StallMicroseconds(token.c_str() + 10);
     } else if (token.rfind("memberstall=", 0) == 0) {
-      o.memberstall_us = std::min(std::max(0, std::atoi(token.c_str() + 12)), 100000);
+      o.memberstall_us = StallMicroseconds(token.c_str() + 12);
     } else if (token.rfind("vramfree=", 0) == 0) {
       o.vramfree_mib = std::min<int64_t>(std::max<int64_t>(0, std::atoll(token.c_str() + 9)), int64_t{1} << 40);
     } else if (token.rfind("smcount=", 0) == 0) {
