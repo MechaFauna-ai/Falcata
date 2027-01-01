@@ -241,18 +241,12 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     honest_orig_num_used_ = 0;
     honest_est_active_ = false;
     col_sampler_.SetTrainingData(train_data_);
-    const int old_num_hist_total_bin = share_state_->num_hist_total_bin();
-    const std::vector<uint32_t> old_feature_hist_offsets = share_state_->feature_hist_offsets();
     GetShareStates(train_data_, is_constant_hessian, false);
     // The new data can need another histogram layout even with the same bin mappers: the offsets follow how its
-    // feature groups are stored (multi-val, dense or sparse), which the new Dataset decides for its own rows. The
-    // cached histograms were laid out for the old data, so construction overflowed them and the feature histograms
-    // read misplaced bins (Booster.update(train_set=...) on sparse data).
-    if (share_state_->num_hist_total_bin() != old_num_hist_total_bin ||
-        share_state_->feature_hist_offsets() != old_feature_hist_offsets) {
-      histogram_pool_.ReLayout(train_data_, share_state_->num_hist_total_bin(), share_state_->feature_hist_offsets(),
-                               config_, HostHistogramsOnDemand());
-    }
+    // feature groups are stored (multi-val, dense or sparse), which the new Dataset decides for its own rows, and
+    // data binned separately can have another most frequent bin, which the histograms leave out when it is bin 0.
+    histogram_pool_.ReLayout(train_data_, share_state_->num_hist_total_bin(), share_state_->feature_hist_offsets(),
+                             config_, HostHistogramsOnDemand());
   }
 
   // initialize ordered gradients and hessians
@@ -966,7 +960,6 @@ bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
   small_node_max_bin_ = 0;
   small_node_cat_bins_ = 0;
   small_node_has_sparse_ = false;
-  const std::vector<FeatureMetainfo>& metas = histogram_pool_.feature_metas();
   for (int i = 0; i < num_features_; ++i) {
     const BinMapper* mapper = train_data_->FeatureBinMapper(i);
     if (mapper->num_bin() > (1 << 16)) {
@@ -980,11 +973,6 @@ bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
     }
     if (mapper->bin_type() == BinType::CategoricalBin) {
       small_node_cat_bins_ += mapper->num_bin();
-    }
-    // new training data with the same bin bounds can have other most frequent bins; the histogram path then keeps
-    // reading its histograms with the old data's offsets
-    if (!metas.empty() && (metas[i].offset == 1) != (mapper->GetMostFreqBin() == 0)) {
-      return false;
     }
     // The left-to-right scan leaves the unstored bin 0 out of its sums when zeros are missing but bin 0 is not the
     // zero bin, so the sums of such a split are not those of the leaf's rows, which SmallNodeSearch relies on.

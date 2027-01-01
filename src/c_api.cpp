@@ -177,9 +177,13 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
     // a subset of the extended training Dataset has the same bin mappers as that Dataset, so GBDT would accept
     // it, take its feature count, and only then fail in the stale tree learner
     CheckTrainDataUnchanged();
+    // before anything else reads the new Dataset or changes the Booster
+    if (!train_data_->CheckAlign(*train_data)) {
+      Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
+    }
     vector_leaf_cpu::CheckObliviousHessians(&config_, train_data->metadata());
     // build the new objective and metrics first and commit them only after GBDT accepted the data: GBDT
-    // rejects data with other bin mappers (Fatal), and it must then keep pointing at objects that still
+    // can reject it (Fatal), and it must then keep pointing at objects that still
     // exist (replacing objective_fun_ up front freed the objective GBDT kept: use-after-free on the next
     // iteration)
     std::unique_ptr<ObjectiveFunction> objective(
@@ -787,6 +791,10 @@ void Booster::AddValidData(const Dataset* valid_data) {
   const ScopedOmpNumThreads omp_guard(config_.num_threads);
   RequireTrainData("add validation data");
   CheckTrainDataUnchanged();
+  // before anything reads the new Dataset
+  if (!train_data_->CheckAlign(*valid_data)) {
+    Log::Fatal("Cannot add validation data, since it has different bin mappers with training data");
+  }
   // register the validation set only after GBDT accepted it: a rejected one (other bin mappers, ...) used to stay
   // in valid_data_, so a later objective reset built metrics on it after the caller had freed the Dataset
   // (heap-use-after-free) and GBDT and the Booster disagreed on the number of validation sets

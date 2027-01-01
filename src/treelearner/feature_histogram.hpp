@@ -1509,8 +1509,9 @@ class HistogramPool {
           ref_feature_meta[i].penalty = 1.0;
         }
         ref_feature_meta[i].rand = Random(static_cast<int>(static_cast<uint32_t>(config->extra_seed) + static_cast<uint32_t>(i)));
+        // not with the Dataset's fields alone: a learner may have set its own (voting: per-machine limits)
+        ref_feature_meta[i].config = config;
       }
-      ref_feature_meta[i].config = config;
     }
   }
 
@@ -1618,13 +1619,16 @@ class HistogramPool {
   }
 
   /*!
-   * \brief Lay every cached histogram out again for a new histogram layout (total bins and per-feature offsets),
-   *        keeping the cache size. DynamicChangeSize allocates only the entries it adds, so after the training data
-   *        changed to a layout with more bins the existing entries kept the old size and offsets: histogram
-   *        construction wrote past them (heap-buffer-overflow) and the feature histograms read misplaced bins.
+   * \brief Lay every cached histogram out again for new training data (its total bins, per-feature offsets and
+   *        the per-feature bin metadata), keeping the cache size. DynamicChangeSize allocates only the entries it
+   *        adds and reads the Dataset's metadata only once, so entries kept from the old data would have its size,
+   *        offsets and most frequent bins: histogram construction would write past them.
    */
   void ReLayout(const Dataset* train_data, int num_total_bin, const std::vector<uint32_t>& offsets,
                 const Config* config, bool on_demand = false) {
+    if (!feature_metas_.empty()) {
+      SetFeatureInfo<true, false>(train_data, config, &feature_metas_);
+    }
     const int cache_size = static_cast<int>(pool_.size());
     if (cache_size == 0) {
       return;

@@ -841,6 +841,10 @@ class Dataset {
     if (label_idx_ != other.label_idx_) {
       return false;
     }
+    // trees name features by their index here, so each index must stand for the same column
+    if (real_feature_idx_ != other.real_feature_idx_) {
+      return false;
+    }
     for (int i = 0; i < num_features_; ++i) {
       if (!FeatureBinMapper(i)->CheckAlign(*(other.FeatureBinMapper(i)))) {
         return false;
