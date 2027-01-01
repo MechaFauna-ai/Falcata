@@ -1663,6 +1663,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_tree_score_node_table.cpp
         tests/cpp_tests/test_cuda_vector_capacity.cpp
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
+        tests/cpp_tests/test_cuda_host_histograms.cpp
         tests/cpp_tests/test_cuda_host_huge_pages.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp
         tests/cpp_tests/test_cuda_precision_isolation.cpp

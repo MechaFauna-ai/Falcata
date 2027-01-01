@@ -423,6 +423,11 @@ class SerialTreeLearner: public TreeLearner {
 
   /*! \brief Whether this configuration and dataset can use SmallNodeSearch */
   bool SmallNodeSearchEligible();
+  /*! \brief Entries of the host histogram cache */
+  int HostHistogramCacheSize() const;
+  /*! \brief Whether the host histogram cache allocates an entry only when first asked for it. The CUDA learner keeps
+   *  its histograms on the device, where a host copy per leaf would only waste memory (gigabytes on wide data). */
+  bool HostHistogramsOnDemand();
 
   /*! \brief Whether SmallNodeSearch can handle the dataset's bins; sets small_node_max_bin_ */
   bool SmallNodeSearchHandlesBins();
