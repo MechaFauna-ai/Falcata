@@ -2445,3 +2445,44 @@ def test_dataset_create_valid_and_post_construct_setters_exception_safety(rng):
     with pytest.raises(ValueError, match="Length of feature_name"):
         train_ds.set_feature_name(["only_one"])
     assert train_ds.get_feature_name() == orig_names
+
+
+@pytest.mark.parametrize(
+    ("initial", "key", "requested"),
+    [(None, "label_column", 1), (None, "label_column", "name:a"), (None, "label", 1), (1, "label_column", 0)],
+)
+def test_file_label_column_guard_refuses_change_after_rebuild(tmp_path, initial, key, requested):
+    path = tmp_path / "guard.csv"
+    y = np.arange(200, dtype=np.float32)
+    values = np.column_stack([y, y % 7, y % 3])
+    np.savetxt(path, values, fmt="%d", delimiter=",", header="y,a,b", comments="")
+    params = {"device_type": "cpu", "num_threads": 2, "verbosity": -1, "header": True}
+    if initial is not None:
+        params["label_column"] = initial
+    data = lgb.Dataset(path, params=params, free_raw_data=False).construct()
+    data.set_categorical_feature([1]).construct()
+    before = lgb.train(params, data, 3).model_to_string()
+    with pytest.warns(UserWarning, match="Cannot subset"):
+        subset = data.subset(list(range(40))).construct()
+    expected = values[:, initial or 0]
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        lgb.train({**params, key: requested}, data, 3)
+    np.testing.assert_array_equal(data.construct().get_label(), expected)
+    assert lgb.train(params, data, 3).model_to_string() == before
+    with pytest.warns(UserWarning, match="Cannot subset"):
+        subset._free_handle_to_rebuild().construct()
+    np.testing.assert_array_equal(subset.get_field("label"), expected[:40])
+    data._update_params({key: requested})
+    with pytest.raises(lgb.basic.FalcataError, match="label_column.*new Dataset"):
+        data.construct()
+    np.testing.assert_array_equal(data.construct().get_field("label"), expected)
+
+
+def test_file_label_column_guard_read_only(tmp_path):
+    path = tmp_path / "labels.csv"
+    y = np.arange(200)
+    np.savetxt(path, np.column_stack([y, y % 7, y % 3]), fmt="%d", delimiter=",")
+    data = lgb.Dataset(path, params={"label_column": 1, "device_type": "cpu"}).construct()
+    with pytest.raises(lgb.basic.FalcataError, match="read-only"):
+        data.set_field("_label_index", [0])
+    np.testing.assert_array_equal(data.get_field("_label_index"), [1])
