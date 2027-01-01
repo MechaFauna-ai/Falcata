@@ -329,6 +329,87 @@ def test_rebuilt_subset_keeps_labels_after_parent_update():
     np.testing.assert_array_equal(subset.get_field("label"), [1, 3, 5])
 
 
+def test_label_attribute_reads_lazily_and_returns_detached_snapshot(monkeypatch):
+    original_get_field = lgb.Dataset.get_field
+    reads = []
+
+    def counted_get_field(self, name):
+        if name in {"label", "label_matrix"}:
+            reads.append(name)
+        return original_get_field(self, name)
+
+    monkeypatch.setattr(lgb.Dataset, "get_field", counted_get_field)
+    y = np.arange(100, dtype=np.float32)
+    data = lgb.Dataset(y.reshape(-1, 1).copy(), label=y).construct()
+    subset = data.subset([1, 3, 5]).construct()
+    y[0] = 42
+    assert reads == []
+    first = data.label
+    assert first[0] == 0
+    assert data.get_label() is first
+    first[0] = 123
+    assert original_get_field(data, "label")[0] == 0
+    assert reads == ["label"]
+
+    data.set_label(y)
+    assert reads == ["label"]
+    assert data.get_label()[0] == 42
+    np.testing.assert_array_equal(subset.label, [1, 3, 5])
+    assert reads == ["label"] * 3
+
+
+def test_label_available_while_rebuild_pending():
+    y = np.arange(100, dtype=np.float32)
+    labels = np.column_stack([y, y + 1])
+    labels[:3, 0] = [np.nan, np.inf, -np.inf]
+    data = lgb.Dataset(y.reshape(-1, 1), labels, free_raw_data=False).construct()
+    expected = data.get_field("label")
+    data.set_categorical_feature([0])
+    np.testing.assert_array_equal(data.get_label(), expected)
+    data.label[4] = -1
+    np.testing.assert_array_equal(data.construct().get_label(), expected)
+
+
+@pytest.mark.parametrize("arrow", [False, True])
+def test_set_field_replaces_cached_label(arrow):
+    y = np.arange(100, dtype=np.float32)
+    data = lgb.Dataset(y.reshape(-1, 1), label=y).construct()
+    first = data.get_label()
+    replacement = y + 10
+    data.set_field("label", pytest.importorskip("pyarrow").array(replacement) if arrow else replacement)
+    replacement[:] = -1
+    np.testing.assert_array_equal(first, y)
+    np.testing.assert_array_equal(data.label, y + 10)
+    assert data.get_label() is data.label
+    with pytest.raises(lgb.basic.FalcataError):
+        data.set_field("label", y[:-1])
+    np.testing.assert_array_equal(data.get_label(), y + 10)
+
+
+@pytest.mark.parametrize("key", ["label_column", "label"])
+def test_file_dataset_rejects_label_column_change(tmp_path, key):
+    path = tmp_path / "labels.csv"
+    y = np.arange(100)
+    np.savetxt(path, np.column_stack([y, y + 100, y % 3]), fmt="%d", delimiter=",")
+    data = lgb.Dataset(path, free_raw_data=False).construct()
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot change label_column"):
+        data._update_params({key: 1, "max_bin": 63})
+    data._update_params({"label_column": 0, "max_bin": 63}).construct()
+    np.testing.assert_array_equal(data.get_label(), y)
+    data.params["label_column"] = 1
+    with pytest.raises(lgb.basic.FalcataError, match="Cannot change label_column"):
+        data.set_categorical_feature([0]).construct()
+
+
+@pytest.mark.parametrize("module", ["pyarrow", "polars"])
+def test_single_column_table_labels(module):
+    lib = pytest.importorskip(module)
+    y = np.arange(100, dtype=np.float32)
+    make_table = lib.table if module == "pyarrow" else lib.DataFrame
+    data = lgb.Dataset(y.reshape(-1, 1), label=make_table({"target": y})).construct()
+    np.testing.assert_array_equal(data.get_label(), y)
+
+
 def test_subset_group():
     rank_example_dir = Path(__file__).absolute().parents[2] / "examples" / "lambdarank"
     X_train, y_train = load_svmlight_file(str(rank_example_dir / "rank.train"))
