@@ -8,7 +8,8 @@ import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo, find_free_ports
+from .free_ports import find_free_ports
+from .utils import BuildInfo
 
 
 def _make_data(n: int = 400, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:

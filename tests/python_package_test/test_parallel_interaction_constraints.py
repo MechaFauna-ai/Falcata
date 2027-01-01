@@ -15,7 +15,8 @@ import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo, find_free_ports
+from .free_ports import find_free_ports
+from .utils import BuildInfo
 
 CONSTRAINTS = [[0, 1], [2, 3, 4, 5]]
 

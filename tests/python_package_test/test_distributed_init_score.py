@@ -14,7 +14,8 @@ import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo, find_free_ports
+from .free_ports import find_free_ports
+from .utils import BuildInfo
 
 SPLIT = 700  # rank 0 gets the first 700 rows, rank 1 the other 1300
 

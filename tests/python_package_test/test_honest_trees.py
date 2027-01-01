@@ -9,7 +9,7 @@ import pytest
 
 import falcata as flc
 
-from .utils import find_free_ports
+from .free_ports import find_free_ports
 
 _CUDA_AVAILABLE = os.environ.get("TASK", "") == "cuda"
 _skip_if_no_cuda = pytest.mark.skipif(not _CUDA_AVAILABLE, reason="CUDA-only test")

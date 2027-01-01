@@ -17,7 +17,7 @@ import pytest
 import falcata as flc
 from falcata.basic import _has_metal_predictor
 
-from .utils import find_free_ports
+from .free_ports import find_free_ports
 
 CUDA = os.environ.get("TASK", "") == "cuda"
 METAL = _has_metal_predictor()

@@ -17,7 +17,8 @@ import pytest
 
 import falcata as flc
 
-from .utils import BuildInfo, find_free_ports
+from .free_ports import find_free_ports
+from .utils import BuildInfo
 
 
 def _worker(rank, ports, tree_learner, overrides, queue):

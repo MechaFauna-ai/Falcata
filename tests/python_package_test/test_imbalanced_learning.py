@@ -9,7 +9,7 @@ import pytest
 
 import falcata as flc
 
-from .utils import find_free_ports
+from .free_ports import find_free_ports
 
 CUDA_AVAILABLE = os.getenv("TASK", "") == "cuda"
 DEVICES = ["cpu", "cuda"] if CUDA_AVAILABLE else ["cpu"]

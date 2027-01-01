@@ -23,7 +23,7 @@ import pytest
 import falcata as flc
 from falcata.basic import FalcataError
 
-from .utils import find_free_ports
+from .free_ports import find_free_ports
 
 
 def test_invalid_machine_address_raises():
