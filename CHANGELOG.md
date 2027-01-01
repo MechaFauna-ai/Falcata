@@ -24,6 +24,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
   With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
   from run to run; `deterministic=true` prevents it.
+- Fixed: CUDA training kept a histogram per leaf in host memory that nothing read, which took gigabytes on data with
+  many features and leaves. They are no longer allocated.
 - Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
   `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
   The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or
