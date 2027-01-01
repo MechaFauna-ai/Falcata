@@ -59,7 +59,10 @@ inline bool IsFixedHessianObjective(const std::string& objective) {
 // max_delta_step is left at its automatic default (< 0), retain AutoStepLimit()
 // under quantized training and apply the matching logit-scale limit to
 // cross_entropy / cross_entropy_lambda.
-inline double EffectiveLinearMaxDeltaStep(const Config& config) {
+inline double EffectiveLinearMaxDeltaStep(const Config& config, bool ignore_auto = false) {
+  if (ignore_auto && config.max_delta_step_from_auto) {
+    return 0.0;
+  }
   if (std::isfinite(config.max_delta_step) && config.max_delta_step > 0.0) {
     return config.max_delta_step;
   }

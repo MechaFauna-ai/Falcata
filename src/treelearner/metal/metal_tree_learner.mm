@@ -7533,8 +7533,15 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                     const data_size_t total_num_data,
                                                     const data_size_t* bag_indices,
                                                     const data_size_t bag_cnt,
-                                                    const uint8_t* /*cuda_row_mult*/) const {
+                                                    const uint8_t* /*cuda_row_mult*/,
+                                                    const Metadata* /*label_meta_override*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  if (wide_learner_ != nullptr) {
+    wide_learner_->RenewTreeOutputBreimanBinary(
+        tree, labels, weights, row_mult, prior, alpha, sigmoid,
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, leaf_ops_.get());
     return;
   }
   EnsureRootIndicesMaterialized();
@@ -7747,7 +7754,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
     adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                           gradients, hessians, /*is_first_tree=*/false,
                           metal_->indices_ptr, leaf_begin_, leaf_count_,
-                          is_constant_hessian_);
+                          is_constant_hessian_, refit_ignore_auto_max_delta_step_);
   }
   return tree.release();
 }
@@ -7801,7 +7808,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
       adv_->FitLinearLeaves(tree.get(), train_data_, config_, old_tree,
                             gradients, hessians, /*is_first_tree=*/false,
                             metal_->indices_ptr, leaf_begin_, leaf_count_,
-                            is_constant_hessian_);
+                            is_constant_hessian_, refit_ignore_auto_max_delta_step_);
     }
     return tree.release();
   }

@@ -726,6 +726,8 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
     header.append("merged_forest=");
     header.append(ForestTreeScalesToString(start_model, num_used_model));
     header.push_back('\n');
+  } else if (forest_scales_unknown_ && !average_output_ && num_trees > 0) {
+    header.append("merged_forest=unknown\n");
   } else if (HasMergedMemberTreesForRange(start_model, num_used_model)) {
     header.append("merged_members=");
     header.append(MergedMemberTreesToString(start_model, num_used_model));
@@ -1279,6 +1281,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // (assigned in both cases: an RF starts with true, and a merged forest is a plain sum)
   average_output_ = key_vals.count("average_output") > 0;
   forest_tree_scales_.clear();
+  forest_scales_unknown_ = false;
   merged_member_trees_.clear();
   if (key_vals.count("merged_forest")) {
     ParseForestTreeScales(key_vals["merged_forest"]);
@@ -1637,6 +1640,10 @@ std::string GBDT::ForestTreeScalesToString(int start_model, int end_model) const
 }
 
 void GBDT::ParseForestTreeScales(const std::string& text) {
+  if (text == "unknown") {
+    forest_scales_unknown_ = true;
+    return;
+  }
   constexpr int64_t kMaxTrees = 1 << 24;  // a corrupt count must not allocate all memory
   for (const auto& run : Common::Split(text.c_str(), ' ')) {
     const auto parts = Common::Split(run.c_str(), ':');
@@ -1656,8 +1663,14 @@ void GBDT::CheckLoadedForestTreeScales() {
   if (models_.empty()) {
     return;  // also the header of a binary model, whose trees follow
   }
-  if (!forest_tree_scales_.empty() && !merged_member_trees_.empty()) {
+  if ((!forest_tree_scales_.empty() || forest_scales_unknown_) && !merged_member_trees_.empty()) {
     Log::Fatal("Model file cannot specify both merged_forest and merged_members");
+  }
+  if (forest_scales_unknown_) {
+    if (average_output_ || !forest_tree_scales_.empty()) {
+      Log::Fatal("Model file has an invalid merged_forest=unknown entry");
+    }
+    return;
   }
   if (!forest_tree_scales_.empty()) {
     if (average_output_ || forest_tree_scales_.size() != models_.size()) {
@@ -1927,6 +1940,8 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->models_.resize(static_cast<size_t>(num_trees));
   if (HasForestTreeScalesForRange(start_model, end_model)) {
     cloned->forest_tree_scales_.assign(forest_tree_scales_.begin() + start_model, forest_tree_scales_.begin() + end_model);
+  } else if (forest_scales_unknown_ && !average_output_ && num_trees > 0) {
+    cloned->forest_scales_unknown_ = true;
   }
   if (HasMergedMemberTreesForRange(start_model, end_model)) {
     cloned->merged_member_trees_.assign(merged_member_trees_.begin() + start_model,
@@ -2319,19 +2334,80 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   // a sum and no average. Refit treats it as forests only if every member is one: the scales recorded below undo the
   // division. With other members (or softmax-margin merges) it is a boosted model. Forests merged before 1.5.0 can lack
   // the scales.
+  static const std::string kClassShare = " class_share";
+  const bool ref_is_class_share =
+      ref_obj_str.size() > kClassShare.size() &&
+      ref_obj_str.compare(ref_obj_str.size() - kClassShare.size(), kClassShare.size(), kClassShare) == 0;
   bool only_forests = !strided_members && !forest_shares_as_margins && !multiclass_softmax_output;
+  bool all_members_are_forests = only_forests;
   bool scales_known = true;
+  bool forest_policy_seen = false;
+  bool forest_policy_breiman = false;
+  double forest_policy_smoothing = 1.0;
+  bool forest_policy_boost_avg = true;
+  bool forest_policy_linear = false;
+  bool forest_policy_mismatch = false;
+  bool any_merged_forest_members = false;
   const GBDT* first_used = nullptr;
   for (int k = 0; k < K; ++k) {
     if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
-      const bool scales_known_k = members[k]->average_output_ || members[k]->HasForestTreeScales();
-      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters());
+      const bool has_merged_k = members[k]->HasMergedMemberTrees();
+      const bool merged_only_forests_k =
+          has_merged_k &&
+          std::all_of(members[k]->merged_member_trees_.begin(),
+                      members[k]->merged_member_trees_.end(),
+                      [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
+      const bool scales_known_k =
+          members[k]->average_output_ || members[k]->HasForestTreeScales() || merged_only_forests_k;
+      const bool is_forest_k =
+          scales_known_k || (!has_merged_k && members[k]->HasForestParameters());
+      all_members_are_forests = all_members_are_forests && is_forest_k;
+      only_forests = only_forests && is_forest_k;
       scales_known = scales_known && scales_known_k;
+      if (has_merged_k && merged_only_forests_k) {
+        any_merged_forest_members = true;
+      }
+      if (only_forests && !ref_is_class_share && !has_merged_k) {
+        double smooth_k = 1.0;
+        const bool breiman_k = members[k]->HasBreimanForestParameters(&smooth_k);
+        const bool boost_avg_k = members[k]->HasBoostFromAverage();
+        const bool linear_k = members[k]->IsLinear();
+        if (!forest_policy_seen) {
+          forest_policy_seen = true;
+          forest_policy_breiman = breiman_k;
+          forest_policy_smoothing = smooth_k;
+          forest_policy_boost_avg = boost_avg_k;
+          forest_policy_linear = linear_k;
+        } else if (breiman_k != forest_policy_breiman ||
+                   (breiman_k && std::fabs(smooth_k - forest_policy_smoothing) > 1e-12) ||
+                   boost_avg_k != forest_policy_boost_avg ||
+                   linear_k != forest_policy_linear) {
+          forest_policy_mismatch = true;
+        }
+      }
       first_used = (first_used == nullptr) ? members[k] : first_used;
     }
   }
-  if (only_forests && first_used != nullptr) {
+  // Heterogeneous forest merges (e.g. Breiman + Newton/honest/linear/different smoothing) track each
+  // member's leaf policy in merged_member_trees_ when every member's scale is known and the objective
+  // is compatible with GBDT-style member refit (not multiclass class_share). When any forest lacks
+  // recorded scales (pre-1.5 merged forest), keep only_forests=true so RF::BeginRefitTrees retains
+  // its missing-scale guard for decay_rate < 1.
+  if (only_forests && scales_known && !ref_is_class_share &&
+      (forest_policy_mismatch || any_merged_forest_members)) {
+    only_forests = false;
+  }
+  if ((only_forests || all_members_are_forests) && first_used != nullptr) {
     merged->loaded_parameter_ = first_used->FormatLoadedParameter();  // the first member can be a boosted one of weight 0
+  }
+  if (only_forests && (!scales_known || ref_is_class_share)) {
+    // Ensure a scaleless or class_share forest-only merge always retains boosting=rf even if
+    // first_used came from a heterogeneous merged forest whose loaded_parameter_ said gbdt.
+    const std::string from_gbdt = "[boosting: gbdt]";
+    const size_t pos_gbdt = merged->loaded_parameter_.find(from_gbdt);
+    if (pos_gbdt != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_gbdt, from_gbdt.size(), "[boosting: rf]");
+    }
   }
   if (!only_forests) {
     // With boosting=rf, refit would average the sum again and create an objective for class shares.
@@ -2339,6 +2415,11 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t pos = merged->loaded_parameter_.find(from);
     if (pos != std::string::npos) {
       merged->loaded_parameter_.replace(pos, from.size(), "[boosting: gbdt]");
+    }
+    const std::string from_breiman = "[rf_breiman_leaves: 1]";
+    const size_t pos_breiman = merged->loaded_parameter_.find(from_breiman);
+    if (pos_breiman != std::string::npos) {
+      merged->loaded_parameter_.replace(pos_breiman, from_breiman.size(), "[rf_breiman_leaves: 0]");
     }
     if (multiclass_softmax_output) {
       for (const char* ova_tag : {"[objective: multiclassova]", "[objective: multiclass_ova]",
@@ -2423,8 +2504,13 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
           const GBDT* member = members[job.member_idx];
           ForestTreeScale tree{job.eff_w, 0.0};
           if (!member->average_output_) {
-            const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
-            tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            if (member->HasForestTreeScales()) {
+              const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
+              tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            } else if (member->HasMergedMemberTrees()) {
+              const MergedMemberTree& inner = member->merged_member_trees_[job.tree_idx];
+              tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+            }
           }
           merged->forest_tree_scales_.push_back(tree);
         }
@@ -2434,9 +2520,12 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         for (const ForestTreeScale& tree : merged->forest_tree_scales_) {
           if (!tree.IsValid()) {  // a weight that underflows
             merged->forest_tree_scales_.clear();
+            merged->forest_scales_unknown_ = true;
             break;
           }
         }
+      } else if (only_forests && !scales_known) {
+        merged->forest_scales_unknown_ = true;
       } else if (!only_forests && member_scales_known) {
         for (int k = 0; k < K; ++k) {
           if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {

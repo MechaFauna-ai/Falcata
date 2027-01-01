@@ -352,7 +352,13 @@ class GBDT : public GBDTBase {
     models_ = std::vector<std::unique_ptr<Tree>>();
     const auto original_scales = std::move(forest_tree_scales_);
     forest_tree_scales_.clear();
+    const auto original_merged_members = std::move(merged_member_trees_);
     merged_member_trees_.clear();
+    const bool preserve_merged_forest_members =
+        original_merged_members.size() == original_models.size() &&
+        !original_merged_members.empty() &&
+        std::all_of(original_merged_members.begin(), original_merged_members.end(),
+                    [](const MergedMemberTree& e) { return IsForestMemberKind(e.kind); });
     if (!boost_from_average_bias_.empty() &&
         boost_from_average_iter_ >= 0 && boost_from_average_iter_ < total_iter) {
       for (int i = 0; i < total_iter; ++i) {
@@ -367,6 +373,9 @@ class GBDT : public GBDTBase {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
         if (original_scales.size() == original_models.size()) {
           forest_tree_scales_.push_back(original_scales[tree_idx]);
+        }
+        if (preserve_merged_forest_members) {
+          merged_member_trees_.push_back(original_merged_members[tree_idx]);
         }
         auto new_tree = std::unique_ptr<Tree>(new Tree(*(original_models[tree_idx].get())));
         models_.push_back(std::move(new_tree));
@@ -545,6 +554,7 @@ class GBDT : public GBDTBase {
     param_types.emplace("oob_early_stopping_window", "int");  // the same, above 0
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
+    bool has_rf_breiman_leaves = false;
     std::stringstream str_buf;
     str_buf << "{";
     for (const auto& line : lines) {
@@ -565,6 +575,9 @@ class GBDT : public GBDTBase {
       if (param == "use_quantized_grad" && value_str == "0" &&
           loaded_parameter_.find("[quant_mode: ") == std::string::npos) {
         continue;
+      }
+      if (param == "rf_breiman_leaves") {
+        has_rf_breiman_leaves = true;
       }
       auto iter = param_types.find(param);
       if (iter == param_types.end()) {
@@ -606,6 +619,19 @@ class GBDT : public GBDTBase {
         }
         str_buf << "]";
       }
+    }
+    // A pre-1.4 / LightGBM binary RF model file has no [rf_breiman_leaves: ...] entry because it used
+    // 1-step Newton leaves. Expose rf_breiman_leaves: false so refit() / refit_many() preserve those
+    // leaves instead of auto-enabling Breiman leaves when re-parsing Booster.params.
+    if (!has_rf_breiman_leaves &&
+        (average_output_ || loaded_parameter_.find("[boosting: rf]") != std::string::npos)) {
+      if (first) {
+        first = false;
+        str_buf << "\"";
+      } else {
+        str_buf << ",\"";
+      }
+      str_buf << "rf_breiman_leaves\": false";
     }
     str_buf << "}";
     return str_buf.str();
@@ -1210,6 +1236,10 @@ class GBDT : public GBDTBase {
   bool IsLinear() const override { return linear_tree_; }
 
   bool IsAverageOutput() const override { return average_output_; }
+
+  bool IsForestModel() const override { return average_output_ || HasForestParameters(); }
+
+  bool UsesBreimanBinaryRF() const override { return HasBreimanForestParameters(); }
 
   void ConvertAveragedToSum() override;
 
@@ -2104,6 +2134,8 @@ class GBDT : public GBDTBase {
   };
   /*! \brief One entry per tree if the model is a sum of merged random forests and nothing else. Refit needs them. */
   std::vector<ForestTreeScale> forest_tree_scales_;
+  /*! \brief Explicitly records that a merged forest has unrecoverable tree scales (blocks uniform 1/N inference on load). */
+  bool forest_scales_unknown_ = false;
   bool HasForestTreeScales() const {
     return !average_output_ && !forest_tree_scales_.empty() && forest_tree_scales_.size() == models_.size();
   }
@@ -2116,6 +2148,7 @@ class GBDT : public GBDTBase {
   void CopyForestStateFrom(const GBDT& other) {
     average_output_ = other.average_output_;
     forest_tree_scales_ = other.forest_tree_scales_;
+    forest_scales_unknown_ = other.forest_scales_unknown_;
   }
   std::string ForestTreeScalesToString(int start_model, int end_model) const;
   void ParseForestTreeScales(const std::string& text);

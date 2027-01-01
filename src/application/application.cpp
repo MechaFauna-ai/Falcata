@@ -221,6 +221,13 @@ void Application::InitTrain() {
   if (config_.boosting != std::string("rf") && boosting_->IsAverageOutput()) {
     boosting_->ConvertAveragedToSum();
   }
+  if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
+    const bool desired_breiman = boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+    config_.rf_breiman_leaves = desired_breiman;
+    config_.rf_breiman_leaves_from_auto = false;
+    config_.rf_breiman_leaves_inherit_mode =
+        (desired_breiman && !config_.CanAutoEnableBreimanBinaryRF()) ? 2 : 1;
+  }
   // load training data
   LoadData();
   if (config_.task == TaskType::kSaveBinary) {
@@ -304,6 +311,13 @@ void Application::Predict() {
     }
     train_metric_.clear();
     AdoptOrdinalThresholds(&config_, *boosting_);
+    if (config_.rf_breiman_leaves_from_auto && boosting_->NumberOfTotalModel() > 0 && boosting_->IsForestModel()) {
+      const bool desired_breiman = boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+      config_.rf_breiman_leaves = desired_breiman;
+      config_.rf_breiman_leaves_from_auto = false;
+      config_.rf_breiman_leaves_inherit_mode =
+          (desired_breiman && !config_.CanAutoEnableBreimanBinaryRF()) ? 2 : 1;
+    }
     ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
     objective_fun_.reset(ObjectiveFunction::CreateObjectiveFunction(config_.objective,
                                                                     config_));

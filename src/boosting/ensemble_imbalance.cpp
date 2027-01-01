@@ -1192,7 +1192,23 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
       const std::string v = get_low(key);
       return v == "true" || v == "1" || v == "yes" || v == "on";
     };
+    auto is_positive = [&](const char* key) -> bool {
+      const std::string v = get_low(key);
+      if (v.empty()) return false;
+      double val = 0.0;
+      return (*Common::AtofPrecise(v.c_str(), &val) == '\0') && std::isfinite(val) && val > 0.0;
+    };
     const std::string sa = get_low("split_axis");
+    const std::string qm = get_low("quant_mode");
+    const std::string mvp = get_low("missing_value_policy");
+    const std::string esm = get_low("era_split_mode");
+    const std::string obj = get_low("objective");
+    const bool quantized = (!qm.empty() && qm != "none" && qm != "auto") ||
+                           ((qm.empty() || qm == "auto") && is_true("use_quantized_grad"));
+    const bool unsupported_obj = (obj == "regression_l1" || obj == "l1" || obj == "mae" ||
+                                  obj == "mean_absolute_error" || obj == "huber" || obj == "fair" ||
+                                  obj == "quantile" || obj == "multi_quantile" || obj == "mape" ||
+                                  obj == "mean_absolute_percentage_error");
     if (tm == "vector_leaf" ||
         tg == "oblivious" || tg == "symmetric" || tg == "oblivious_trees" ||
         is_true("linear_tree") ||
@@ -1202,7 +1218,14 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
         !get_low("interaction_constraints").empty() ||
         is_true("honest") ||
         is_true("pgbm_leaf_variance") ||
-        is_true("rf_breiman_leaves")) {
+        quantized ||
+        is_positive("post_prune_gamma") ||
+        (!mvp.empty() && mvp != "default_direction") ||
+        (!esm.empty() && esm != "none") ||
+        is_positive("cegb_penalty_split") ||
+        !get_low("cegb_penalty_feature_lazy").empty() ||
+        !get_low("cegb_penalty_feature_coupled").empty() ||
+        unsupported_obj) {
       return "cpu";
     }
   }

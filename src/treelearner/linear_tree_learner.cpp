@@ -472,7 +472,8 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, const Tre
   const double shrinkage = tree->shrinkage();
   const double decay_rate = this->config_->refit_decay_rate;
   const double linear_lambda = this->config_->linear_lambda;
-  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*this->config_);
+  const double max_delta_step =
+      LinearLeafSolver::EffectiveLinearMaxDeltaStep(*this->config_, this->refit_ignore_auto_max_delta_step_);
   const double min_sum_hessian = this->config_->min_sum_hessian_in_leaf;
   const double learning_rate = this->config_->learning_rate;
   const bool use_hessian_prior =

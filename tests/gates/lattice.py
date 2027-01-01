@@ -1322,7 +1322,8 @@ def build_cells():
         "min_data_in_leaf": 5,
     }
     for base, profile, base_params in [
-        ("imbalanced/rf-bagged", "imbalanced", rf_bag),
+        ("imbalanced/rf-bagged", "imbalanced", {**rf_bag, "rf_breiman_leaves": False}),
+        ("imbalanced/rf-bagged-breiman", "imbalanced", rf_bag),
         ("graph/rf-fixedpoint-bagged", "graph", {**rf_bag, "quant_mode": "fixedpoint"}),
         ("dense/rf-l1-bagged", "dense", {**rf_bag, "objective": "regression_l1"}),
     ]:
@@ -1385,8 +1386,15 @@ def build_cells():
         ),
         ("r08a-ic", "dense", route_ic, 25, {}),
         ("r08b-ic-bynode", "dense", {**route_ic, "feature_fraction_bynode": 0.6}, 25, {}),
-        ("r09a-rf-g4", "imbalanced", {**route_rf, "cuda_plan": "auto,forest_group:4"}, 25, {}),
+        (
+            "r09a-rf-g4",
+            "imbalanced",
+            {**route_rf, "rf_breiman_leaves": False, "cuda_plan": "auto,forest_group:4"},
+            25,
+            {},
+        ),
         ("r09b-rf-mc", "rare-mc-b", route_rf, 10, {}),
+        ("r09c-rf-g4-breiman", "imbalanced", {**route_rf, "cuda_plan": "auto,forest_group:4"}, 25, {}),
         ("r12-vector", "vector-leaf", {"num_leaves": 31, "max_depth": -1}, 25, {}),
         ("r13a-l1", "dense", {"lambda_l1": 1.0}, 25, {}),
         ("r13b-smooth", "dense", {"path_smooth": 5.0}, 25, {}),

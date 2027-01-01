@@ -201,6 +201,9 @@ class TreeLearner {
   /*! \brief Skip host readback inside RenewTreeOutputForClass when caller blends CUDA leaf outputs on device. */
   virtual void SetSkipRenewalHostSync(bool /*skip*/) const {}
 
+  /*! \brief Ignore automatic GBDT max_delta_step during refit of forest members inside merged ensembles. */
+  void SetRefitIgnoreAutoMaxDeltaStep(bool ignore) const { refit_ignore_auto_max_delta_step_ = ignore; }
+
   virtual void RenewTreeOutputVector(Tree* /*tree*/, const ObjectiveFunction* /*obj*/,
                                      const double* /*train_score*/) const {
     Log::Fatal("RenewTreeOutputVector is not implemented for this tree learner.");
@@ -228,7 +231,8 @@ class TreeLearner {
                                             data_size_t /*total_num_data*/,
                                             const data_size_t* /*bag_indices*/,
                                             data_size_t /*bag_cnt*/,
-                                            const uint8_t* /*cuda_row_mult*/ = nullptr) const {}
+                                            const uint8_t* /*cuda_row_mult*/ = nullptr,
+                                            const Metadata* /*label_meta_override*/ = nullptr) const {}
 
   /*!
    * \brief Compute and attach PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method variance
@@ -281,6 +285,8 @@ class TreeLearner {
   const Metadata* label_metadata_ = nullptr;
   /*! \brief See SetTrainableTargets */
   std::vector<bool> trainable_targets_;
+  /*! \brief See SetRefitIgnoreAutoMaxDeltaStep */
+  mutable bool refit_ignore_auto_max_delta_step_ = false;
 };
 
 }  // namespace Falcata
