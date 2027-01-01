@@ -3078,7 +3078,7 @@ bool Dataset::GetIntField(const char* field_name, data_size_t* out_len,
     *out_ptr = metadata_.constraint_groups();
     *out_len = (*out_ptr != nullptr) ? num_data_ : 0;
   } else if (name == "_label_index") {
-    *out_ptr = &label_idx_;
+    *out_ptr = &file_label_idx_;
     *out_len = 1;
   } else {
     return false;

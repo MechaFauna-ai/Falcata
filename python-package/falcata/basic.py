@@ -3399,9 +3399,11 @@ class Dataset:
                 idx = self.get_field("_label_index")
                 assert idx is not None
                 actual_index = int(idx[0])
-                if file_index is not None and actual_index != file_index:
+                # A binary cache selects no text column. Keep the original position across cache loads.
+                if file_index is None:
+                    file_index = actual_index
+                elif actual_index >= 0 and actual_index != file_index:
                     raise _LabelColumnChanged("Cannot change label_column on rebuild. Create a new Dataset instead.")
-                file_index = actual_index
         elif _is_scipy_csr(data_obj):
             self.__init_from_csr(csr=_canonical_sparse(data_obj), params_str=params_str, ref_dataset=ref_dataset)
         elif _is_scipy_csc(data_obj):
