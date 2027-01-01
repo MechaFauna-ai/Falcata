@@ -19,6 +19,44 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,
   `feature_fraction_bylevel`, `gbm_step`, `strict_params`, and `get_version_info()`. Retained `FitManyModelSet` objects
   and fitted estimators serialize cleanly via `pickle` and `copy.deepcopy` (`FLFM v1`, #1492, #1516).
+- Added: `Dataset` and `predict` take AnnData objects and SciPy's sparse arrays directly in Python, and the R package takes
+  `SummarizedExperiment`. On CUDA, `cuda_compressed_sparse_columns=true` keeps sparse columns compressed on the GPU; it is
+  off by default (#1112).
+- Added: `falcata.xgbtrain` and `falcata.use_in_scDblFinder()` in the R package run scDblFinder on Falcata (#1114).
+- Added: `RandomSurvivalForest` has the split rules `cindex` and `maxstat` and feature blocks as in blockForest, on CPU and
+  CUDA, and there are `uno_concordance_index` and Breslow survival curves for boosted Cox models (#1113).
+- Added: `Ensemble` trains ranking objectives on the CPU, and `predict_many` works without a GPU (#1242).
+- Added: batched `cv` and `Ensemble` on CUDA spread folds and members over several GPUs with `num_gpu > 1` (#1085).
+- Added: the CUDA predictor takes models with sparse oblique splits (#1258), and the standalone functions that fit ensemble
+  weights and group-balanced blends can run on CUDA (#1481).
+- Added: `l2_eval_mode="nested"` of `DiverseEnsemble` decides whether to keep the residual stacker
+  (`meta_learner="gbdt_residual"` or `"auto"`) on folds that its first level has not seen. The default is still `"fast"`
+  (#1144).
+- Added: portable ARM64 source builds include code for Jetson Thor (`sm_110`) if the compiler supports it (#1189, #1212). On
+  integrated GPUs that can read ordinary host memory, such as Thor, dense data is binned in place (#1187), and GPU memory
+  limits follow the free memory of the machine (#1236). CPU histograms on ARM64 use NEON (#1193, #1231).
+- Faster: default (non-quantized) CUDA training on dense matrices with many zeros uses dense rows up to an average bin
+  sparsity of 65% (25% before) if they fit in a quarter of the GPU memory, and validation matrices with sparse columns are
+  binned on the GPU too. On 2.4 million rows with 366 features, a round took 4.1 ms instead of 7.1 ms (#1161).
+- Faster: CPU prediction with `compress("auto")` models on float64 input, NumPy's default, was 4.7 times as fast as before in
+  a test with 1,000 trees. Predictions are unchanged (#1223).
+- Fixed (**models change**): with missing values, `monotone_constraints_method=intermediate` and `advanced` could break a
+  constraint on the CPU. In a test, 40 of 80 models of 1.4.0 did, and none do now (#1526).
+- Fixed: training in a forked process (the default start method of `multiprocessing` on Linux up to Python 3.13) hung if the
+  parent had trained with several threads before and GNU OpenMP is used, as in the Linux wheels (#1541).
+- Fixed: continuing `gbdt` or `dart` training from a random forest (`init_model`) added up the forest's trees instead of
+  averaging them: with labels around 50, a model predicted 611 on average. `task=refit` of a random forest on the
+  command line treated it as a boosted model (#1482).
+- Fixed: trainings in several threads of one process shared `num_threads`, which could crash with different values (#1539),
+  the label gains of ranking objectives and NDCG (#1242), and `cuda_precision` (#1540). Each now has its own. Concurrent
+  CUDA trainings could also stop with stream capture errors (#1542).
+- Changed: `linear_tree=true` with several machines is an error. Each machine trained alone on its own rows before, in some
+  cases without a warning (#1504).
+- Fixed: `refit` of models trained with `bagging_by_query=true` and active bagging (`bagging_fraction < 1` and
+  `bagging_freq > 0`) failed or used the gradients of a part of the rows (#1498).
+- Fixed: a text model cut off in its header loaded as a model without trees; it is now an error (#1541).
+- Fixed: `Dataset` takes a list of arrays of type float16, int8, uint8, int16 or uint16 (#1225).
+- Fixed: running out of memory in an aligned allocation on the CPU raises an error instead of crashing (#1297).
 - Changed: training on several GPUs without a depth limit now grows a whole level of the tree at a time, as one GPU
   already does, with the same trees as before. On 2 L40S GPUs, 100 trees on 3 million rows take 0.56 s instead of
   3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
