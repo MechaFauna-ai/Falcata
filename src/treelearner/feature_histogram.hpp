@@ -1509,8 +1509,9 @@ class HistogramPool {
           ref_feature_meta[i].penalty = 1.0;
         }
         ref_feature_meta[i].rand = Random(static_cast<int>(static_cast<uint32_t>(config->extra_seed) + static_cast<uint32_t>(i)));
+        // not with the Dataset's fields alone: a learner may have set its own (voting: per-machine limits)
+        ref_feature_meta[i].config = config;
       }
-      ref_feature_meta[i].config = config;
     }
   }
 

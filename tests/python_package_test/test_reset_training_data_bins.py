@@ -157,3 +157,28 @@ def test_validation_data_using_other_columns_is_refused(device, categorical):
         booster.add_valid(_data(_columns(100, 1, categorical), params, categorical_feature=categorical), "bad")
     booster.update()
     assert booster.eval_valid() == []
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_same_column_of_another_kind_is_refused(device):
+    """3 categories and their NaN bin against 4 numbers: equally many bins of the one column."""
+    params = _params(device)
+    categories, numbers = (np.arange(200) % 3.0).reshape(-1, 1), (np.arange(200) % 4.0).reshape(-1, 1)
+    for x, categorical, other, other_categorical in ((categories, [0], numbers, []), (numbers, [], categories, [0])):
+        booster = flc.Booster(params, _data(x, params, categorical_feature=categorical))
+        bad = _data(other, params, categorical_feature=other_categorical)
+        with pytest.raises(flc.basic.FalcataError, match="different bin mappers"):
+            booster.add_valid(bad, "bad")
+        with pytest.raises(flc.basic.FalcataError, match="different bin mappers"):
+            booster.update(train_set=bad)
+        booster.update()
+        assert booster.eval_valid() == []
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_validation_data_is_checked_before_its_metrics_read_it(device):
+    """A ranking metric fails on data without groups: the bins are refused first."""
+    params = _params(device, objective="lambdarank", metric="ndcg")
+    booster = flc.Booster(params, _data(_columns(200, 0, []), params, group=[20] * 10))
+    with pytest.raises(flc.basic.FalcataError, match="different bin mappers"):
+        booster.add_valid(_data(_columns(100, 1, []), params), "bad")

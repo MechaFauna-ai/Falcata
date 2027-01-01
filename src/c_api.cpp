@@ -791,6 +791,10 @@ void Booster::AddValidData(const Dataset* valid_data) {
   const ScopedOmpNumThreads omp_guard(config_.num_threads);
   RequireTrainData("add validation data");
   CheckTrainDataUnchanged();
+  // before anything reads the new Dataset
+  if (!train_data_->CheckAlign(*valid_data)) {
+    Log::Fatal("Cannot add validation data, since it has different bin mappers with training data");
+  }
   // register the validation set only after GBDT accepted it: a rejected one (other bin mappers, ...) used to stay
   // in valid_data_, so a later objective reset built metrics on it after the caller had freed the Dataset
   // (heap-use-after-free) and GBDT and the Booster disagreed on the number of validation sets

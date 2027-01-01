@@ -960,7 +960,6 @@ bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
   small_node_max_bin_ = 0;
   small_node_cat_bins_ = 0;
   small_node_has_sparse_ = false;
-  const std::vector<FeatureMetainfo>& metas = histogram_pool_.feature_metas();
   for (int i = 0; i < num_features_; ++i) {
     const BinMapper* mapper = train_data_->FeatureBinMapper(i);
     if (mapper->num_bin() > (1 << 16)) {
@@ -974,11 +973,6 @@ bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
     }
     if (mapper->bin_type() == BinType::CategoricalBin) {
       small_node_cat_bins_ += mapper->num_bin();
-    }
-    // new training data with the same bin bounds can have other most frequent bins; the histogram path then keeps
-    // reading its histograms with the old data's offsets
-    if (!metas.empty() && (metas[i].offset == 1) != (mapper->GetMostFreqBin() == 0)) {
-      return false;
     }
     // The left-to-right scan leaves the unstored bin 0 out of its sums when zeros are missing but bin 0 is not the
     // zero bin, so the sums of such a split are not those of the leaf's rows, which SmallNodeSearch relies on.
