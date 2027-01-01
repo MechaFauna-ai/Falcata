@@ -45,6 +45,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   existing saved models and pickles keep their original leaf type across `refit` / `refit_many` / CLI continuation.
   CUDA and Metal wide learners (`wide_bynode_histograms` and custom per-node sampling) now support `rf_breiman_leaves`
   natively on device.
+- Fixed: after training data is released, `reset_parameter` keeps the model's other settings. Copies and saved
+  models retain their objective and boosting type, and refitting a binary forest keeps its leaf type (#1609, #1610).
 - **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
   each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
   34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on

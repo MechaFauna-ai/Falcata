@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <sstream>
@@ -1768,7 +1769,7 @@ void GBDT::ParseMergedMemberTrees(const std::string& text) {
 bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
   bool is_breiman = false;
   double smoothing = 1.0;
-  if (config_ != nullptr) {
+  if (HasModelConfig()) {
     is_breiman = config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
                  (config_->objective == std::string("binary") ||
                   config_->objective == std::string("binary_logloss")) &&
@@ -1804,7 +1805,7 @@ bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
 }
 
 double GBDT::MemberLearningRate() const {
-  if (config_ != nullptr && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
+  if (HasModelConfig() && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
     // DART's shrinkage_rate_ is that of its last iteration, lowered by the trees dropped there
     return HasDartParameters() ? BatchedShrinkage(config_->learning_rate, config_->trees_per_gradient) : TreeShrinkage();
   }
@@ -1841,41 +1842,82 @@ double GBDT::MemberLearningRate() const {
   return 0.0;
 }
 
-std::string GBDT::FormatLoadedParameter() const {
-  if (config_ != nullptr) {
-    std::string param_dump = config_->ToString();
-    if (config_->device_type_from_auto) {
-      // the device was chosen by the unset-means-auto probe on THIS machine;
-      // a saved model is device-portable and must not pin that choice
-      const std::string from = "[device_type: " + config_->device_type + "]";
-      const size_t pos = param_dump.find(from);
-      if (pos != std::string::npos) {
-        param_dump.replace(pos, from.size(), "[device_type: cpu]");
-      }
+static std::string FormatModelParameters(const Config& config) {
+  std::string param_dump = config.ToString();
+  if (config.device_type_from_auto) {
+    // the device was chosen by the unset-means-auto probe on THIS machine;
+    // a saved model is device-portable and must not pin that choice
+    const std::string from = "[device_type: " + config.device_type + "]";
+    const size_t pos = param_dump.find(from);
+    if (pos != std::string::npos) {
+      param_dump.replace(pos, from.size(), "[device_type: cpu]");
     }
-    if (config_->trees_per_gradient > 1) {
-      // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
-    }
-    if (config_->oob_early_stopping_window > 0) {
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[oob_early_stopping_window: " + std::to_string(config_->oob_early_stopping_window) + "]\n";
-    }
-    if (!config_->target_weights.empty()) {
-      // also [no-save]: target_weights is only valid together with it, and loaded parameters can be reused
-      if (!param_dump.empty() && param_dump.back() != '\n') {
-        param_dump += '\n';
-      }
-      param_dump += "[tree_mode: " + config_->tree_mode + "]\n";
-    }
-    return param_dump;
   }
-  return loaded_parameter_;
+  if (config.trees_per_gradient > 1) {
+    // a [no-save] parameter, written only when it shaped the trees: refit needs their shrinkage
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[trees_per_gradient: " + std::to_string(config.trees_per_gradient) + "]\n";
+  }
+  if (config.oob_early_stopping_window > 0) {
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[oob_early_stopping_window: " + std::to_string(config.oob_early_stopping_window) + "]\n";
+  }
+  if (!config.target_weights.empty()) {
+    // also [no-save]: target_weights is only valid together with it, and loaded parameters can be reused
+    if (!param_dump.empty() && param_dump.back() != '\n') {
+      param_dump += '\n';
+    }
+    param_dump += "[tree_mode: " + config.tree_mode + "]\n";
+  }
+  return param_dump;
+}
+
+std::string GBDT::FormatLoadedParameter() const {
+  return HasModelConfig() ? FormatModelParameters(*config_) : loaded_parameter_;
+}
+
+std::string GBDT::ParametersAfterReset(
+    const Config& config, const std::unordered_map<std::string, std::string>& requested) const {
+  if (loaded_parameter_.empty()) return {};
+  const auto key_of = [](const std::string& line) {
+    const auto sep = line.find(": ");
+    return sep != std::string::npos && sep > 1 && line.front() == '[' && line.back() == ']'
+               ? line.substr(1, sep - 1) : std::string();
+  };
+  // Serialize validated values, including aliases, in the same form as a newly trained model.
+  std::map<std::string, std::string> replacements;
+  std::istringstream normalized(FormatModelParameters(config));
+  std::string line;
+  while (std::getline(normalized, line)) {
+    const auto key = key_of(line);
+    if (requested.count(key)) replacements[key] = line;
+  }
+  // These optional entries disappear from the serializer at their default values.
+  for (const auto* key : {"trees_per_gradient", "oob_early_stopping_window"}) {
+    if (requested.count(key)) replacements.emplace(key, "");
+  }
+  std::string result;
+  std::istringstream stored(loaded_parameter_);
+  while (std::getline(stored, line)) {
+    auto replacement = replacements.find(key_of(line));
+    if (replacement != replacements.end()) {
+      line = replacement->second;
+      replacements.erase(replacement);
+      if (line.empty()) continue;
+    }
+    result += line;
+    if (!stored.eof()) result += '\n';
+  }
+  for (const auto& entry : replacements) {
+    if (entry.second.empty()) continue;
+    if (!result.empty() && result.back() != '\n') result += '\n';
+    result += entry.second + "\n";
+  }
+  return result;
 }
 
 std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) const {

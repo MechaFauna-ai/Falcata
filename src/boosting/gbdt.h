@@ -429,6 +429,13 @@ class GBDT : public GBDTBase {
   */
   void ResetConfig(const Config* gbdt_config) override;
 
+  std::string ParametersAfterReset(const Config& config,
+                                   const std::unordered_map<std::string, std::string>& requested) const;
+  void CommitDetachedParameters(std::string stored) noexcept {
+    loaded_parameter_.swap(stored);
+    detached_reset_ = true;
+  }
+
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
   void SetFeatureViews(const std::vector<const Dataset*>& views) override;
@@ -2156,8 +2163,10 @@ class GBDT : public GBDTBase {
   void CheckLoadedForestTreeScales();
   bool HasForestParameters() const { return FormatLoadedParameter().find("[boosting: rf]") != std::string::npos; }
   bool HasDartParameters() const { return FormatLoadedParameter().find("[boosting: dart]") != std::string::npos; }
+  // A runtime config installed by a detached reset does not describe how the trees were trained.
+  bool HasModelConfig() const { return config_ != nullptr && !detached_reset_; }
   bool HasBoostFromAverage() const {
-    if (config_ != nullptr) {
+    if (HasModelConfig()) {
       return config_->boost_from_average;
     }
     return FormatLoadedParameter().find("[boost_from_average: 0]") == std::string::npos;
@@ -2221,6 +2230,7 @@ class GBDT : public GBDTBase {
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;
+  bool detached_reset_ = false;
   std::vector<std::string> strided_member_objectives_;
   /*! \brief loaded from FALB without the structural-stats section */
   bool falb_without_stats_ = false;

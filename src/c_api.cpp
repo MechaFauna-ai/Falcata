@@ -402,6 +402,7 @@ void Booster::ResetConfig(const char* parameters) {
   InvalidateDevicePredictor();
   CheckTrainDataUnchanged();
   auto param = Config::Str2Map(parameters);
+  const auto requested = train_data_ == nullptr ? param : decltype(param){};
   // Config::Set reads an unset device_type as "auto" (cuda when a GPU is usable), and a reset's map holds only the
   // reset keys: carry the booster's device, or a reset of a device_type=cpu booster would build CUDA objects (an
   // objective-named reset then builds a CUDA objective for a CPU booster and its cpu Dataset). The other keys
@@ -777,6 +778,12 @@ void Booster::ResetConfig(const char* parameters) {
       }
     }
 
+    // A detached booster validates runtime changes against defaults. Persist only the caller's keys.
+    const bool detached = gbdt != nullptr && train_data_ == nullptr;
+    std::string stored;
+    if (detached) {
+      stored = gbdt->ParametersAfterReset(config_, requested);
+    }
     boosting_->ResetConfig(&config_);
     if (gbdt != nullptr && train_data_ == nullptr && param.count("oob_early_stopping_window") > 0 &&
         config_.oob_early_stopping_window != gbdt->oob_early_stopping().window()) {
@@ -787,6 +794,9 @@ void Booster::ResetConfig(const char* parameters) {
     }
     ordinal_thresholds_auto_ = next_ordinal_thresholds_auto;
     ordinal_requested_sketch_outputs_ = next_ordinal_requested_sketch_outputs;
+    if (detached) {
+      gbdt->CommitDetachedParameters(std::move(stored));
+    }
   } catch (...) {
     config_ = previous_config;
     ordinal_thresholds_auto_ = prev_ordinal_thresholds_auto;
