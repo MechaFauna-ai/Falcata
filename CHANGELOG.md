@@ -603,7 +603,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   training and model changes.
 - Known problems: copies and saved files of a model after `reset_parameter` have default parameters, which `refit` of them
   follows (#1609); binary random forests can predict exactly 1.0 with rare positives unless `rf_breiman_leaves=true` is
-  set (#1594); deep training with `quant_mode="none"` can be 3 to 7% slower than in 1.4.0 (#1608).
+  set (#1594); deep training with the default `quant_mode="none"` can be 3 to 7% slower than in
+  1.4.0 on some small datasets (#1608).
 
 ## [1.4.0] - 2026-12-19
 

@@ -52,7 +52,7 @@ if [ "$BRANCH" = "$RELEASE_BRANCH" ]; then
 else
   bad "on master or release/X.Y" "on branch $BRANCH"
 fi
-if ! git fetch --quiet origin; then
+if ! git fetch --quiet origin "+refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH"; then
   bad "synced with origin" "git fetch origin failed"
 elif [ "$HEAD_SHA" = "$(git rev-parse "origin/$RELEASE_BRANCH")" ]; then
   say "synced with origin" ok
@@ -163,7 +163,7 @@ else
     bad "hosted CI on HEAD" "missing required workflows: $MISSING_REQ ($GREEN/$TOTAL green)"
     # the one required workflow with a workflow_dispatch trigger
     if [[ ", $MISSING_REQ, " == *", CUDA Build, "* ]]; then
-      echo "  start the missing CUDA build: gh workflow run 'CUDA Build' --ref $RELEASE_BRANCH"
+      echo "  start the missing CUDA build: gh workflow run \"CUDA Build\" --ref $RELEASE_BRANCH"
     fi
   else
     bad "hosted CI on HEAD" "$GREEN/$TOTAL green, $INCOMPLETE in-progress (use --wait for in-flight runs)"
