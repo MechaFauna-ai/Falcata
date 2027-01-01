@@ -404,6 +404,10 @@ class MultiGPUValidMeanBarrier {
   static std::vector<int> ResolveGPUList(int num_gpu, const std::string& gpu_device_id_list,
                                          int default_gpu_id, int device_count_override = -1);
 
+  /*! \brief Refuses a member that names another card than `dev`, which holds the data of an ensemble on one card.
+   *  `members` is in training order. */
+  static void ValidateSingleGPUMemberDevices(const std::vector<EnsembleMemberSpec>& members, int dev);
+
   /*! \brief LPT cost-balanced assignment of K members across G GPU shards. */
   static std::vector<std::vector<int>> PlanMultiGPUShards(const std::vector<EnsembleMemberSpec>& members,
                                                           const std::string& base_params,

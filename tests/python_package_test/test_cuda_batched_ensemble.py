@@ -2287,15 +2287,34 @@ def test_cuda_binary_all_zero_weights_init_score_finite():
     assert np.all(np.isfinite(preds))
 
 
-@cuda_only
-@pytest.mark.parametrize("key", ["gpu_device_id", "gpu_device_id_list"])
-def test_member_on_another_device_than_the_ensemble_is_refused(key):
+def _fit_with_member_devices(overrides, pack="lockstep"):
     X, y = _make_regression_data(n=200, f=5)
+    data = flc.Dataset(X, label=y).construct()
     params = {"objective": "regression", "device_type": "cuda", "verbosity": -1}
     members = flc.Bags(k=2, rows=None, seeds="per_member", base_seed=1)
-    data = flc.Dataset(X, label=y, params=dict(params))
-    refused = flc.Ensemble(params=params, members=members, overrides={key: [0, 1]}, num_boost_round=2)
-    with pytest.raises(flc.basic.FalcataError, match=f"member 1 sets {key}=1"):
-        refused.fit(data)
-    # the ensemble's own device may be named
-    flc.Ensemble(params=params, members=members, overrides={key: [0, 0]}, num_boost_round=2).fit(data)
+    flc.Ensemble(params=params, members=members, overrides=overrides, pack=pack, num_boost_round=2).fit(data)
+
+
+@cuda_only
+@pytest.mark.parametrize(
+    ("overrides", "refused"),
+    [
+        ({"gpu_device_id": [0, 1]}, "member 1 .* sets gpu_device_id=1,"),
+        ({"gpu_device_id_list": [0, 1]}, "member 1 .* sets gpu_device_id_list=1,"),
+    ],
+)
+def test_member_on_another_device_than_the_ensemble_is_refused(overrides, refused):
+    with pytest.raises(flc.basic.FalcataError, match=refused):
+        _fit_with_member_devices(overrides)
+
+
+@cuda_only
+def test_refused_member_is_counted_in_training_order():
+    # bucketed packing trains the larger second member first
+    with pytest.raises(flc.basic.FalcataError, match=r"member 0 \(in training order\) sets gpu_device_id=1,"):
+        _fit_with_member_devices({"num_leaves": [7, 31], "gpu_device_id": [0, 1]}, pack="bucketed")
+
+
+@cuda_only
+def test_member_may_name_the_ensembles_own_device():
+    _fit_with_member_devices({"gpu_device_id_list": ["0,", "0,0"]})
