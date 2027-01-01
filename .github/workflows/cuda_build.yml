@@ -14,6 +14,7 @@ on:
   push:
     branches:
       - master
+      - 'release/**'
     paths:
       - '.github/workflows/cuda_build.yml'
       - 'CMakeLists.txt'
@@ -26,6 +27,7 @@ on:
   pull_request:
     branches:
       - master
+      - 'release/**'
     types: [labeled, opened, reopened, synchronize]
   workflow_dispatch:
 

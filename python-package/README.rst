@@ -58,9 +58,9 @@ What makes it fast
   for in-process feature-parallel) to scale across 1–8 NVIDIA GPUs on Linux
   with near-complete single-GPU CUDA feature parity (see ``MULTI_GPU.md`` for
   the remaining single-GPU-only exceptions; Windows CUDA builds are single-GPU
-  only, and macOS uses single-GPU Apple Silicon Metal). On 200M × 64F, 8× RTX
-  PRO 6000 PCIe scales **8.21×** (no NVLink required) and 8× H100 SXM NVLink
-  scales **6.76×**, both with measured ``pred_head_max_diff = 0.0``.
+  only, and macOS uses single-GPU Apple Silicon Metal). On 200M × 64F, 8× H100
+  SXM NVLink scaled **6.76×** in a first, provisional measurement. NVLink is
+  not required.
 - **Native Apple Silicon Metal GPU backend** — on M1–M5+ Macs
   (``device_type="metal"`` / ``device="metal"``), runs single-command-buffer
   device trees, quantized and full-precision integer histograms, concurrent

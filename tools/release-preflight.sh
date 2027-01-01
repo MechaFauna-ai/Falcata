@@ -34,23 +34,30 @@ bad() { say "$1" "FAIL: $2"; FAIL=1; }
 HEAD_SHA=$(git rev-parse HEAD)
 echo "release preflight on $(git rev-parse --short HEAD)"
 
-# 1. clean tree, on master, in sync with origin
+# the release branch: release/X.Y of this version, or master
+BRANCH=$(git branch --show-current)
+RELEASE_BRANCH="release/$(tr -d '[:space:]' < VERSION.txt | cut -d. -f1,2)"
+if [ "$BRANCH" != "$RELEASE_BRANCH" ]; then
+  RELEASE_BRANCH=master
+fi
+
+# 1. clean tree, on the release branch, in sync with origin
 if [ -z "$(git status --porcelain)" ]; then
   say "working tree clean" ok
 else
   bad "working tree clean" "uncommitted or untracked files present"
 fi
-if [ "$(git branch --show-current)" = "master" ]; then
-  say "on master" ok
+if [ "$BRANCH" = "$RELEASE_BRANCH" ]; then
+  say "on $RELEASE_BRANCH" ok
 else
-  bad "on master" "on branch $(git branch --show-current)"
+  bad "on master or release/X.Y" "on branch $BRANCH"
 fi
-if ! git fetch --quiet origin; then
+if ! git fetch --quiet origin "+refs/heads/$RELEASE_BRANCH:refs/remotes/origin/$RELEASE_BRANCH"; then
   bad "synced with origin" "git fetch origin failed"
-elif [ "$HEAD_SHA" = "$(git rev-parse origin/master)" ]; then
+elif [ "$HEAD_SHA" = "$(git rev-parse "origin/$RELEASE_BRANCH")" ]; then
   say "synced with origin" ok
 else
-  bad "synced with origin" "HEAD != origin/master"
+  bad "synced with origin" "HEAD != origin/$RELEASE_BRANCH"
 fi
 
 # 2. version consistency, and the target version must be new on prod PyPI
@@ -84,7 +91,7 @@ else
   bad "pre-commit --all-files" "see ${TMPDIR:-/tmp}/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit (the newest master run of each workflow:
+# 4. hosted CI green on this exact commit (the newest run of each workflow:
 #    push runs, and for a required workflow also runs started by hand). Each
 #    required name must belong to exactly one workflow on GitHub, and runs count
 #    by that workflow's ID. A required workflow that is switched off
@@ -103,7 +110,7 @@ required_workflows() {
 ci() {
   local runs
   # --event takes one event only, so the events are picked here
-  runs=$(gh run list --branch master --commit "$HEAD_SHA" --limit 200 \
+  runs=$(gh run list --branch "$RELEASE_BRANCH" --commit "$HEAD_SHA" --limit 200 \
     --json event,headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
     --jq '.') || return 1
   echo "$runs" | jq -c --argjson req "$REQ" \
@@ -156,7 +163,7 @@ else
     bad "hosted CI on HEAD" "missing required workflows: $MISSING_REQ ($GREEN/$TOTAL green)"
     # the one required workflow with a workflow_dispatch trigger
     if [[ ", $MISSING_REQ, " == *", CUDA Build, "* ]]; then
-      echo '  start the missing CUDA build: gh workflow run "CUDA Build" --ref master'
+      echo "  start the missing CUDA build: gh workflow run \"CUDA Build\" --ref $RELEASE_BRANCH"
     fi
   else
     bad "hosted CI on HEAD" "$GREEN/$TOTAL green, $INCOMPLETE in-progress (use --wait for in-flight runs)"
