@@ -4218,15 +4218,16 @@ class Dataset:
         return self._label_matrix_cache[2]
 
     def _free_handle_to_rebuild(self) -> "Dataset":
-        """Free the handle of a Dataset that is constructed again from its raw data, keeping all of its labels.
-
-        ``self._raw_label`` holds them if the user gave them. If they came from a file or from the Dataset that this one
-        is a subset of, ``self.label`` has only the first target, without its NaNs.
-        """
-        if self._handle is not None and self._raw_label is None and self.label is not None:
-            label_matrix = self.get_field("label_matrix")
-            if label_matrix is not None and (label_matrix.ndim > 1 or np.isnan(label_matrix).any()):
-                self._raw_label = label_matrix
+        """Keep the native labels for reconstruction, including all targets and missing values."""
+        if self._handle is not None and self.label is not None:
+            labels = self.get_field("label_matrix")
+            if labels is not None:
+                # Restore infinities for native validation. Finite labels at the clamp limit are
+                # indistinguishable from infinities and face the same checks after a rebuild.
+                limit = np.float32(1e38)
+                labels[labels >= limit] = np.inf
+                labels[labels <= -limit] = -np.inf
+            self._raw_label = labels
         return self._free_handle()
 
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
@@ -4598,7 +4599,7 @@ class Dataset:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
             self.set_field("label", label_array)
             self.label = self.get_field("label")  # original values can be modified at cpp side
-            self._raw_label = None if self.free_raw_data else label
+            self._raw_label = None
         else:
             self.label = label
             self._raw_label = label

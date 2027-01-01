@@ -173,6 +173,22 @@ def test_dataset_rebuild_preserves_nan_rejection():
         flc.train({**params, "metric": "rmse"}, ref, num_boost_round=2, valid_sets=[val])
 
 
+@pytest.mark.parametrize("value", [-np.inf, np.inf])
+@pytest.mark.parametrize("subset", [False, True])
+def test_dataset_rebuild_preserves_infinity_rejection(value, subset):
+    X, y, extra, _ = _objective_case("distributional", np.random.default_rng(1319))
+    y[19] = value
+    params = {"objective": "distributional", "device_type": "cpu", "verbosity": -1, **extra}
+    data = flc.Dataset(X, y, params=params, free_raw_data=False).construct()
+    if subset:
+        data = data.subset(list(range(150))).construct()
+    with pytest.raises(flc.basic.FalcataError, match="requires finite labels"):
+        flc.train(params, data, num_boost_round=2)
+    data.set_categorical_feature([0]).construct()
+    with pytest.raises(flc.basic.FalcataError, match="requires finite labels"):
+        flc.train(params, data, num_boost_round=2)
+
+
 def test_subset_retry_applies_queued_replacement_labels():
     rng = np.random.default_rng(1318)
     X = rng.random((200, 4))
