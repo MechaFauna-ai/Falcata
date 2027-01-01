@@ -256,6 +256,11 @@
    "metric": 0.971071,
    "metric_name": "auc"
   },
+  "imbalanced/rf-bagged-breiman": {
+   "md5": "21bb732bffeb4ccda1caa3992619d77a",
+   "metric": 0.972359,
+   "metric_name": "auc"
+  },
   "imbalanced/sigmoid03": {
    "md5": "0d13ed1e907059af75cabe73ddabbfed",
    "metric": 0.961106,
@@ -445,6 +450,11 @@
    "md5": "133f0fdba974c099d85da33fa16bddc3",
    "metric": 0.617417,
    "metric_name": "mlogloss"
+  },
+  "route/r09c-rf-g4-breiman": {
+   "md5": "51e1efff350c2995d51443a78774f820",
+   "metric": 0.977728,
+   "metric_name": "auc"
   },
   "route/r12-vector": {
    "md5": "a9255e5f6bafbcebd1b7724d0bb1f6ed",

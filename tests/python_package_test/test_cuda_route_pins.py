@@ -97,6 +97,7 @@ ROUTES_EXPECTED = {
     # 25 rounds in groups of 4: the last group's only tree runs alone (forest_single_job_device)
     "route/r09a-rf-g4": [("forest_slots", "forest_slots"), _COMPLETE],
     "route/r09b-rf-mc": [("forest_slots", "forest_slots")],
+    "route/r09c-rf-g4-breiman": [("forest_slots", "forest_slots"), _COMPLETE],
     "route/r12-vector": [("vector_leaves", "selective_two_sync")],
     # lambda_l1, path_smooth, extra_trees, and cat_random_search take the level finders (P6 / #834 / PR 5)
     "route/r13a-l1": [_COMPLETE],
