@@ -4844,7 +4844,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const bool apply_softmax = !oof_raw_score;
       for (int k = 0; k < K; ++k) {
         MemberState& m = *members_[k];
-        if (!IsCVMember(m) || m.valid_cnt <= 0) {
+        if (!IsCVMember(m) || m.valid_cnt <= 0 || m.trees.empty()) {
           continue;
         }
         const size_t group_offset =
@@ -4859,7 +4859,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const bool apply_sig = (!oof_raw_score && obj_kind_ == ObjKind::kBinary);
       for (int k = 0; k < K; ++k) {
         MemberState& m = *members_[k];
-        if (!IsCVMember(m) || m.valid_cnt <= 0) {
+        if (!IsCVMember(m) || m.valid_cnt <= 0 || m.trees.empty()) {
           continue;
         }
         const size_t group_offset = static_cast<size_t>(m.spec.oof_group) * static_cast<size_t>(num_data_);
@@ -4872,12 +4872,19 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
     CopyFromCUDADeviceToHost<double>(result.oof_predictions.data(), d_oof_all.RawDataReadOnly(),
                                      total_oof, __FILE__, __LINE__);
-    // Ensure unstarted 0-tree CV members report NaN OOF rather than init_score/0.0 so OOF never
-    // disagrees with an empty exported booster or silently corrupts downstream selectors.
+    // The rows of a fold are those of its last member with trees in the group. Without one they are NaN rather than
+    // init_score/0.0, so OOF never disagrees with an empty exported booster or silently corrupts downstream selectors.
+    std::set<std::pair<int, int>> filled;
+    for (int k = 0; k < K; ++k) {
+      const MemberState& m = *members_[k];
+      if (IsCVMember(m) && !m.trees.empty()) {
+        filled.insert({m.spec.oof_group, m.spec.fold_id});
+      }
+    }
     const double kNan = std::numeric_limits<double>::quiet_NaN();
     for (int k = 0; k < K; ++k) {
       MemberState& m = *members_[k];
-      if (!IsCVMember(m) || m.valid_cnt <= 0 || !m.trees.empty()) {
+      if (!IsCVMember(m) || m.valid_cnt <= 0 || filled.count({m.spec.oof_group, m.spec.fold_id}) > 0) {
         continue;
       }
       const auto& v_rows = host_fold_valid_rows_[static_cast<size_t>(m.spec.fold_id)];
