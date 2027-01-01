@@ -632,6 +632,9 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     // one entry per tree, so the header of an empty slice has none
     const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
     meta.insert(line_end + 1, "merged_forest=" + ForestTreeScalesToString(start_model, num_used_model) + "\n");
+  } else if (forest_scales_unknown_ && !average_output_ && num_used_model > start_model) {
+    const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
+    meta.insert(line_end + 1, "merged_forest=unknown\n");
   } else if (HasMergedMemberTreesForRange(start_model, num_used_model)) {
     const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
     meta.insert(line_end + 1, "merged_members=" + MergedMemberTreesToString(start_model, num_used_model) + "\n");

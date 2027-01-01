@@ -1342,19 +1342,22 @@ void CUDAWideTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const double safe_alpha = std::max(0.0, alpha);
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
-  const Metadata* label_meta =
-      (label_metadata != nullptr) ? label_metadata
-                                  : ((train_data_ != nullptr) ? &train_data_->metadata() : nullptr);
+  auto matches_meta = [labels, weights](const Metadata* meta) -> bool {
+    return meta != nullptr && labels == meta->label() &&
+           (weights == nullptr || weights == meta->weights());
+  };
+  const Metadata* train_meta = (train_data_ != nullptr) ? &train_data_->metadata() : nullptr;
+  const Metadata* label_meta = nullptr;
+  if (matches_meta(label_metadata)) {
+    label_meta = label_metadata;
+  } else if (matches_meta(train_meta)) {
+    label_meta = train_meta;
+  }
   const CUDAMetadata* cuda_meta =
       (label_meta != nullptr) ? label_meta->cuda_metadata() : nullptr;
-  const bool labels_match_meta =
-      (label_meta != nullptr && labels == label_meta->label());
-  const bool weights_match_meta =
-      (label_meta != nullptr && weights == label_meta->weights());
-  const label_t* d_labels =
-      (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+  const label_t* d_labels = (cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
   const label_t* d_weights =
-      (weights != nullptr && weights_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+      (weights != nullptr && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
   const bool weights_ready = (weights == nullptr || d_weights != nullptr);
   const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
 

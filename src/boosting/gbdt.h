@@ -2134,6 +2134,8 @@ class GBDT : public GBDTBase {
   };
   /*! \brief One entry per tree if the model is a sum of merged random forests and nothing else. Refit needs them. */
   std::vector<ForestTreeScale> forest_tree_scales_;
+  /*! \brief Explicitly records that a merged forest has unrecoverable tree scales (blocks uniform 1/N inference on load). */
+  bool forest_scales_unknown_ = false;
   bool HasForestTreeScales() const {
     return !average_output_ && !forest_tree_scales_.empty() && forest_tree_scales_.size() == models_.size();
   }
@@ -2146,6 +2148,7 @@ class GBDT : public GBDTBase {
   void CopyForestStateFrom(const GBDT& other) {
     average_output_ = other.average_output_;
     forest_tree_scales_ = other.forest_tree_scales_;
+    forest_scales_unknown_ = other.forest_scales_unknown_;
   }
   std::string ForestTreeScalesToString(int start_model, int end_model) const;
   void ParseForestTreeScales(const std::string& text);

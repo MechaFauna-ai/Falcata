@@ -2450,7 +2450,8 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
                                          const data_size_t* indices,
                                          const std::vector<data_size_t>& leaf_begin,
                                          const std::vector<data_size_t>& leaf_count,
-                                         bool is_constant_hessian) const {
+                                         bool is_constant_hessian,
+                                         bool ignore_auto_max_delta_step) const {
   const bool is_refit = old_tree != nullptr;
   if (!impl_->linear_initialized) {
     const_cast<MetalAdvancedModes*>(this)->InitLinearTree(train_data);
@@ -2595,7 +2596,8 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
 
   const bool use_hessian_prior =
       !is_constant_hessian && !LinearLeafSolver::IsFixedHessianObjective(config->objective);
-  const double effective_max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config);
+  const double effective_max_delta_step =
+      LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config, ignore_auto_max_delta_step);
   const double min_sum_hessian = config->min_sum_hessian_in_leaf;
   const double learning_rate = config->learning_rate;
   const double* const feature_scales_ptr =

@@ -664,6 +664,12 @@ class NCCLGBDTComponent: public NCCLInfo {
   }
 
   const Dataset* dataset() const { return dataset_.get(); }
+  const Dataset* base_dataset() const {
+    return (view_swapped_ && active_view_idx_ < view_datasets_.size() &&
+            view_datasets_[active_view_idx_] != nullptr)
+               ? view_datasets_[active_view_idx_].get()
+               : dataset_.get();
+  }
   bool hessian_modified_in_place() const { return hessian_modified_in_place_; }
 
   // current_bag: see GBDT::ApplyRowMultToGradients

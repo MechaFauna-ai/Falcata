@@ -1772,6 +1772,10 @@ struct Config {
   // overriding an explicit rf_breiman_leaves=false.
   // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
   bool rf_breiman_leaves_from_auto = true;
+  // 0 = auto or explicit user setting; 1 = inherited from a forest (adapt to
+  // CanAutoEnableBreimanBinaryRF() if true); 2 = inherited from an explicit
+  // regularized Breiman forest (adapt to CanUseBreimanBinaryRF() if true).
+  uint8_t rf_breiman_leaves_inherit_mode = 0;
 
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.

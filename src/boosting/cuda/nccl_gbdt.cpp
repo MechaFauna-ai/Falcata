@@ -246,6 +246,7 @@ NCCLGBDT<GBDT_T>::ScopedNCCLFeatureViewGuard::ScopedNCCLFeatureViewGuard(
                  view_idx);
     }
     orig_train_data = owner->train_data_;
+    owner->unviewed_train_data_ = orig_train_data;
     owner->train_data_ = target_ds;
     if (owner->train_score_updater_ != nullptr) {
       owner->train_score_updater_->SetData(target_ds);
@@ -269,6 +270,7 @@ NCCLGBDT<GBDT_T>::ScopedNCCLFeatureViewGuard::~ScopedNCCLFeatureViewGuard() {
   owner->SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/false);
   if (orig_train_data != nullptr) {
     owner->train_data_ = orig_train_data;
+    owner->unviewed_train_data_ = nullptr;
     if (owner->train_score_updater_ != nullptr) {
       owner->train_score_updater_->SetData(orig_train_data);
     }
@@ -4021,13 +4023,13 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
                   static_cast<CUDATree*>(tree)->SyncLeafOutputFromHostToCUDA();
                 }
               } else {
-                const Metadata& meta = thread_data->dataset()->metadata();
+                const Metadata& meta = thread_data->base_dataset()->metadata();
                 const uint8_t* h_rm = thread_data->host_effective_row_mult();
                 const uint8_t* d_rm = (h_rm != nullptr) ? thread_data->cuda_effective_row_mult() : nullptr;
                 thread_data->tree_learner()->RenewTreeOutputBreimanBinary(
                     tree, meta.label(), meta.weights(), (d_rm != nullptr) ? nullptr : h_rm,
                     breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos,
-                    thread_data->num_data_in_gpu(), nullptr, thread_data->local_bag_cnt(), d_rm);
+                    thread_data->num_data_in_gpu(), nullptr, thread_data->local_bag_cnt(), d_rm, &meta);
                 tree->RecomputeInternalValuesFromLeaves();
               }
             } else {

@@ -4952,7 +4952,9 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         ++result.splitless_warned;
       }
     }
-    if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary && !soft_labels_) {
+    if (m.is_rf && m.config.rf_breiman_leaves && obj_kind_ == ObjKind::kBinary && !soft_labels_ &&
+        m.config.focal_gamma <= 0.0 && m.config.focal_alpha < 0.0 &&
+        m.config.asl_gamma_neg <= 0.0 && m.config.binary_pos_margin <= 0.0) {
       for (auto& tree : m.trees) {
         if (tree != nullptr) {
           tree->RecomputeInternalValuesFromLeaves();

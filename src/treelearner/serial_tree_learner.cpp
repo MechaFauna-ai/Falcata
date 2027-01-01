@@ -2081,7 +2081,8 @@ void SerialTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                      const data_size_t total_num_data,
                                                      const data_size_t* bag_indices,
                                                      const data_size_t bag_cnt,
-                                                     const uint8_t* /*cuda_row_mult*/) const {
+                                                     const uint8_t* /*cuda_row_mult*/,
+                                                     const Metadata* /*label_meta_override*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }

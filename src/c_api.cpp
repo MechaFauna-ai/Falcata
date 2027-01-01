@@ -83,9 +83,12 @@ Booster::Booster(const Dataset* train_data,
     AdoptOrdinalThresholds(&config_, *init_model->boosting_);
     if (config_.rf_breiman_leaves_from_auto && init_model->boosting_ != nullptr &&
         init_model->boosting_->NumberOfTotalModel() > 0 && init_model->boosting_->IsForestModel()) {
-      config_.rf_breiman_leaves =
+      const bool desired_breiman =
           init_model->boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
+      config_.rf_breiman_leaves = desired_breiman;
       config_.rf_breiman_leaves_from_auto = false;
+      config_.rf_breiman_leaves_inherit_mode =
+          (desired_breiman && !config_.CanAutoEnableBreimanBinaryRF()) ? 2 : 1;
     }
   }
   ordinal_thresholds_auto_ =
@@ -126,17 +129,34 @@ void Booster::MergeFrom(const Booster* other) {
     Log::Fatal("Cannot merge a composite model into a Booster or continue training from it");
   }
   const bool continues_other = boosting_->NumberOfTotalModel() == 0;
+  const bool prev_breiman = config_.rf_breiman_leaves;
+  const bool prev_breiman_auto = config_.rf_breiman_leaves_from_auto;
+  const uint8_t prev_breiman_inherit = config_.rf_breiman_leaves_inherit_mode;
+  bool reset_for_breiman = false;
   if (continues_other && config_.rf_breiman_leaves_from_auto && other->boosting_ != nullptr &&
       other->boosting_->NumberOfTotalModel() > 0 && other->boosting_->IsForestModel()) {
     const bool desired_breiman =
         other->boosting_->UsesBreimanBinaryRF() && config_.CanUseBreimanBinaryRF();
     config_.rf_breiman_leaves_from_auto = false;
+    config_.rf_breiman_leaves_inherit_mode =
+        (desired_breiman && !config_.CanAutoEnableBreimanBinaryRF()) ? 2 : 1;
     if (config_.rf_breiman_leaves != desired_breiman) {
       config_.rf_breiman_leaves = desired_breiman;
       boosting_->ResetConfig(&config_);
+      reset_for_breiman = true;
     }
   }
-  boosting_->MergeFrom(other->boosting_.get());
+  try {
+    boosting_->MergeFrom(other->boosting_.get());
+  } catch (...) {
+    config_.rf_breiman_leaves = prev_breiman;
+    config_.rf_breiman_leaves_from_auto = prev_breiman_auto;
+    config_.rf_breiman_leaves_inherit_mode = prev_breiman_inherit;
+    if (reset_for_breiman) {
+      boosting_->ResetConfig(&config_);
+    }
+    throw;
+  }
   const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(objective_fun_.get());
   if (continues_other && ordinal != nullptr) {
     ordinal->ContinueFrom(other->boosting_->GetObjectiveFunction());

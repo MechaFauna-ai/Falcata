@@ -13609,14 +13609,28 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                             const data_size_t total_num_data,
                                                             const data_size_t* bag_indices,
                                                             const data_size_t bag_cnt,
-                                                            const uint8_t* cuda_row_mult) const {
+                                                            const uint8_t* cuda_row_mult,
+                                                            const Metadata* label_meta_override) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
+  }
+  auto matches_meta = [labels, weights](const Metadata* meta) -> bool {
+    return meta != nullptr && labels == meta->label() &&
+           (weights == nullptr || weights == meta->weights());
+  };
+  const Metadata* train_meta = (train_data_ != nullptr) ? &train_data_->metadata() : nullptr;
+  const Metadata* label_meta = nullptr;
+  if (matches_meta(label_meta_override)) {
+    label_meta = label_meta_override;
+  } else if (matches_meta(train_meta)) {
+    label_meta = train_meta;
+  } else if (matches_meta(label_metadata_)) {
+    label_meta = label_metadata_;
   }
   if (cuda_wide_tree_learner_ != nullptr) {
     cuda_wide_tree_learner_->RenewTreeOutputBreimanBinary(
         tree, labels, weights, row_mult, prior, alpha, sigmoid,
-        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, cuda_row_mult, label_metadata_);
+        label_w_neg, label_w_pos, total_num_data, bag_indices, bag_cnt, cuda_row_mult, label_meta);
     return;
   }
   EnsureObliviousPartitionMaterialized();
@@ -13629,19 +13643,11 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
 
   cuda_data_partition_->EnsureLevelPartitioned();
 
-  const Metadata* label_meta =
-      (label_metadata_ != nullptr) ? label_metadata_
-                                   : ((train_data_ != nullptr) ? &train_data_->metadata() : nullptr);
   const CUDAMetadata* cuda_meta =
       (label_meta != nullptr) ? label_meta->cuda_metadata() : nullptr;
-  const bool labels_match_meta =
-      (label_meta != nullptr && labels == label_meta->label());
-  const bool weights_match_meta =
-      (label_meta != nullptr && weights == label_meta->weights());
-  const label_t* d_labels =
-      (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+  const label_t* d_labels = (cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
   const label_t* d_weights =
-      (weights != nullptr && weights_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+      (weights != nullptr && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
   const bool weights_ready = (weights == nullptr || d_weights != nullptr);
   const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
   if (d_labels != nullptr && weights_ready && row_mult_ready &&
@@ -15524,7 +15530,8 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   const bool use_hessian_prior =
       !share_state_->is_constant_hessian &&
       !LinearLeafSolver::IsFixedHessianObjective(config_->objective);
-  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_);
+  const double max_delta_step =
+      LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_, refit_ignore_auto_max_delta_step_);
   const double min_sum_hessian = config_->min_sum_hessian_in_leaf;
   const double learning_rate = config_->learning_rate;
   const double* const feature_scales_ptr =
@@ -15644,7 +15651,8 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const Tree& old_t
   const bool use_hessian_prior =
       !share_state_->is_constant_hessian &&
       !LinearLeafSolver::IsFixedHessianObjective(config_->objective);
-  const double max_delta_step = LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_);
+  const double max_delta_step =
+      LinearLeafSolver::EffectiveLinearMaxDeltaStep(*config_, refit_ignore_auto_max_delta_step_);
   const double min_sum_hessian = config_->min_sum_hessian_in_leaf;
   const double learning_rate = config_->learning_rate;
   const double* const feature_scales_ptr =

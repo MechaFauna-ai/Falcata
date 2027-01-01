@@ -231,7 +231,8 @@ class TreeLearner {
                                             data_size_t /*total_num_data*/,
                                             const data_size_t* /*bag_indices*/,
                                             data_size_t /*bag_cnt*/,
-                                            const uint8_t* /*cuda_row_mult*/ = nullptr) const {}
+                                            const uint8_t* /*cuda_row_mult*/ = nullptr,
+                                            const Metadata* /*label_meta_override*/ = nullptr) const {}
 
   /*!
    * \brief Compute and attach PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method variance

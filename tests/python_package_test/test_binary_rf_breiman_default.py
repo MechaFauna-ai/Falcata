@@ -655,7 +655,7 @@ def test_merged_breiman_and_newton_rare_positive_refit_no_step_clipping() -> Non
     m_newton = flc.train({**base, "rf_breiman_leaves": False, "seed": 29}, ds, num_boost_round=4)
 
     merged = flc.merge_boosters([m_breiman, m_newton], weights=[0.5, 0.5])
-    assert "[max_delta_step: 0]" in merged.model_to_string()
+    assert "[max_delta_step: -1]" in merged.model_to_string()
 
     r_breiman = m_breiman.refit(X, y, decay_rate=0.0)
     r_newton = m_newton.refit(X, y, decay_rate=0.0)
@@ -668,6 +668,75 @@ def test_merged_breiman_and_newton_rare_positive_refit_no_step_clipping() -> Non
     # Newton member's unclipped rare-positive raw scores exceed GBDT's auto cap of 10.
     assert float(np.max(r_newton.predict(X, raw_score=True) / 4.0)) > 10.0
     np.testing.assert_allclose(actual_raw, expected_raw, rtol=1e-6, atol=1e-6)
+
+    # Nested mixed merge with a GBDT must preserve automatic step limits for the GBDT member in any order.
+    m_gbdt = flc.train(
+        {
+            "objective": "binary",
+            "boosting": "gbdt",
+            "device_type": "cpu",
+            "learning_rate": 0.1,
+            "num_leaves": 15,
+            "min_data_in_leaf": 5,
+            "seed": 31,
+            "verbose": -1,
+        },
+        ds,
+        num_boost_round=4,
+    )
+    nested_first = flc.merge_boosters([merged, m_gbdt], weights=[0.6, 0.4])
+    nested_second = flc.merge_boosters([m_gbdt, merged], weights=[0.4, 0.6])
+    flat = flc.merge_boosters([m_breiman, m_newton, m_gbdt], weights=[0.3, 0.3, 0.4])
+    r_first = nested_first.refit(X, y, decay_rate=0.0).predict(X, raw_score=True)
+    r_second = nested_second.refit(X, y, decay_rate=0.0).predict(X, raw_score=True)
+    r_flat = flat.refit(X, y, decay_rate=0.0).predict(X, raw_score=True)
+    np.testing.assert_allclose(r_first, r_flat, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(r_second, r_flat, rtol=1e-6, atol=1e-6)
+
+
+def test_merged_linear_rf_and_linear_gbdt_rare_positive_refit() -> None:
+    """Linear RF members inside a mixed refit must not inherit GBDT's automatic linear max_delta_step cap."""
+    rng = np.random.default_rng(353)
+    n, p = 2000, 8
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y = ((2.4 * X[:, 0] + 1.5 * X[:, 1] - 6.0) > 0.0).astype(np.float32)
+    assert 0.01 < float(np.mean(y)) < 0.03
+
+    base_rf = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "linear_tree": True,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "min_data_in_leaf": 10,
+        "seed": 17,
+        "verbose": -1,
+    }
+    base_gbdt = {
+        "objective": "binary",
+        "boosting": "gbdt",
+        "device_type": "cpu",
+        "linear_tree": True,
+        "learning_rate": 0.1,
+        "num_leaves": 7,
+        "min_data_in_leaf": 10,
+        "seed": 23,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base_rf).construct()
+    m_rf = flc.train(base_rf, ds, num_boost_round=3)
+    m_gbdt = flc.train(base_gbdt, ds, num_boost_round=3)
+    merged = flc.merge_boosters([m_gbdt, m_rf], weights=[0.5, 0.5])
+
+    r_rf = m_rf.refit(X, y, decay_rate=0.0)
+    r_gbdt = m_gbdt.refit(X, y, decay_rate=0.0)
+    r_merged = merged.refit(X, y, decay_rate=0.0)
+
+    expected_raw = 0.5 * r_gbdt.predict(X, raw_score=True) + 0.5 * (r_rf.predict(X, raw_score=True) / 3.0)
+    actual_raw = r_merged.predict(X, raw_score=True)
+    np.testing.assert_allclose(actual_raw, expected_raw, rtol=1e-5, atol=1e-5)
 
 
 def test_merged_multiclass_class_share_rf_different_boost_from_average_refit() -> None:
@@ -890,3 +959,81 @@ def test_cuda_ensemble_binary_rf_internal_values_match_breiman() -> None:
         roots = df.loc[df["node_depth"] == 1, "value"].to_numpy()
         # Rare-positive prior log-odds is ~-2.1; unrenewed Newton roots would sit near 0.
         assert np.all(roots < -1.0), roots
+
+
+def test_inherited_breiman_adapts_on_incompatible_reset_and_failed_merge_rolls_back() -> None:
+    """Inherited auto-Breiman adapts to honest/monotone/max_delta_step resets; failed merge restores auto policy."""
+    rng = np.random.default_rng(359)
+    X = rng.standard_normal((200, 6)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * X[:, 1] > 0.1).astype(np.float32)
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "seed": 7,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base).construct()
+    auto_breiman = flc.train(base, ds, num_boost_round=3)
+    assert "[rf_breiman_leaves: 1]" in auto_breiman.model_to_string()
+
+    # Refit strips/inherits policy; incompatible resets must adapt to Newton rather than raising.
+    for reset_cfg in [
+        {"honest": True},
+        {"monotone_constraints": [1, 0, 0, 0, 0, 0]},
+        {"max_delta_step": 0.5},
+    ]:
+        r = auto_breiman.refit(X, y, decay_rate=0.0)
+        r.reset_parameter(reset_cfg)
+        assert "[rf_breiman_leaves: 0]" in r.model_to_string()
+
+    # Failed FLC_BoosterMerge must roll back inherited Breiman state so a subsequent Newton merge inherits Newton.
+    X_wide = rng.standard_normal((200, 8)).astype(np.float32)
+    ds_wide = flc.Dataset(X_wide, label=y, params=base).construct()
+    wide_breiman = flc.train(base, ds_wide, num_boost_round=2)
+    newton_src = flc.train({**base, "rf_breiman_leaves": False}, ds, num_boost_round=2)
+
+    empty = flc.Booster(base, ds)
+    with pytest.raises(flc.basic.FalcataError, match="feature"):
+        flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(empty._handle, wide_breiman._handle))
+    flc.basic._safe_call(flc.basic._LIB.FLC_BoosterMerge(empty._handle, newton_src._handle))
+    empty.reset_parameter({"verbosity": -1})
+    assert "[rf_breiman_leaves: 0]" in empty.model_to_string()
+
+
+def test_merged_forest_unknown_scales_survives_text_roundtrip() -> None:
+    """A newly merged forest with unknown scales must persist merged_forest=unknown across text round-trips."""
+    rng = np.random.default_rng(367)
+    X = rng.standard_normal((200, 6)).astype(np.float32)
+    y = (X[:, 0] > 0.0).astype(np.float32)
+    base = {
+        "objective": "binary",
+        "boosting": "rf",
+        "device_type": "cpu",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "num_leaves": 7,
+        "verbose": -1,
+    }
+    ds = flc.Dataset(X, label=y, params=base).construct()
+    m_n = flc.train({**base, "rf_breiman_leaves": False, "seed": 1}, ds, num_boost_round=1)
+    m_b = flc.train({**base, "rf_breiman_leaves": True, "seed": 2}, ds, num_boost_round=1)
+
+    # 1-tree merged forest with intercept stripped of merged_forest= cannot recover scales.
+    legacy_with_intercept = flc.merge_boosters([m_n], weights=[1.0], intercept=0.3)
+    legacy_text = "\n".join(
+        line for line in legacy_with_intercept.model_to_string().splitlines() if not line.startswith("merged_forest=")
+    )
+    legacy_model = flc.Booster(model_str=legacy_text)
+    with pytest.raises(flc.basic.FalcataError, match="does not say how its forests were merged"):
+        legacy_model.refit(X, y, decay_rate=0.0)
+
+    combined = flc.merge_boosters([legacy_model, m_b], weights=[0.5, 0.5])
+    combined_str = combined.model_to_string()
+    assert "merged_forest=unknown" in combined_str
+    reloaded = flc.Booster(model_str=combined_str)
+    with pytest.raises(flc.basic.FalcataError, match="does not say how its forests were merged"):
+        reloaded.refit(X, y, decay_rate=0.0)

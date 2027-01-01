@@ -1641,7 +1641,8 @@ class RF : public GBDT {
     }
     learner->RenewTreeOutputBreimanBinary(
         tree, labels, weights, eff_rm, breiman_prior_, config_->rf_leaf_smoothing,
-        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt, cuda_eff_rm);
+        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt, cuda_eff_rm,
+        &label_ds->metadata());
     tree->RecomputeInternalValuesFromLeaves();
   }
 

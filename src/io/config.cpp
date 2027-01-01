@@ -722,6 +722,7 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   const auto breiman_it = params.find("rf_breiman_leaves");
   if (breiman_it != params.end() && !breiman_it->second.empty()) {
     rf_breiman_leaves_from_auto = false;
+    rf_breiman_leaves_inherit_mode = 0;
   }
   ResolveFalcataParams();
 
@@ -758,6 +759,10 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
   if (rf_breiman_leaves_from_auto) {
     rf_breiman_leaves = CanAutoEnableBreimanBinaryRF();
+  } else if (rf_breiman_leaves_inherit_mode == 1 && rf_breiman_leaves && !CanAutoEnableBreimanBinaryRF()) {
+    rf_breiman_leaves = false;
+  } else if (rf_breiman_leaves_inherit_mode == 2 && rf_breiman_leaves && !CanUseBreimanBinaryRF()) {
+    rf_breiman_leaves = false;
   }
 }
 
