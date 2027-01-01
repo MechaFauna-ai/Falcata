@@ -345,6 +345,7 @@ def test_forest_batched_failed_reset_cuda(monkeypatch, objective, kind, quant_mo
         booster.rollback_one_iter,
         lambda: booster.rollback_to_iteration(3),
         booster.shuffle_models,
+        lambda: booster.set_leaf_output(0, 0, 1.0),
         lambda: booster.reset_parameter({"num_leaves": 31}),
     ):
         with pytest.raises(flc.basic.FalcataError, match="create a new Booster"):

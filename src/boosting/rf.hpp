@@ -666,6 +666,11 @@ class RF : public GBDT {
     GBDT::ShuffleModels(start_iter, end_iter);
   }
 
+  void SetLeafValue(int tree_idx, int leaf_idx, double val) override {
+    CheckNoFailedReset();
+    GBDT::SetLeafValue(tree_idx, leaf_idx, val);
+  }
+
   bool LoadModelFromString(const char* buffer, size_t len) override {
     FlushDeferredTrainTrees();
     ResetForest(true);
