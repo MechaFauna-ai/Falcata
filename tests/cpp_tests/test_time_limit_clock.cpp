@@ -646,6 +646,85 @@ TEST(TimeLimitClock, EnsembleCUDALeafWiseMultiSlotBatchBound) {
   ASSERT_EQ(FLC_DatasetFree(ds), 0);
 }
 
+// Members of one fold share its out-of-fold rows. Those that the time limit kept from starting must not blank them.
+TEST(TimeLimitClock, EnsembleCUDAUnstartedMembersKeepTheFoldsPredictions) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  const auto d = MakeSyntheticData(240, 8);
+  DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cuda verbose=-1");
+  ASSERT_NE(ds, nullptr);
+
+  constexpr int kMembers = 64;
+  constexpr int kFolds = 2;
+  std::vector<uint8_t> fold_ids(static_cast<size_t>(d.rows));
+  for (int32_t i = 0; i < d.rows; ++i) {
+    fold_ids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % kFolds);
+  }
+  std::vector<int> policies(kMembers, static_cast<int>(Falcata::RowMultPolicy::kFoldMask));
+  std::vector<int> m_fids(kMembers), rstoch(kMembers, 1), miters(kMembers, -1), oof_grps(kMembers, 0);
+  std::vector<const char*> ovs(kMembers, "");
+  std::vector<double> rparams(kMembers, 1.0);
+  std::vector<uint32_t> seeds(kMembers);
+  for (int m = 0; m < kMembers; ++m) {
+    m_fids[static_cast<size_t>(m)] = m % kFolds;
+    seeds[static_cast<size_t>(m)] = static_cast<uint32_t>(10 + m);
+  }
+  const char* base_params =
+      "objective=binary device_type=cuda cuda_plan=auto,nonquant_deterministic:on feature_fraction=0.5 "
+      "tree_growth=leaf_wise num_leaves=15 learning_rate=0.05 min_data_in_leaf=5 verbose=-1";
+
+  for (const int expire_after : {3, 12}) {
+    SCOPED_TRACE(::testing::Message() << "expire_after=" << expire_after);
+    ResetStepClock(expire_after);
+    Falcata::testing::ScopedDeadlineClock guard(&StepClockNow);
+    std::vector<BoosterHandle> boosters(kMembers, nullptr);
+    std::vector<double> oof(static_cast<size_t>(d.rows), 0.0);
+    int stats_ints[7] = {};
+    int tl_hit = -1;
+    ASSERT_EQ(FLC_EnsembleTrainCUDAEx3(
+                  ds, base_params, kMembers, ovs.data(), policies.data(), m_fids.data(), rparams.data(),
+                  rstoch.data(), seeds.data(), miters.data(), nullptr, oof_grps.data(), 1, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, fold_ids.data(), nullptr, nullptr, 0, 50, 0, 0, 1, 1, 2, 10.0, boosters.data(),
+                  nullptr, nullptr, nullptr, nullptr, oof.data(), static_cast<int64_t>(oof.size()), nullptr,
+                  stats_ints, nullptr, &tl_hit),
+              0);
+    EXPECT_EQ(tl_hit, 1);
+
+    int last_started[kFolds] = {-1, -1};
+    int unstarted = 0;
+    for (int m = 0; m < kMembers; ++m) {
+      int n_iter = -1;
+      ASSERT_EQ(FLC_BoosterGetCurrentIteration(boosters[static_cast<size_t>(m)], &n_iter), 0);
+      if (n_iter > 0) {
+        last_started[m % kFolds] = m;
+      } else {
+        ++unstarted;
+      }
+    }
+    EXPECT_GT(unstarted, 0);
+    EXPECT_GE(last_started[0], 0);
+    for (int f = 0; f < kFolds; ++f) {
+      if (last_started[f] < 0) {
+        continue;
+      }
+      std::vector<double> raw(static_cast<size_t>(d.rows));
+      int64_t out_len = 0;
+      ASSERT_EQ(FLC_BoosterPredictForMat(boosters[static_cast<size_t>(last_started[f])], d.X.data(),
+                                         C_API_DTYPE_FLOAT32, d.rows, d.cols, 1, C_API_PREDICT_RAW_SCORE, 0, -1,
+                                         "num_threads=1", &out_len, raw.data()),
+                0);
+      for (int32_t i = f; i < d.rows; i += kFolds) {
+        ASSERT_NEAR(oof[static_cast<size_t>(i)], raw[static_cast<size_t>(i)], 1e-5) << "row " << i;
+      }
+    }
+    for (BoosterHandle booster : boosters) {
+      ASSERT_EQ(FLC_BoosterFree(booster), 0);
+    }
+  }
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
 TEST(TimeLimitClock, EnsembleCUDALockstepExactRounds) {
   if (!HasUsableCUDADeviceForTest()) {
     GTEST_SKIP() << "No CUDA device available";
