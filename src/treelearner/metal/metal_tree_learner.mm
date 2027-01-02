@@ -63,6 +63,8 @@ constexpr data_size_t kMaxI32HistRows = 500000000;
 constexpr double kMinUnditheredLevels = 256.0;
 // Below this many levels even unbiased rounding is too coarse: use 64-bit histograms.
 constexpr double kMinDitheredLevels = 4.0;
+// Histograms skip the rows in a feature's most common bin if at least this share of the rows is there.
+constexpr double kMinCommonBinShare = 0.5;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
 // The planning kernel holds one level's leaves, at most 1024, in threadgroup memory.
 constexpr int kMaxCompleteDeviceTreeDepth = 11;
@@ -494,6 +496,7 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_hist_subbyte_long{"hist_subbyte_cols_long"};
 
   id<MTLBuffer> tiled_bins = nil;
+  id<MTLBuffer> common_bins = nil;  // per GPU feature: its most common bin, + 256 if worth skipping
   id<MTLBuffer> col_bins = nil;
   id<MTLBuffer> compact_tiled_bins = nil;
   id<MTLBuffer> sparse_col_meta = nil;
@@ -775,6 +778,8 @@ void MetalTreeLearner::AttachSharedDatasetFrom(const MetalTreeLearner* src) {
   host_feat_metas_ = src->host_feat_metas_;
 
   metal_->tiled_bins = src->metal_->tiled_bins;
+  metal_->common_bins = src->metal_->common_bins;
+  skips_common_bins_ = src->skips_common_bins_;
   metal_->tiled_bins_ptr = src->metal_->tiled_bins_ptr;
   metal_->col_bins = src->metal_->col_bins;
   metal_->col_bins_ptr = src->metal_->col_bins_ptr;
@@ -1473,9 +1478,15 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
     EnsureSharedBuffer(metal_->dev, metal_->feat_meta,
                        static_cast<size_t>(gpu_num_features_) * sizeof(metal::MetalFeatMeta));
     auto* metas = reinterpret_cast<metal::MetalFeatMeta*>(metal_->feat_meta.contents);
+    EnsureSharedBuffer(metal_->dev, metal_->common_bins, static_cast<size_t>(gpu_num_features_) * sizeof(uint32_t));
+    auto* common_bins = reinterpret_cast<uint32_t*>(metal_->common_bins.contents);
+    uint32_t num_skipping = 0u;
     for (uint32_t g = 0; g < gpu_num_features_; ++g) {
       int f = gpu_to_feat_[g];
       const BinMapper* bm = train_data_->FeatureBinMapper(f);
+      const bool skip = bm->sparse_rate() >= kMinCommonBinShare;
+      common_bins[g] = (bm->GetMostFreqBin() & 0xFFu) | (skip ? 0x100u : 0u);
+      num_skipping += skip ? 1u : 0u;
       int nb = bm->num_bin();
       MissingType mt = bm->missing_type();
       uint32_t mode = 2u;
@@ -1493,6 +1504,7 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
       metas[g].monotone_type = static_cast<int32_t>(host_feat_metas_[f].monotone_type);
       metas[g].inner_feat = static_cast<uint32_t>(f);
     }
+    skips_common_bins_ = 2u * num_skipping >= gpu_num_features_;
 
     EnsureSharedBuffer(metal_->dev, metal_->active_feats,
                        static_cast<size_t>(gpu_num_features_) * sizeof(uint32_t));
@@ -2891,6 +2903,8 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           [enc setBuffer:metal_->partial_h offset:0 atIndex:7];
           [enc setBuffer:metal_->dev_level_state offset:0 atIndex:8];
           [enc setBytes:&hp length:sizeof(hp) atIndex:9];
+          [enc setBuffer:metal_->common_bins offset:0 atIndex:10];
+          [enc setBuffer:metal_->active_feats offset:0 atIndex:11];
         } else if (use_i32_hist_) {
           [enc setComputePipelineState:metal_->pso_hist_tiled_gather_i32];
           [enc setBuffer:metal_->tiled_bins offset:0 atIndex:0];
@@ -3510,7 +3524,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
   switch (stage) {
     case 0: {
     // 1. Histogram + optional partial reduction
-    if (d == 0u && root_implicit_iota_ && has_col_bins_) {
+    if (d == 0u && root_implicit_iota_ && has_col_bins_ && !(skips_common_bins_ && is_contig_active)) {
       metal::MetalHistDispatchParams hp0{
           static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
           num_active, 1u, B0, 1u, flush_iters, const_hess_u, 1u, 0u, 0u};
@@ -3560,6 +3574,8 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
         [enc setBuffer:metal_->partial_h offset:0 atIndex:7];
         [enc setBuffer:metal_->dev_level_state offset:lstate_off atIndex:8];
         [enc setBytes:&hp_dev length:sizeof(hp_dev) atIndex:9];
+        [enc setBuffer:metal_->common_bins offset:0 atIndex:10];
+        [enc setBuffer:metal_->active_feats offset:0 atIndex:11];
       } else {
         [enc setComputePipelineState:metal_->pso_hist_tiled_gather_i32];
         [enc setBuffer:metal_->tiled_bins offset:0 atIndex:0];
@@ -3765,7 +3781,7 @@ bool MetalTreeLearner::EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc
   switch (stage) {
     case 0: {
     // 1. Root histogram
-    if (root_implicit_iota_ && has_col_bins_) {
+    if (root_implicit_iota_ && has_col_bins_ && !(skips_common_bins_ && is_contig_active)) {
       metal::MetalHistDispatchParams hp0{
           static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
           num_active, 1u, B0, 1u, flush_iters, const_hess_u, 1u, 0u, 0u};
@@ -3815,6 +3831,8 @@ bool MetalTreeLearner::EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc
         [enc setBuffer:metal_->partial_h offset:0 atIndex:7];
         [enc setBuffer:metal_->dev_level_state offset:0 atIndex:8];
         [enc setBytes:&hp_dev length:sizeof(hp_dev) atIndex:9];
+        [enc setBuffer:metal_->common_bins offset:0 atIndex:10];
+        [enc setBuffer:metal_->active_feats offset:0 atIndex:11];
       } else {
         [enc setComputePipelineState:metal_->pso_hist_tiled_gather_i32];
         [enc setBuffer:metal_->tiled_bins offset:0 atIndex:0];

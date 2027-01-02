@@ -202,6 +202,8 @@ class MetalTreeLearner : public SerialTreeLearner {
   uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
+  /*! \brief Most features have a bin with at least half of the rows, so the kernel that skips it is the fastest */
+  bool skips_common_bins_ = false;
   std::vector<uint8_t> sparse_flip_mask_;
   std::vector<uint32_t> sparse_col_nnz_;
 

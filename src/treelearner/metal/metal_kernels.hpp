@@ -944,6 +944,59 @@ kernel void hist_col_indexed_i32(
 
 // Striped-tile 8-feat contiguous kernel (fg OUTER, leaf INNER -> SLC hot!).
 // If p.num_leaves == 0, reads K/blocks_per_task/implicit_iota from lstate (Complete Device Tree).
+// Rows whose bin is the feature's most common one do not touch the histogram: XOR with the common bins turns
+// them into zero bytes, and often eight of them into one zero word. Integer sums are exact, so the common bin is
+// what the other bins leave of the rows' total.
+inline void hist_add_uncommon4(threadgroup atomic_int* tg_g, threadgroup atomic_int* tg_h, uint word, int2 gh) {
+  while (word != 0u) {
+    const uint shift = ctz(word) & 24u;
+    const uint slot = shift * 32u + ((word >> shift) & 0xFFu);
+    atomic_fetch_add_explicit(&tg_g[slot], gh.x, memory_order_relaxed);
+    atomic_fetch_add_explicit(&tg_h[slot], gh.y, memory_order_relaxed);
+    word &= ~(0xFFu << shift);
+  }
+}
+
+inline void hist_tiled_skip_common(
+    device const ulong* tile_fg, device const int2* gh_buf, device const int* data_indices,
+    uint start, uint end, bool impl_iota, bool by_pos, uint2 common, uint nfeat, uint tid, uint tg_size,
+    threadgroup atomic_int* tg_g, threadgroup atomic_int* tg_h)
+{
+  const uint2 used = uint2(nfeat >= 4u ? ~0u : ((1u << (nfeat * 8u)) - 1u),
+                           nfeat >= 8u ? ~0u : (nfeat > 4u ? ((1u << ((nfeat - 4u) * 8u)) - 1u) : 0u));
+  int2 total = int2(0);
+  for (uint i = start + tid; i < end; i += tg_size) {
+    const uint row = impl_iota ? i : (uint)data_indices[i];
+    const int2 gh = gh_buf[by_pos ? i : row];
+    total += gh;
+    const uint2 x = (as_type<uint2>(tile_fg[row]) ^ common) & used;
+    hist_add_uncommon4(tg_g, tg_h, x.x, gh);
+    hist_add_uncommon4(tg_g + 1024, tg_h + 1024, x.y, gh);
+  }
+  total = simd_sum(total);
+  if (simd_is_first()) {
+    // Slot 0 of each feature, its common bin, is still zero: collect the total in those of features 0..nfeat.
+    for (uint df = 0u; df < nfeat; ++df) {
+      atomic_fetch_add_explicit(&tg_g[df * 256u], total.x, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[df * 256u], total.y, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint df = 0u; df < nfeat; ++df) {
+    int2 others = int2(0);
+    for (uint k = tid; k < 256u; k += tg_size) {
+      if (k == 0u) continue;
+      others += int2(atomic_load_explicit(&tg_g[df * 256u + k], memory_order_relaxed),
+                     atomic_load_explicit(&tg_h[df * 256u + k], memory_order_relaxed));
+    }
+    others = simd_sum(others);
+    if (simd_is_first()) {
+      atomic_fetch_sub_explicit(&tg_g[df * 256u], others.x, memory_order_relaxed);
+      atomic_fetch_sub_explicit(&tg_h[df * 256u], others.y, memory_order_relaxed);
+    }
+  }
+}
+
 kernel void hist_tiled_8feat_i32(
     device const ulong* tiled_bins [[buffer(0)]],
     device const int2* gh_buf [[buffer(1)]],
@@ -955,6 +1008,8 @@ kernel void hist_tiled_8feat_i32(
     device int* partial_h [[buffer(7)]],
     device const MetalDevLevelState* lstate [[buffer(8)]],
     constant MetalHistDispatchParams& p [[buffer(9)]],
+    device const uint* common_bins [[buffer(10)]],
+    device const uint* active_feats [[buffer(11)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
@@ -984,12 +1039,25 @@ kernel void hist_tiled_8feat_i32(
   uint start = ld.begin + (uint)(((ulong)blk * ld.count) / B);
   uint end = ld.begin + (uint)(((ulong)(blk + 1u) * ld.count) / B);
   device const ulong* tile_fg = tiled_bins + (ulong)fg * p.N_pad;
+  uint2 common = uint2(0u);
+  bool skips = false;
+  for (uint df = 0u; df < nfeat; ++df) {
+    const uint c = common_bins[active_feats[a0 + df]];
+    common[df >> 2] |= (c & 0xFFu) << ((df & 3u) * 8u);
+    skips = skips || (c >= 0x100u);
+  }
+  if (skips) {
+    hist_tiled_skip_common(tile_fg, gh_buf, data_indices, start, end, impl_iota != 0u, p.gh_by_pos != 0u,
+                           common, nfeat, tid, tg_size, tg_g, tg_h);
+  }
   const bool ch = (p.const_hess != 0u);
   const bool by_pos = (p.gh_by_pos != 0u);
 
   uint stride2 = tg_size * 2u;
   uint i = start + tid;
-  if (ch) {
+  if (skips) {
+    // done above
+  } else if (ch) {
     for (; i + tg_size < end; i += stride2) {
       uint row0 = (impl_iota != 0u) ? i : (uint)data_indices[i];
       uint row1 = (impl_iota != 0u) ? (i + tg_size) : (uint)data_indices[i + tg_size];
@@ -1072,8 +1140,9 @@ kernel void hist_tiled_8feat_i32(
   device int* out_h = (B == 1u) ? hist_h : partial_h;
   if (tid < 256u) {
     for (uint df = 0u; df < nfeat; ++df) {
-      int vg = atomic_load_explicit(&tg_g[df * 256u + tid], memory_order_relaxed);
-      int vh = atomic_load_explicit(&tg_h[df * 256u + tid], memory_order_relaxed);
+      const uint slot = df * 256u + (skips ? (tid ^ ((common[df >> 2] >> ((df & 3u) * 8u)) & 0xFFu)) : tid);
+      int vg = atomic_load_explicit(&tg_g[slot], memory_order_relaxed);
+      int vh = atomic_load_explicit(&tg_h[slot], memory_order_relaxed);
       ulong base_out;
       if (B == 1u) {
         base_out = ((ulong)ld.hist_slot * p.hist_stride + (a0 + df)) * 256ul + tid;
