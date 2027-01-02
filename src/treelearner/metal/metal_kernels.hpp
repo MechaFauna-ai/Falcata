@@ -202,7 +202,7 @@ struct MetalDevTreeCtrl {
   uint32_t did_any_split;
   uint32_t root_implicit_iota;
   uint32_t early_stopped;
-  uint32_t pad0;
+  uint32_t unfinished;  // leaf-wise growth by levels needs more levels
 };
 
 struct MetalDevLevelState {
@@ -252,6 +252,21 @@ struct MetalDevTreeConfig {
   uint32_t fuse_split;  // 1: hist_and_split_pair_i32 may replace histogram, subtraction and split search
   uint32_t sample_features;  // as MetalSplitDispatchParams::sample_features, for leaf-wise trees
   uint32_t sample_seed;
+  uint32_t best_first_splits;  // > 0: leaf-wise growth level by level; the splits that the finished tree keeps
+};
+
+/*! \brief Leaf-wise growth by levels: a split that was made, whether or not the finished tree keeps it. */
+struct MetalBestFirstNode {
+  float key_hi;  // the smallest gain from the root to this split
+  float key_lo;
+  float gain_hi;
+  float gain_lo;
+  float out_hi;  // output of the leaf before the split
+  float out_lo;
+  uint32_t origin;  // the split that made the leaf * 2, + 1 for its right child
+  uint32_t left;    // the splits of the children
+  uint32_t right;
+  uint32_t kept;
 };
 
 /*! \brief GPU rounds: the tree parameters as a buffer, because a kernel fills in the gradient scales. */
@@ -532,7 +547,7 @@ struct MetalDevTreeCtrl {
   uint did_any_split;
   uint root_implicit_iota;
   uint early_stopped;
-  uint pad0;
+  uint unfinished;
 };
 
 struct MetalDevLevelState {
@@ -582,7 +597,22 @@ struct MetalDevTreeConfig {
   uint fuse_split;
   uint sample_features;
   uint sample_seed;
+  uint best_first_splits;
 };
+
+struct MetalBestFirstNode {
+  float key_hi;
+  float key_lo;
+  float gain_hi;
+  float gain_lo;
+  float out_hi;
+  float out_lo;
+  uint origin;
+  uint left;
+  uint right;
+  uint kept;
+};
+constant uint kNoNode = 0xFFFFFFFFu;
 
 struct MetalDevPartTask {
   uint leaf_id;
@@ -2426,6 +2456,11 @@ inline void draw_node_features(device atomic_uint* node_masks, uint eval_idx, ui
   }
 }
 
+// The name of a child node for draw_node_features: its path from the root (0)
+inline uint child_name(uint parent, bool right) {
+  return hash_mix(parent + (right ? 0xBB67AE85u : 0x6A09E667u));
+}
+
 // One threadgroup per leaf of the level (or the root)
 kernel void sample_node_features(
     device const MetalSplitLeafDesc* leaves [[buffer(0)]],
@@ -3933,7 +3968,8 @@ inline uint tg_owner_of(threadgroup const uint* v, uint n, uint x) {
   return lo;
 }
 
-// One level has at most this many leaves (kMaxCompleteDeviceTreeDepth on the host): the arrays below are
+// One level has at most this many leaves (kMaxCompleteDeviceTreeDepth and kMaxSelectiveDeviceTreeLeaves on the
+// host): the arrays below are
 // threadgroup memory, which ends at 32 KB.
 constant uint kMaxLevelLeaves = 2048u;
 
@@ -4076,6 +4112,236 @@ kernel void dev_part_plan_level(
   }
 }
 
+// Leaf-wise growth by levels. A tree that always splits its best leaf ends up with the splits whose smallest gain on
+// the path from the root (the key) is among the best_first_splits largest. So a leaf can be given up as soon as that
+// many known splits have larger keys, and every level needs to split only the leaves that remain: this kernel marks
+// the others as unsplittable. Keys tie where a split has a larger gain than one above it. Ties count as remaining,
+// and dev_finish_best_first picks the right ones in the end; only if that makes too many splits is the true order
+// followed here as well.
+inline bool bf_before(float4 a, float4 b) {  // {gain, leaf}: the larger gain, then the smaller leaf
+  return a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && as_type<uint>(a.z) < as_type<uint>(b.z))));
+}
+
+template <typename Heap>
+inline void bf_push(Heap heap, thread uint& size, float4 x) {
+  uint i = size++;
+  while (i > 0u) {
+    const uint up = (i - 1u) >> 1;
+    if (!bf_before(x, heap[up])) break;
+    heap[i] = heap[up];
+    i = up;
+  }
+  heap[i] = x;
+}
+
+template <typename Heap>
+inline float4 bf_pop(Heap heap, thread uint& size) {
+  const float4 top = heap[0];
+  const float4 x = heap[--size];
+  uint i = 0u;
+  while (2u * i + 1u < size) {
+    uint c = 2u * i + 1u;
+    if (c + 1u < size && bf_before(heap[c + 1u], heap[c])) ++c;
+    if (!bf_before(heap[c], x)) break;
+    heap[i] = heap[c];
+    i = c;
+  }
+  heap[i] = x;
+  return top;
+}
+
+constant uint kBestFirstOpenLeaf = 0x80000000u;
+
+kernel void dev_select_best_first(
+    device MetalBestLeafOut* best_out [[buffer(0)]],
+    device const uint* frontier_ids [[buffer(1)]],
+    device const MetalDevLeafState* leaf_state [[buffer(2)]],
+    device const MetalDevTreeCtrl* ctrl [[buffer(3)]],
+    device const MetalDevLevelState* lstate [[buffer(4)]],
+    device MetalBestFirstNode* bf_splits [[buffer(5)]],
+    device MetalBestFirstNode* bf_leaves [[buffer(6)]],
+    device float4* heap [[buffer(7)]],
+    constant MetalDevTreeConfig& cfg [[buffer(8)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float2 tg_key[kMaxLevelLeaves];
+  threadgroup uchar tg_open[kMaxLevelLeaves];
+  threadgroup uint tg_sg[8];
+  const uint Ke = min(lstate->K_eval, kMaxLevelLeaves);
+  if (Ke == 0u) return;
+  const uint num_splits = ctrl->num_splits_recorded;
+  const uint budget = cfg.best_first_splits;
+
+  uint open = 0u;
+  for (uint k = tid; k < Ke; k += tg_size) {
+    const MetalBestLeafOut blo = best_out[k];
+    const uint lid = frontier_ids[k];
+    const MetalDevLeafState st = leaf_state[lid];
+    const bool valid = (blo.bin_and_flag & (1u << 17)) != 0u && !isnan(blo.gain_hi) && blo.gain_hi >= 0.0f &&
+                       !(blo.gain_hi == 0.0f && blo.gain_lo <= 0.0f) && st.depth < cfg.max_depth &&
+                       st.count >= 2u * cfg.min_data_in_leaf && blo.left_count != 0u && blo.left_count < st.count;
+    const dd gain = {blo.gain_hi, blo.gain_lo};
+    MetalBestFirstNode leaf = (num_splits == 0u)
+        ? MetalBestFirstNode{blo.gain_hi, blo.gain_lo, 0.0f, 0.0f, 0.0f, 0.0f, kNoNode, kNoNode, kNoNode, 0u}
+        : bf_leaves[lid];
+    const dd above = {leaf.key_hi, leaf.key_lo};
+    const dd key = dd_gt(above, gain) ? gain : above;
+    leaf.key_hi = key.hi;
+    leaf.key_lo = key.lo;
+    leaf.gain_hi = blo.gain_hi;
+    leaf.gain_lo = blo.gain_lo;
+    bf_leaves[lid] = leaf;
+    tg_key[k] = float2(key.hi, key.lo);
+    tg_open[k] = valid ? 1u : 0u;
+    open += valid ? 1u : 0u;
+  }
+  open = simd_sum(open);
+  if ((tid & 31u) == 0u) tg_sg[tid >> 5] = open;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint num_open = 0u;
+  for (uint j = 0u; j < (tg_size >> 5); ++j) num_open += tg_sg[j];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (num_splits + num_open <= budget) return;
+
+  uint kept = 0u;
+  for (uint k = tid; k < Ke; k += tg_size) {
+    bool keep = tg_open[k] != 0u;
+    if (keep) {
+      const dd key = {tg_key[k].x, tg_key[k].y};
+      uint rank = 0u;
+      for (uint j = 0u; j < Ke; ++j) {
+        if (tg_open[j] != 0u && dd_gt({tg_key[j].x, tg_key[j].y}, key)) ++rank;
+      }
+      for (uint j = 0u; j < num_splits && rank < budget; ++j) {
+        if (dd_gt({bf_splits[j].key_hi, bf_splits[j].key_lo}, key)) ++rank;
+      }
+      keep = rank < budget;
+    }
+    if (!keep) best_out[k].bin_and_flag = 0u;
+    kept += keep ? 1u : 0u;
+  }
+  kept = simd_sum(kept);
+  if ((tid & 31u) == 0u) tg_sg[tid >> 5] = kept;
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  uint num_kept = 0u;
+  for (uint j = 0u; j < (tg_size >> 5); ++j) num_kept += tg_sg[j];
+  if (num_kept <= budget && num_splits + num_kept <= 4u * budget) return;
+
+  // Follow the true order: what is reached within the budget. Leaves are numbered as they are reached. Until then
+  // the children of a split that are in this level are linked as open leaves.
+  for (uint k = tid; k < Ke; k += tg_size) {
+    const uint origin = bf_leaves[frontier_ids[k]].origin;
+    if ((best_out[k].bin_and_flag & (1u << 17)) != 0u && origin != kNoNode) {
+      if ((origin & 1u) != 0u) bf_splits[origin >> 1].right = k | kBestFirstOpenLeaf;
+      else bf_splits[origin >> 1].left = k | kBestFirstOpenLeaf;
+    }
+    tg_open[k] = 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (tid == 0u && num_splits > 0u) {
+    uint size = 0u;
+    uint next_leaf = 1u;
+    bf_push(heap, size, float4(bf_splits[0].gain_hi, bf_splits[0].gain_lo, as_type<float>(0u), as_type<float>(0u)));
+    for (uint popped = 0u; popped < budget && size > 0u; ++popped) {
+      const float4 top = bf_pop(heap, size);
+      const uint at = as_type<uint>(top.w);
+      const uint leaf = as_type<uint>(top.z);
+      const uint right_leaf = next_leaf++;
+      if ((at & kBestFirstOpenLeaf) != 0u) {
+        tg_open[at & ~kBestFirstOpenLeaf] = 1u;
+        continue;
+      }
+      const uint child[2] = {bf_splits[at].left, bf_splits[at].right};
+      for (uint c = 0u; c < 2u; ++c) {
+        if (child[c] == kNoNode) continue;
+        const bool is_open = (child[c] & kBestFirstOpenLeaf) != 0u;
+        const uint k = child[c] & ~kBestFirstOpenLeaf;
+        const float2 gain = is_open ? float2(best_out[k].gain_hi, best_out[k].gain_lo)
+                                    : float2(bf_splits[k].gain_hi, bf_splits[k].gain_lo);
+        bf_push(heap, size, float4(gain, as_type<float>(c == 0u ? leaf : right_leaf), as_type<float>(child[c])));
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  for (uint k = tid; k < Ke; k += tg_size) {
+    const uint origin = bf_leaves[frontier_ids[k]].origin;
+    if (origin != kNoNode && (best_out[k].bin_and_flag & (1u << 17)) != 0u) {
+      if ((origin & 1u) != 0u) bf_splits[origin >> 1].right = kNoNode;
+      else bf_splits[origin >> 1].left = kNoNode;
+    }
+    if (tg_open[k] == 0u) best_out[k].bin_and_flag = 0u;
+  }
+}
+
+// The finished tree of leaf-wise growth by levels: makes the splits again in the order of a tree that always splits
+// its best leaf, and numbers the leaves accordingly. Every leaf that was grown stays in leaf_state, with the output of
+// the finished leaf that it is a part of. Does nothing but say so if the tree needs more levels.
+kernel void dev_finish_best_first(
+    device const MetalDevSplitRecord* grown [[buffer(0)]],
+    device const uint* grown_cat_bitsets [[buffer(1)]],
+    device MetalBestFirstNode* bf_splits [[buffer(2)]],
+    device const MetalBestFirstNode* bf_leaves [[buffer(3)]],
+    device MetalDevLeafState* leaf_state [[buffer(4)]],
+    device MetalDevTreeCtrl* ctrl [[buffer(5)]],
+    device const MetalDevLevelState* next_lstate [[buffer(6)]],
+    device MetalDevSplitRecord* split_records [[buffer(7)]],
+    device uint* cat_bitsets [[buffer(8)]],
+    device float4* heap [[buffer(9)]],
+    constant MetalDevTreeConfig& cfg [[buffer(10)]],
+    constant uint& is_last_level [[buffer(11)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  const bool unfinished = is_last_level == 0u && next_lstate->K_eval > 0u;
+  const uint num_splits = ctrl->num_splits_recorded;
+  const uint num_leaves = ctrl->num_leaves;
+  threadgroup_barrier(mem_flags::mem_device);
+  if (tid == 0u) ctrl->unfinished = unfinished ? 1u : 0u;
+  if (unfinished || num_splits == 0u) return;
+  if (tid == 0u) {
+    uint size = 0u;
+    uint kept = 0u;
+    bf_push(heap, size, float4(bf_splits[0].gain_hi, bf_splits[0].gain_lo, as_type<float>(0u), as_type<float>(0u)));
+    while (kept < cfg.best_first_splits && size > 0u) {
+      const float4 top = bf_pop(heap, size);
+      const uint at = as_type<uint>(top.w);
+      const uint leaf = as_type<uint>(top.z);
+      MetalDevSplitRecord record = grown[at];
+      record.parent_leaf = leaf;
+      split_records[kept] = record;
+      if (cfg.num_active_cat > 0u) {
+        for (uint w = 0u; w < 8u; ++w) cat_bitsets[kept * 8u + w] = grown_cat_bitsets[at * 8u + w];
+      }
+      ++kept;
+      bf_splits[at].kept = 1u;
+      const uint child[2] = {bf_splits[at].left, bf_splits[at].right};
+      for (uint c = 0u; c < 2u; ++c) {
+        if (child[c] == kNoNode) continue;
+        bf_push(heap, size, float4(bf_splits[child[c]].gain_hi, bf_splits[child[c]].gain_lo,
+                                   as_type<float>(c == 0u ? leaf : kept), as_type<float>(child[c])));
+      }
+    }
+    ctrl->num_splits_recorded = kept;
+    // Splits below a finished leaf: its output. Splits come after the ones above them.
+    for (uint s = 1u; s < num_splits; ++s) {
+      const uint above = bf_splits[s].origin >> 1;
+      if (bf_splits[above].kept == 0u) {
+        bf_splits[s].out_hi = bf_splits[above].out_hi;
+        bf_splits[s].out_lo = bf_splits[above].out_lo;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  for (uint l = tid; l < num_leaves; l += tg_size) {
+    const uint above = bf_leaves[l].origin >> 1;
+    if (bf_splits[above].kept == 0u) {
+      leaf_state[l].parent_out_hi = bf_splits[above].out_hi;
+      leaf_state[l].parent_out_lo = bf_splits[above].out_lo;
+    }
+  }
+}
+
 kernel void dev_part_count_level(
     device const uchar* col_bins [[buffer(0)]],
     device const uchar* tiled_bins [[buffer(1)]],
@@ -4160,12 +4426,16 @@ kernel void dev_part_scan_and_advance(
     device uint* dev_tree_cat_bitsets [[buffer(12)]],
     constant MetalDevTreeConfig& cfg [[buffer(13)]],
     constant uint& cur_depth [[buffer(14)]],
+    device MetalBestFirstNode* bf_splits [[buffer(15)]],
+    device MetalBestFirstNode* bf_leaves [[buffer(16)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
   threadgroup uint tg_right_id[kMaxLevelLeaves];
   threadgroup uint tg_scan[kMaxLevelLeaves];
   threadgroup uint tg_sg[8];
+  threadgroup uint tg_free[kMaxLevelLeaves];
+  threadgroup ushort tg_free_slots[kMaxLevelLeaves];
 
   uint ntasks = cur_lstate->num_part_tasks;
   if (ntasks == 0u) {
@@ -4228,6 +4498,25 @@ kernel void dev_part_scan_and_advance(
     ctrl->num_splits_recorded = first_rec + num_new;
     ctrl->did_any_split = 1u;
     ctrl->final_parity = dst_parity;
+  }
+
+  // Leaf-wise growth gives up leaves that cannot make it into the finished tree, and with them their histograms:
+  // the smaller children take slots that no leaf of this level needs. There are twice as many as kept splits.
+  const bool best_first = cfg.best_first_splits > 0u;
+  if (best_first) {
+    const uint num_slots = min(2u * (cfg.best_first_splits + 1u), kMaxLevelLeaves);
+    for (uint i = tid; i < num_slots; i += tg_size) tg_free[i] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < ntasks; s += tg_size) {
+      if (tg_right_id[s] != 0xFFFFFFFFu) tg_free[leaf_state[part_tasks[s].leaf_id].hist_slot] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint num_free = tg_exclusive_scan(tg_free, num_slots, tg_sg, tid, tg_size);
+    for (uint i = tid; i < num_slots; i += tg_size) {
+      const uint next = (i + 1u < num_slots) ? tg_free[i + 1u] : num_free;
+      if (next != tg_free[i]) tg_free_slots[tg_free[i]] = (ushort)i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // Phase 2B: All 256 threads compute dd_leaf_output, monotone bounds, split_records,
@@ -4299,18 +4588,43 @@ kernel void dev_part_scan_and_advance(
       }
     }
 
-    uint l_slot = (lc < rc) ? actual_right : parent_slot;
-    uint r_slot = (lc < rc) ? parent_slot : actual_right;
+    const uint new_slot = best_first ? (uint)tg_free_slots[tg_scan[s]] : actual_right;
+    uint l_slot = (lc < rc) ? new_slot : parent_slot;
+    uint r_slot = (lc < rc) ? parent_slot : new_slot;
 
-    // The last word names the node: left children after all right ones, whose name is their leaf
-    leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, ctrl->max_leaves + rec_idx,
+    if (best_first) {
+      MetalBestFirstNode node = bf_leaves[lid];
+      node.out_hi = pst.parent_out_hi;
+      node.out_lo = pst.parent_out_lo;
+      node.left = node.right = kNoNode;
+      node.kept = 0u;
+      bf_splits[rec_idx] = node;
+      MetalBestFirstNode child = node;
+      child.origin = rec_idx * 2u;
+      bf_leaves[lid] = child;
+      child.origin = rec_idx * 2u + 1u;
+      bf_leaves[actual_right] = child;
+    }
+
+    leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, child_name(pst.pad0, false),
                        lg_d.hi, lg_d.lo, lh_eff.hi, lh_eff.lo, l_out.hi, l_out.lo,
                        l_min.hi, l_min.lo, l_max.hi, l_max.lo};
-    leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, actual_right,
+    leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, child_name(pst.pad0, true),
                                 rg_d.hi, rg_d.lo, rh_eff.hi, rh_eff.lo, r_out.hi, r_out.lo,
                                 r_min.hi, r_min.lo, r_max.hi, r_max.lo};
   }
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+  if (best_first) {
+    for (uint s = tid; s < ntasks; s += tg_size) {
+      if (tg_right_id[s] == 0xFFFFFFFFu) continue;
+      const uint rec_idx = first_rec + tg_scan[s];
+      const uint origin = bf_splits[rec_idx].origin;
+      if (origin == kNoNode) continue;
+      if ((origin & 1u) != 0u) bf_splits[origin >> 1].right = rec_idx;
+      else bf_splits[origin >> 1].left = rec_idx;
+    }
+  }
 
   // Phase 2C: next level's histogram, subtraction and split descriptors. A pair of children needs one histogram
   // and one subtraction if either child can split again, and one evaluation per child that can.
@@ -4355,7 +4669,7 @@ kernel void dev_part_scan_and_advance(
     const uint eval = tg_scan[s] >> 16;
     const MetalDevLeafState st[2] = {leaf_state[ids[0]], leaf_state[ids[1]]};
     next_hist_leaves[comp] = {st[0].begin, st[0].count, st[0].hist_slot, dst_parity};
-    next_sub_pairs[comp] = {st[1].hist_slot, actual_right, ok[0] ? eval : 0u, ok[1] ? eval + (ok[0] ? 1u : 0u) : 0u,
+    next_sub_pairs[comp] = {st[1].hist_slot, st[0].hist_slot, ok[0] ? eval : 0u, ok[1] ? eval + (ok[0] ? 1u : 0u) : 0u,
                             (ok[0] ? 1u : 0u) | (ok[1] ? 2u : 0u), 0u, 0u, 0u};
     uint at = eval;
     for (uint c = 0u; c < 2u; ++c) {
@@ -5329,10 +5643,10 @@ kernel void dev_lw_scan_and_advance(
   uint l_slot = (lc < rc) ? actual_right : parent_slot;
   uint r_slot = (lc < rc) ? parent_slot : actual_right;
 
-  leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, 0u,
+  leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, child_name(pst.pad0, false),
                      lg_d.hi, lg_d.lo, lh_eff.hi, lh_eff.lo, l_out.hi, l_out.lo,
                      l_min.hi, l_min.lo, l_max.hi, l_max.lo};
-  leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, 0u,
+  leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, child_name(pst.pad0, true),
                               rg_d.hi, rg_d.lo, rh_eff.hi, rh_eff.lo, r_out.hi, r_out.lo,
                               r_min.hi, r_min.lo, r_max.hi, r_max.lo};
 
@@ -5374,9 +5688,8 @@ kernel void dev_lw_scan_and_advance(
                                         sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
                                         child_mpen, smaller_leaf, 0u, 0u};
         if (cfg.sample_features > 0u) {
-          // A node is named as in dev_part_scan_and_advance
           draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
-                             cfg.tree_ctr_lo, smaller_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+                             cfg.tree_ctr_lo, sst.pad0);
         }
         next_eval++;
       }
@@ -5387,9 +5700,8 @@ kernel void dev_lw_scan_and_advance(
                                         lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
                                         child_mpen, larger_leaf, 0u, 0u};
         if (cfg.sample_features > 0u) {
-          // A node is named as in dev_part_scan_and_advance
           draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
-                             cfg.tree_ctr_lo, larger_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+                             cfg.tree_ctr_lo, lst.pad0);
         }
         next_eval++;
       }
@@ -6150,10 +6462,10 @@ kernel void dev_lw_pick_part_and_advance(
   uint l_slot = (lc < rc) ? actual_right : parent_slot;
   uint r_slot = (lc < rc) ? parent_slot : actual_right;
 
-  leaf_state[lid] = {tbegin, lc, l_slot, child_depth, dst_parity, 0u,
+  leaf_state[lid] = {tbegin, lc, l_slot, child_depth, dst_parity, child_name(pst.pad0, false),
                      lg_d.hi, lg_d.lo, lh_eff.hi, lh_eff.lo, l_out.hi, l_out.lo,
                      l_min.hi, l_min.lo, l_max.hi, l_max.lo};
-  leaf_state[actual_right] = {tbegin + lc, rc, r_slot, child_depth, dst_parity, 0u,
+  leaf_state[actual_right] = {tbegin + lc, rc, r_slot, child_depth, dst_parity, child_name(pst.pad0, true),
                               rg_d.hi, rg_d.lo, rh_eff.hi, rh_eff.lo, r_out.hi, r_out.lo,
                               r_min.hi, r_min.lo, r_max.hi, r_max.lo};
 
@@ -6195,9 +6507,8 @@ kernel void dev_lw_pick_part_and_advance(
                                         sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
                                         child_mpen, smaller_leaf, 0u, 0u};
         if (cfg.sample_features > 0u) {
-          // A node is named as in dev_part_scan_and_advance
           draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
-                             cfg.tree_ctr_lo, smaller_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+                             cfg.tree_ctr_lo, sst.pad0);
         }
         next_eval++;
       }
@@ -6208,9 +6519,8 @@ kernel void dev_lw_pick_part_and_advance(
                                         lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
                                         child_mpen, larger_leaf, 0u, 0u};
         if (cfg.sample_features > 0u) {
-          // A node is named as in dev_part_scan_and_advance
           draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
-                             cfg.tree_ctr_lo, larger_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+                             cfg.tree_ctr_lo, lst.pad0);
         }
         next_eval++;
       }

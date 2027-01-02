@@ -136,6 +136,17 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief Whether one kernel may do histogram, subtraction and split search of a level (hist_and_split_pair_i32) */
   bool FusesSplit(uint32_t num_active) const;
 
+  /*! \brief Whether leaf-wise trees grow on the GPU one level at a time (dev_select_best_first) */
+  bool GrowsBestFirstByLevels() const;
+  /*! \brief Whether trees grow on the GPU one level at a time, complete or best first */
+  bool GrowsByLevels() const;
+  /*! \brief Leaves that one level may search, which is what histogram buffers hold */
+  int MaxLevelLeaves(bool best_first) const;
+  /*! \brief Depth that no tree exceeds */
+  uint32_t MaxLevels() const;
+  /*! \brief Set how many levels the next best-first tree gets; false if the last one needs more */
+  bool UpdateBestFirstLevels();
+
   /*! \brief Whether nodes search random features that the GPU can draw (feature_fraction_bynode and nothing else) */
   bool SamplesFeaturesByNode() const;
 
@@ -197,6 +208,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   int allocated_num_leaves_ = 0;
   bool last_config_oblivious_ = false;
   int allocated_hist_leaves_ = 0;
+  uint32_t best_first_levels_ = 12u;
+  int best_first_calm_trees_ = 0;
+  std::shared_ptr<DeviceTreeLane> unfinished_lane_;  // best-first tree in the queue, in case it needs more levels
   bool allocated_hist_i32_ = true;
   uint32_t gpu_num_features_ = 0;
   uint32_t num_dense_gpu_features_ = 0;
@@ -320,6 +334,7 @@ class MetalTreeLearner : public SerialTreeLearner {
                                       std::vector<uint32_t>* cat_act_indices,
                                       std::vector<int>* active_wide_feats);
   std::unique_ptr<Tree> CreateInitializedRootTree();
+  void* CommitDeviceTree(DeviceTreeLane* lane, bool complete);
   void* EncodeDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
                            const std::vector<uint32_t>& cat_act_indices, bool complete);
 #ifdef __OBJC__
@@ -339,6 +354,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   bool EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane, int stage);
   bool EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
                                 uint32_t s, int stage);
+  bool EncodeFinishBestFirst(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
   void EncodeSyncTerminal(id<MTLComputeCommandEncoder> enc);
   static void EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc, const std::vector<DeviceTreeLane*>& lanes,
                                 bool complete, bool concurrent);
