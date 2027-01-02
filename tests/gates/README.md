@@ -118,6 +118,10 @@ when sustained host drift makes earlier timings incomparable.
   (train twice -> identical md5), and tolerant CPU-vs-CUDA metric parity.
   Failures print a `--spec` repro; promote real bugs into `fuzz_corpus.json`
   so they rerun first, forever.
+- `metal_fuzz.py`: the same idea for training on Metal, with changes in the
+  middle of training (rollback, parameter resets, rounds on the host). Checks
+  against gradients from the host, the CPU and the model's own predictions.
+  Failures print the case; `--case SEED` runs it again.
 
 ## Convention: every fast-path escape gets a mechanism gate
 

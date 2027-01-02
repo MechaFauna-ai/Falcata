@@ -7551,24 +7551,27 @@ kernel void round_gradients_softmax(
 {
   const uint K = p.num_class;
   const ulong N = p.num_data;
-  float top = -INFINITY;
   uint top_k = 0u;
-  for (uint k = 0u; k < K; ++k) {
-    const float v = score[k * N + i].x;
-    if (v > top) {
-      top = v;
-      top_k = k;
-    }
+  for (uint k = 1u; k < K; ++k) {
+    const float2 v = score[k * N + i];
+    const float2 t = score[top_k * N + i];
+    if (v.x > t.x || (v.x == t.x && v.y > t.y)) top_k = k;
   }
+  // Differences of whole scores: a common offset may leave nothing but the low parts to tell classes apart.
+  const float2 top = score[top_k * N + i];
+  const auto below_top = [&](uint k) {
+    const float2 v = score[k * N + i];
+    return dd_sub({v.x, v.y}, {top.x, top.y}).hi;
+  };
   float rest = 0.0f;  // all classes but the largest, whose term is exactly 1
   for (uint k = 0u; k < K; ++k) {
-    if (k != top_k) rest += exp(score[k * N + i].x - top);
+    if (k != top_k) rest += exp(below_top(k));
   }
   const float inv = 1.0f / (1.0f + rest);
   const uint y = (uint)label[i];
   const float w = (p.has_weight != 0u) ? weight[i] : 1.0f;
   for (uint k = 0u; k < K; ++k) {
-    const float prob = (k == top_k) ? inv : exp(score[k * N + i].x - top) * inv;
+    const float prob = (k == top_k) ? inv : exp(below_top(k)) * inv;
     const float other = (k == top_k) ? rest * inv : 1.0f - prob;
     grad[k * N + i] = float2((k == y) ? -other : prob, p.factor * prob * other) * w;
   }
@@ -7603,6 +7606,16 @@ inline float round_scale(float sum_abs, float max_abs, uint n, float budget, thr
   const float scale = as_type<float>(as_type<uint>(min(budget / sum_abs, 65536.0f / mean)) & 0xFFFFF000u);
   dither = (scale * mean < 256.0f || max_abs > 16.0f * mean) ? 1u : 0u;
   return scale;
+}
+
+kernel void round_sum_gradients(
+    device const MetalRoundBlockStats* blocks [[buffer(0)]],
+    device float* sum_abs [[buffer(1)]],
+    constant MetalRoundParams& p [[buffer(2)]])
+{
+  dd sum = {0.0f, 0.0f};
+  for (uint b = 0u; b < p.num_blocks; ++b) sum = dd_add(sum, dd_make(blocks[b].sum_abs_g));
+  *sum_abs = sum.hi;
 }
 
 kernel void round_begin_tree(

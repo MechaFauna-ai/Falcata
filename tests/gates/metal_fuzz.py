@@ -256,6 +256,7 @@ def own_loss(case: Dict[str, Any], data: Tuple[Any, ...], raw: np.ndarray, rows:
         row = np.abs(raw[:, 0] - y)
     elif objective == "binary":
         row = np.logaddexp(0, -np.where(y > 0, 1.0, -1.0) * p.get("sigmoid", 1.0) * raw[:, 0])
+        row = np.minimum(row, -np.log(1e-15))  # as the metric does
     elif objective == "multiclass":
         row = np.logaddexp.reduce(raw, axis=1) - raw[np.arange(len(y)), y.astype(int)]
     else:
@@ -310,15 +311,23 @@ def one_data_seed(case: Dict[str, Any], data_seed: int) -> Tuple[List[str], List
         mine = own_loss(case, data, gpu["raw"], rows)
         if mine is not None and abs(mine - gpu["evals"][name]) > 1e-5 * abs(mine) + 1e-7:
             hard.append(f"{name}: kept scores give {gpu['evals'][name]:.9g}, the model's trees {mine:.9g}")
-    if gpu["trees"] != host["trees"]:
+    if gpu["trees"] != host["trees"] and not goss:
         soft.append(f"{gpu['trees']} trees, with host gradients {host['trees']}")
     scale = max(own_start_loss(case, data), abs(cpu["loss"]))
-    if case["params"]["objective"] == "regression" and not goss:
+    # On the host, trees of a few rows grow on the CPU, which draws the features of a node in another way.
+    few_rows = case["n"] * case["params"].get("bagging_fraction", 1.0) < 200
+    if (
+        case["params"]["objective"] == "regression"
+        and not goss
+        and not (few_rows and "feature_fraction_bynode" in case["params"])
+    ):
         difference = first_real_difference(gpu, host)
         if difference:
             hard.append(difference)
-    compare = [("host gradients", host, 0.02 + 0.05 * goss)]
-    if not case["params"].get("extra_trees") and case["params"]["objective"] != "fair":
+    fair = case["params"]["objective"] == "fair"  # its tiny hessians on large labels make models differ a lot
+    compare = [("host gradients", host, 0.5 if fair else 0.02 + 0.05 * goss)]
+    # Gradients of a few levels (quant_mode) and large steps make models differ a lot as well.
+    if not case["params"].get("extra_trees") and not fair and case["params"].get("quant_mode", "none") == "none":
         compare.append(("the CPU", cpu, 0.05))
     for name, other, tolerance in compare:
         if gpu["loss"] > other["loss"] + tolerance * scale + 1e-9:

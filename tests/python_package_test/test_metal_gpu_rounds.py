@@ -8,6 +8,7 @@ import pytest
 
 import falcata as flc
 from falcata.basic import _has_metal_predictor
+from falcata.ensemble import _POLICY_ALL, _run_ensemble_train_cuda
 
 pytestmark = pytest.mark.skipif(
     not _has_metal_predictor(),
@@ -426,14 +427,17 @@ def test_speculative_trees_do_not_move_later_feature_samples(monkeypatch: pytest
     np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
 
 
-def test_splits_that_gain_nothing_are_not_made() -> None:
+@pytest.mark.parametrize("extra", [{}, {"feature_fraction_bylevel": 0.5}])
+def test_splits_that_gain_nothing_are_not_made(extra: Dict[str, Any]) -> None:
     """All rows of a pure node have the same gradient: whatever a split there seems to gain is rounding error."""
     rng = np.random.default_rng(0)
     X = rng.integers(0, 100, (3000, 8)).astype(np.float64)
     for share in (0.07, 0.3, 0.61):
         y = (X[:, 0] < 100 * share).astype(np.float64)
-        booster = flc.train(_params("binary", min_data_in_leaf=1), flc.Dataset(X, y), num_boost_round=1)
-        assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
+        booster = flc.train(_params("binary", min_data_in_leaf=1, **extra), flc.Dataset(X, y), num_boost_round=1)
+        splits = booster.trees_to_dataframe()["split_gain"].dropna()
+        assert splits.min() > 1e-6
+        assert extra or len(splits) == 1
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -508,3 +512,88 @@ def test_training_stops_when_nothing_splits(monkeypatch: pytest.MonkeyPatch) -> 
     host = _without_rounds(monkeypatch, params, flc.Dataset(X, y), num_boost_round=20)
     assert gpu.num_trees() == host.num_trees()
     np.testing.assert_allclose(gpu.predict(X), y, atol=1e-5)
+
+
+def test_an_outlier_outside_the_bag_is_no_divergence() -> None:
+    """The check looks at all rows, so it does not matter when the bag first has the outlier."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((1000, 3))
+    y = np.where(X[:, 0] > 0, 1.0, -1.0)
+    y[1] = 1e5
+    params = _params("regression", boost_from_average=False, learning_rate=1e-8, bagging_fraction=0.5, bagging_freq=1)
+    booster = flc.train({**params, "bagging_seed": 3}, flc.Dataset(X, y), num_boost_round=200)
+    assert booster.num_trees() == 200
+
+
+def test_softmax_with_a_large_common_offset(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("multiclass", n=6000)
+    init = np.full((len(y), 4), 1e8)
+
+    def run() -> flc.Booster:
+        return flc.train(_params("multiclass"), flc.Dataset(X, y, init_score=init), num_boost_round=20)
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    np.testing.assert_allclose(gpu.predict(X, raw_score=True), host.predict(X, raw_score=True), atol=0.01)
+
+
+def test_random_thresholds_after_iterations_without_a_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((4096, 1))
+    y = X[:, 0] + rng.standard_normal(4096)
+    params = _params("regression", extra_trees=True, learning_rate=0.5, bagging_fraction=0.5, bagging_freq=1)
+    params.update(min_gain_to_split=3.0, max_depth=4, num_leaves=16, max_bin=7)
+
+    def run() -> flc.Booster:
+        booster = flc.Booster(params, flc.Dataset(X, y))
+        for _ in range(40):
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert 5 < len(_root_counts(gpu)) < 40
+    assert _root_counts(gpu) == _root_counts(host)
+
+
+def test_forest_samples_features_of_nodes_with_outliers() -> None:
+    """Outliers this large need 64-bit histograms, for which the host picks the splits."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((20000, 10))
+    y = X.sum(axis=1)
+    y[:2] = 1e13, -1e13
+    params = _params("regression", boosting="rf", bagging_fraction=1.0, feature_fraction_bynode=0.3)
+    booster = flc.train(params, flc.Dataset(X, y), num_boost_round=8)
+    assert len({str(t["tree_structure"]) for t in booster.dump_model()["tree_info"]}) == 8
+
+
+def test_members_that_sample_nodes_do_not_share_cut_columns() -> None:
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((20000, 4))
+    y = np.sin(3 * X[:, 0]) + 0.2 * X[:, 1]
+    by_node = {"feature_fraction_bynode": 0.5}
+
+    def last_member(overrides: List[Dict[str, Any]]) -> np.ndarray:
+        n = len(overrides)
+        result = _run_ensemble_train_cuda(
+            train_set=flc.Dataset(X, y, params={"max_bin": 1000}),
+            base_params=_params("regression", max_bin=1000),
+            member_overrides=overrides,
+            member_row_policies=[_POLICY_ALL] * n,
+            member_fold_ids=[-1] * n,
+            member_row_params=[1.0] * n,
+            member_row_stochastic=[0] * n,
+            member_seeds=[7] * n,
+            member_max_iterations=[10] * n,
+            fold_ids=None,
+            base_row_mult=None,
+            shared_feature_sampling=False,
+            num_boost_round=10,
+            early_stopping_rounds=0,
+            early_stopping_mode=0,
+            return_oof=False,
+            oof_raw_score=True,
+            valid_metric_kind=0,
+            use_metal=True,
+        )
+        return result["boosters"][-1].predict(X)
+
+    np.testing.assert_allclose(last_member([{}, by_node]), last_member([by_node]), atol=1e-6)

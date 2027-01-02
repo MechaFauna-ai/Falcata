@@ -4832,9 +4832,9 @@ const char* GBDT::MetalRoundsBlocker(ObjectiveFunction::DeviceGradientSpec* spec
   if (!data_sample_strategy_->GetDeviceSampleSpec(iter_, sample)) {
     return (config_->data_sample_strategy == std::string("mvs")) ? "data_sample_strategy=mvs" : "";
   }
-  // A trainer that exists may have been made for rounds without sampling, which ask for less.
-  if ((metal_round_trainer_ == nullptr || sample->kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows) &&
-      !MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_, *sample)) {
+  // Also if there is a trainer: the kind of sampling may be new, and an iteration on the host may have changed the
+  // learner's columns.
+  if (!MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_, *sample)) {
     return "the tree growth settings or the kind or size of the data";
   }
   return nullptr;

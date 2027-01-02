@@ -68,6 +68,8 @@ constexpr double kMinCommonBinShare = 0.5;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
 // The planning kernel holds one level's leaves, at most 2048 (kMaxLevelLeaves), in threadgroup memory.
 constexpr int kMaxCompleteDeviceTreeDepth = 12;
+// Leaves that round_plan_scores can take (2 * kMaxLevelLeaves).
+constexpr uint32_t kMaxPlannedScoreLeaves = 4096;
 // Leaf-wise growth by levels may make this many times the splits that the tree keeps (usually less than twice).
 constexpr int kBestFirstGrowth = 8;
 
@@ -505,6 +507,7 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_round_gradients_pointwise{"round_gradients_pointwise"};
   LazyMetalPSO pso_round_gradients_softmax{"round_gradients_softmax"};
   LazyMetalPSO pso_round_gradient_stats{"round_gradient_stats"};
+  LazyMetalPSO pso_round_sum_gradients{"round_sum_gradients"};
   LazyMetalPSO pso_round_begin_tree{"round_begin_tree"};
   LazyMetalPSO pso_round_sample_bagging{"round_sample_bagging"};
   LazyMetalPSO pso_round_goss_histogram{"round_goss_histogram"};
@@ -770,6 +773,9 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
     InitLinear(train_data_, config_->num_leaves);
   }
 
+  if (shared_dataset_src_ != nullptr && shared_dataset_src_->splits_wide_features_ && !SplitsWideFeatures()) {
+    shared_dataset_src_ = nullptr;  // this learner cannot use features that were cut into several columns
+  }
   const bool donor_sparse_ok =
       (shared_dataset_src_ != nullptr) &&
       ((!shared_dataset_src_->has_sparse_cols_ && !shared_dataset_src_->has_subbyte_cols_) ||
@@ -1126,6 +1132,9 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   if (constraints_ != nullptr) {
     constraints_->SetFeatureMeta(train_data_);
   }
+  if (shared_dataset_src_ != nullptr && shared_dataset_src_->splits_wide_features_ && !SplitsWideFeatures()) {
+    shared_dataset_src_ = nullptr;  // this learner cannot use features that were cut into several columns
+  }
   const bool donor_sparse_ok =
       (shared_dataset_src_ != nullptr) &&
       ((!shared_dataset_src_->has_sparse_cols_ && !shared_dataset_src_->has_subbyte_cols_) ||
@@ -1287,6 +1296,12 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
 }
 
 void MetalTreeLearner::ExtractDatasetToMetal() {
+  // Other learners may use these buffers too (AttachSharedDatasetFrom), and go on with the layout that they know.
+  for (auto* buffer : {&metal_->tiled_bins, &metal_->common_bins, &metal_->col_bins, &metal_->sparse_col_meta,
+                       &metal_->sparse_rows, &metal_->sparse_bins, &metal_->subbyte_col_meta, &metal_->subbyte_data,
+                       &metal_->feat_meta}) {
+    *buffer = nil;
+  }
   feat_to_gpu_.assign(num_features_, -1);
   gpu_to_feat_.clear();
   wide_feats_.clear();
@@ -5362,8 +5377,12 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
                     : SplitGainMath::LeafGainGivenOutput<false>(rg_d, rh_d, 0.0, eff_l2, best.right_output)))
             : (leaf_gain_exact(lg_d, lh_d, eff_l2, lcnt) +
                leaf_gain_exact(rg_d, rh_d, eff_l2, rcnt));
-        best.gain = (spl_gain - par_gain - config_->min_gain_to_split) *
-                    host_feat_metas_[inner_f].penalty;
+        const double gain_shift = par_gain + config_->min_gain_to_split;
+        double net_gain = spl_gain - gain_shift;
+        if (std::fabs(net_gain) <= 0x1p-42 * std::fabs(gain_shift)) {
+          net_gain = 0.0;  // rounding error, as in net_split_gain() on the GPU
+        }
+        best.gain = net_gain * host_feat_metas_[inner_f].penalty;
         if (use_mc_scalar && mono_type != 0 && constraints_ != nullptr) {
           best.gain *= constraints_->ComputeMonotoneSplitGainPenalty(
               leaf, config_->monotone_penalty);
@@ -6553,6 +6572,34 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
   }
 }
 
+// Trees that grow side by side get the sample of their features from the main learner, and sample the features of
+// their nodes on the GPU. One that has to grow on the host needs a sampler of its own, for as long as it grows.
+class HybridNodeSampler {
+ public:
+  HybridNodeSampler(ColSampler* sampler, const Dataset* train_data, const std::vector<int8_t>& is_feature_used,
+                    uint64_t tree_counter) {
+    if (!sampler->samples_by_node()) return;
+    sampler_ = sampler;
+    before_.reset(new ColSampler(*sampler));
+    const std::vector<int>& valid = sampler->valid_feature_indices();
+    std::vector<int> used;
+    for (size_t i = 0; i < valid.size(); ++i) {
+      if (is_feature_used[train_data->InnerFeatureIndex(valid[i])] != 0) used.push_back(static_cast<int>(i));
+    }
+    sampler->SetByTreeSample(used);
+    sampler->SetRandom(Random(static_cast<int>(DitherTreeSeed(tree_counter))));
+  }
+  ~HybridNodeSampler() {
+    if (sampler_ != nullptr) *sampler_ = *before_;
+  }
+  HybridNodeSampler(const HybridNodeSampler&) = delete;
+  HybridNodeSampler& operator=(const HybridNodeSampler&) = delete;
+
+ private:
+  ColSampler* sampler_ = nullptr;
+  std::unique_ptr<ColSampler> before_;
+};
+
 MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
     const score_t* gradients,
     const score_t* hessians,
@@ -6591,10 +6638,12 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
   if (!can_device_tree) {
     // Dynamic int64 precision (e.g. outlier-heavy gradients or large quant_bins) or CB budget exceeded:
     // run hybrid synchronous growth matching Train()'s CPU/GPU child evaluation heuristic.
+    const HybridNodeSampler node_sampler(&col_sampler_, train_data_, is_feat_used, tree_counter_);
     Tree* tree_ptr = job.tree.get();
     const bool gpu_cat_split_valid = use_i32_hist_;
     const bool use_gpu_argmax = !job.active_gpu_feats.empty() &&
-                                (job.cat_act_indices.empty() || gpu_cat_split_valid);
+                                (job.cat_act_indices.empty() || gpu_cat_split_valid) &&
+                                !col_sampler_.samples_by_node();
     std::vector<int> frontier = {0};
     {
       std::vector<int> compute_leaves = {0};
@@ -6708,10 +6757,12 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartDeviceTreeAsync(
     return job;
   }
   // Fallback to synchronous hybrid growth if dynamic int64 precision or CB budget cap was hit.
+  const HybridNodeSampler node_sampler(&col_sampler_, train_data_, is_feat_used, tree_counter_);
   Tree* tree_ptr = job.tree.get();
   const bool gpu_cat_split_valid = use_i32_hist_;
   const bool use_gpu_argmax = !job.active_gpu_feats.empty() &&
-                              (job.cat_act_indices.empty() || gpu_cat_split_valid);
+                              (job.cat_act_indices.empty() || gpu_cat_split_valid) &&
+                                !col_sampler_.samples_by_node();
   std::vector<int> frontier = {0};
   {
     std::vector<int> compute_leaves = {0};
@@ -8447,6 +8498,7 @@ struct MetalRoundTreeIO {
   id<MTLBuffer> params = nil;
   id<MTLBuffer> stats = nil;
   id<MTLBuffer> blocks = nil;
+  id<MTLBuffer> sum_abs_all = nil;  // sum of |gradient| over all rows, before sampling
 };
 
 struct MetalRoundTrainer::Impl {
@@ -8482,6 +8534,7 @@ struct MetalRoundTrainer::Impl {
     std::vector<id<MTLCommandBuffer>> cbs;
     std::unique_ptr<ColSampler> sampler_before;   // set when trees sample their features
     uint64_t tree_index_before = 0;
+    bool has_bag = false;
   };
 
   const Config* config;
@@ -8561,6 +8614,7 @@ struct MetalRoundTrainer::Impl {
     EnsureSharedBuffer(dev, io->params, sizeof(metal::MetalRoundTreeParams));
     EnsureSharedBuffer(dev, io->stats, sizeof(metal::MetalRoundTreeStats));
     EnsureSharedBuffer(dev, io->blocks, num_blocks * sizeof(metal::MetalRoundBlockStats));
+    EnsureSharedBuffer(dev, io->sum_abs_all, sizeof(float));
   }
 
   void Allocate() {
@@ -8783,6 +8837,7 @@ struct MetalRoundTrainer::Impl {
     const uint64_t r = next_submit++;
     Round& round = rounds[r % rounds.size()];
     round.cbs.clear();
+    round.has_bag = has_bag;
     id<MTLBuffer> score_in = score[r % kScoreBuffers];
     id<MTLBuffer> score_out = score[(r + 1) % kScoreBuffers];
     id<MTLBuffer> weight_or_label = (spec.weights != nullptr) ? weight : label;
@@ -8847,13 +8902,11 @@ struct MetalRoundTrainer::Impl {
           }
         }
         barrier();
-        if (has_bag) {
-          EncodeSample(enc, sample, iter, barrier);
-        }
-        if (softmax || has_bag) {
+        const auto encode_stats = [&](bool of_bag) {
           [enc setComputePipelineState:m.pso_round_gradient_stats];
           for (int k = 0; k < num_class; ++k) {
             metal::MetalRoundParams p = base;
+            p.has_bag = of_bag ? 1u : 0u;
             p.class_id = static_cast<uint32_t>(k);
             [enc setBuffer:grad offset:0 atIndex:0];
             [enc setBuffer:round.io[k].blocks offset:0 atIndex:1];
@@ -8863,6 +8916,20 @@ struct MetalRoundTrainer::Impl {
             [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
           }
           barrier();
+        };
+        if (softmax) {
+          encode_stats(false);
+        }
+        if (has_bag) {
+          [enc setComputePipelineState:m.pso_round_sum_gradients];
+          for (int k = 0; k < num_class; ++k) {
+            [enc setBuffer:round.io[k].blocks offset:0 atIndex:0];
+            [enc setBuffer:round.io[k].sum_abs_all offset:0 atIndex:1];
+            [enc setBytes:&base length:sizeof(base) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+          }
+          EncodeSample(enc, sample, iter, barrier);
+          encode_stats(true);
         }
       }
 
@@ -9100,6 +9167,9 @@ bool MetalRoundTrainer::ResetConfig(const Config* config) {
   if (!Supports(s.main(), s.num_class, {})) {
     return false;
   }
+  for (const MetalTreeLearner* slot : s.slots) {
+    if (slot->metal_->feat_meta != s.main()->metal_->feat_meta) return false;  // the main learner has new columns
+  }
   s.config = config;
   for (size_t i = 1; i < s.slots.size(); ++i) {
     s.slots[i]->ResetConfig(config);
@@ -9147,6 +9217,7 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
     s.Submit(spec, sample, iter + static_cast<int>(s.next_submit - first_round), shrinkage);
   };
   if (s.next_collect == s.next_submit) {
+    s.next_tree_counter = s.main()->tree_counter();  // the host may have grown trees that found no split
     if (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kBagging) {
       s.UploadStreams(sampler, iter);  // no round reads them now, and the host may have drawn since the last upload
     }
@@ -9170,26 +9241,32 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
   }
   bool any_split = false;
   bool usable = true;
+  bool unfinished = false;
   for (const auto& io : round.io) {
     const auto* ctrl = reinterpret_cast<const metal::MetalDevTreeCtrl*>(io.dev_tree_ctrl.contents);
-    usable = usable && s.EnoughLevels(io) && ctrl->unfinished == 0u;
+    unfinished = unfinished || ctrl->unfinished != 0u;
+    usable = usable && s.EnoughLevels(io) && ctrl->unfinished == 0u && ctrl->num_leaves <= kMaxPlannedScoreLeaves;
     any_split = any_split || ctrl->did_any_split != 0u;
   }
   if (!usable || !any_split) {
     s.DropQueued();
+    if (unfinished) {
+      // All classes take their number of levels from the main learner, which may not be the one that grows this tree.
+      uint32_t& levels = s.main()->best_first_levels_;
+      levels = std::min(s.main()->MaxLevels(), levels + levels / 2u);
+    }
     return false;
-  }
-  double sum_abs = 0.0;
-  for (const auto& io : round.io) {
-    sum_abs += reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
   }
   *num_sampled = static_cast<data_size_t>(
       reinterpret_cast<const metal::MetalRoundTreeStats*>(round.io[0].stats.contents)->num_rows);
-  // GOSS weighs the rows that it drew up, so that their sum stands for all rows.
-  const data_size_t rows_in_sum =
-      (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kGOSS) ? s.num_data : *num_sampled;
+  // Over all rows, as on the host: whether an outlier is in the bag says nothing about divergence.
+  double sum_abs = 0.0;
+  for (const auto& io : round.io) {
+    sum_abs += round.has_bag ? *reinterpret_cast<const float*>(io.sum_abs_all.contents)
+                             : reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
+  }
   try {
-    check_gradients(sum_abs / (static_cast<double>(rows_in_sum) * static_cast<double>(s.num_class)));
+    check_gradients(sum_abs / (static_cast<double>(s.num_data) * static_cast<double>(s.num_class)));
   } catch (...) {
     s.DropQueued();
     throw;
