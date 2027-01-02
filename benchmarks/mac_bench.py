@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Competitor baselines on an Apple Silicon Mac (part B of the 1.5 protocol, issue #1533).
+"""Falcata and its competitors on an Apple Silicon Mac (part B of the 1.5 protocol, issue #1533).
 
 ``bench.py`` only knows CUDA; this is its small Mac counterpart. Everything lives under ``$FALCATA_MAC_BENCH_ROOT``
 (default ``~/Development/falcata-mac-bench``)::
 
     envs/<name>/        one virtual environment per library (xgboost and xgboost-metal must never share one)
     cache/<dataset>/    X_train.npy, y_train.npy, X_test.npy, y_test.npy, copied from the shared store
-    results/runs.jsonl  one record per run
+    results/runs.jsonl  one record per run ($FALCATA_MAC_BENCH_RUNS names another file, for a separate session)
 
 Commands (only ``cell`` runs inside a library's environment)::
 
     python3 benchmarks/mac_bench.py setup                            # create the pinned environments
     python3 benchmarks/mac_bench.py verify --catalog CATALOG.md      # check the arrays against the store's SHA-256
+    python3 benchmarks/mac_bench.py prepare                          # make the datasets xgboost-metal reports on
     python3 benchmarks/mac_bench.py suite --datasets fraud,covtype   # resumable; one run at a time
     python3 benchmarks/mac_bench.py report                           # markdown tables
 
@@ -20,6 +21,8 @@ Each run is its own process: 10 warm-up trees, then one timed fit from host arra
 - ``fit_s`` (the headline) = ``construct_s`` + ``train_s``.
 - ``construct_s``: ``QuantileDMatrix`` / ``Dataset`` / ``Pool``. CatBoost bins inside ``fit``, so its binning is in
   ``train_s``; scikit-learn has no construction step.
+- ``warmup_s``: the warm-up. macOS caches compiled Metal code, so a library's first run ever on a Mac takes longer.
+- The ``xm-*`` settings take a fraction of a second, so each process times three fits and reports the median one.
 - ``predict_s``: host test array to host predictions.
 - ``peak_gb``: lifetime peak physical footprint of the process, which includes Metal buffers and the host arrays.
 
@@ -41,13 +44,14 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(os.environ.get("FALCATA_MAC_BENCH_ROOT", "~/Development/falcata-mac-bench")).expanduser()
 CACHE = ROOT / "cache"
-RUNS = ROOT / "results" / "runs.jsonl"
+RUNS = ROOT / "results" / os.environ.get("FALCATA_MAC_BENCH_RUNS", "runs.jsonl")
 
 DATASETS = {
     "fraud": "binary",
@@ -56,12 +60,39 @@ DATASETS = {
     "higgs": "binary",
     "epsilon": "binary",
     "airline": "binary",
+    # the datasets of xgboost-metal's own benchmarks (its README and benchmarks/paired_metal.py)
+    "mnist": "multiclass",
+    "fashion-mnist": "multiclass",
+    "xm-dense": "regression",
+    "xm-missing": "regression",
+    "xm-large": "regression",
+    "xm-wide": "regression",
+    "xm-binary": "binary",
+    "xm-multi": "multiclass",
 }
-NUM_CLASS = 7  # covtype
+CORE = ("fraud", "covtype", "year", "higgs", "epsilon", "airline")
+NUM_CLASS = {"covtype": 7, "mnist": 10, "fashion-mnist": 10, "xm-multi": 5}
 SETTINGS = {
     "shallow": {"rounds": 500, "lr": 0.1, "depth": 6, "leaves": 64},
     "deep": {"rounds": 500, "lr": 0.1, "depth": 10, "leaves": 1023},
     "rf-deep": {"rounds": 500, "depth": 10, "leaves": 1023},
+    # xgboost-metal's own settings: 100 rounds, 256 bins, and complete trees
+    "xm-image": {"rounds": 100, "lr": 0.3, "depth": 6, "leaves": 64, "bins": 256, "fits": 3},
+    "xm-d6": {"rounds": 100, "lr": 0.1, "depth": 6, "leaves": 64, "bins": 256, "fits": 3},
+    "xm-d8": {"rounds": 100, "lr": 0.1, "depth": 8, "leaves": 256, "bins": 256, "fits": 3},
+    "xm-d10": {"rounds": 100, "lr": 0.1, "depth": 10, "leaves": 1024, "bins": 256, "fits": 3},
+    "xm-d12": {"rounds": 100, "lr": 0.1, "depth": 12, "leaves": 4096, "bins": 256, "fits": 3},
+}
+#: datasets outside CORE only run the settings that xgboost-metal reports for them
+XM_SETTINGS = {
+    "mnist": ("xm-image",),
+    "fashion-mnist": ("xm-image",),
+    "xm-dense": ("xm-d6", "xm-d8", "xm-d10", "xm-d12"),
+    "xm-missing": ("xm-d6", "xm-d8", "xm-d10", "xm-d12"),
+    "xm-large": ("xm-d8", "xm-d10"),
+    "xm-wide": ("xm-d8",),
+    "xm-binary": ("xm-d6",),
+    "xm-multi": ("xm-d6",),
 }
 BINS = 255
 WARMUP_TREES = 10
@@ -74,6 +105,9 @@ ENVS = {
     "xgboost-metal-0.1.5": [
         "https://github.com/tabulai/xgboost-metal/releases/download/v0.1.5/xgboost_metal-0.1.5-py3-none-macosx_14_0_arm64.whl"
     ],
+    "xgboost-metal-0.1.8": ["xgboost-metal==0.1.8"],
+    # no macOS wheel on PyPI, so this compiles the released source package, with Metal on by default
+    "falcata": ["--no-binary", "falcata", "falcata==1.5.0"],
     "xgboost": ["xgboost==3.5.0"],
     "lightgbm": ["lightgbm==4.7.0"],
     "catboost": ["catboost==1.2.10"],
@@ -83,6 +117,11 @@ SKLEARN_PIN = "scikit-learn==1.10.0"
 
 #: arm -> environment
 ARMS = {
+    "falcata-metal": "falcata",  # the default, which resolves to quant_mode=none
+    "falcata-metal-stochastic": "falcata",
+    "falcata-metal-fixedpoint": "falcata",
+    "falcata-cpu": "falcata",
+    "xgboost-metal-0.1.8": "xgboost-metal-0.1.8",
     "xgboost-metal": "xgboost-metal",
     "xgboost-metal-0.1.5": "xgboost-metal-0.1.5",
     "xgboost-depthwise": "xgboost",
@@ -92,7 +131,12 @@ ARMS = {
     "catboost-symmetric": "catboost",
     "sklearn-rf": "sklearn",
 }
+RF_ARMS = ("sklearn-rf", "falcata-metal", "falcata-cpu")
 RF_DATASETS = ("fraud", "covtype", "year")
+
+
+def _on_gpu(arm):
+    return "-metal" in arm
 
 
 def _out(*cmd):
@@ -143,7 +187,7 @@ class _XGBoost:
             "lambda": 1.0,
             "alpha": 0.0,
             "min_child_weight": 1.0,
-            "max_bin": BINS,
+            "max_bin": cfg["bins"],
             "seed": seed,
             "objective": {
                 "binary": "binary:logistic",
@@ -159,7 +203,7 @@ class _XGBoost:
         if arm == "xgboost-lossguide":
             self.params["max_leaves"] = cfg["leaves"]
         if task == "multiclass":
-            self.params["num_class"] = NUM_CLASS
+            self.params["num_class"] = cfg["num_class"]
         if not metal:
             self.params["nthread"] = threads
         self.threads = {} if metal else {"nthread": threads}
@@ -168,7 +212,7 @@ class _XGBoost:
         self.extra = {"build_info": xgboost.build_info()}
 
     def construct(self, x, y):
-        return self.lib.QuantileDMatrix(x, label=y, max_bin=BINS, **self.threads)
+        return self.lib.QuantileDMatrix(x, label=y, max_bin=self.params["max_bin"], **self.threads)
 
     def train(self, data, rounds):
         return self.lib.train(self.params, data, num_boost_round=rounds)
@@ -207,13 +251,13 @@ class _LightGBM:
             "min_sum_hessian_in_leaf": 1.0,
             "lambda_l2": 1.0,
             "lambda_l1": 0.0,
-            "max_bin": BINS,
+            "max_bin": cfg["bins"],
             "num_threads": threads,
             "seed": seed,
             "verbose": -1,
         }
         if task == "multiclass":
-            self.params["num_class"] = NUM_CLASS
+            self.params["num_class"] = cfg["num_class"]
         self.version = lightgbm.__version__
         self.extra = {}
 
@@ -244,6 +288,41 @@ class _LightGBM:
         return _tree_shape(leaves, depths)
 
 
+class _Falcata(_LightGBM):
+    """Falcata keeps LightGBM's Python API and text model format."""
+
+    def __init__(self, arm, task, cfg, seed, threads):
+        import falcata
+
+        self.lib = falcata
+        device, _, quant_mode = arm.removeprefix("falcata-").partition("-")
+        self.params = {
+            "device_type": device,
+            "objective": task,
+            "num_leaves": cfg["leaves"],
+            "max_depth": cfg["depth"],
+            "min_data_in_leaf": 1,
+            "max_bin": cfg["bins"],
+            "num_threads": threads,
+            "seed": seed,
+            "verbose": 0,  # warnings, so that a fallback to the CPU is recorded
+        }
+        if "lr" in cfg:
+            self.params.update(
+                learning_rate=cfg["lr"], min_sum_hessian_in_leaf=1.0, lambda_l2=1.0, lambda_l1=0.0, metric="None"
+            )
+        else:
+            self.params.update(
+                boosting="rf", bagging_fraction=0.632, bagging_freq=1, feature_fraction_bynode=cfg["sqrt_fraction"]
+            )
+        if quant_mode:
+            self.params["quant_mode"] = quant_mode
+        if task == "multiclass":
+            self.params["num_class"] = cfg["num_class"]
+        self.version = falcata.__version__
+        self.extra = {"falcata": falcata.get_version_info()}
+
+
 class _CatBoost:
     def __init__(self, arm, task, cfg, seed, threads):
         import catboost
@@ -255,7 +334,7 @@ class _CatBoost:
             "learning_rate": cfg["lr"],
             "depth": cfg["depth"],
             "l2_leaf_reg": 1.0,
-            "border_count": BINS - 1,  # borders, so 255 bins
+            "border_count": cfg["bins"] - 1,  # borders
             "bootstrap_type": "No",
             "boosting_type": "Plain",
             "grow_policy": "SymmetricTree",
@@ -343,10 +422,16 @@ class _SklearnForest:
         return _tree_shape([t.n_leaves for t in trees], [t.max_depth for t in trees])
 
 
-ADAPTERS = {"xgboost": _XGBoost, "lightgbm": _LightGBM, "catboost": _CatBoost, "sklearn": _SklearnForest}
+ADAPTERS = {
+    "falcata": _Falcata,
+    "xgboost": _XGBoost,
+    "lightgbm": _LightGBM,
+    "catboost": _CatBoost,
+    "sklearn": _SklearnForest,
+}
 
 
-def _quality(task, y, p):
+def _quality(task, y, p, num_class):
     import numpy as np
     from sklearn import metrics
 
@@ -362,7 +447,7 @@ def _quality(task, y, p):
         p = p.astype(np.float64)
         p /= p.sum(axis=1, keepdims=True)
         return {
-            "logloss": metrics.log_loss(y, p, labels=range(NUM_CLASS)),
+            "logloss": metrics.log_loss(y, p, labels=range(num_class)),
             "accuracy": metrics.accuracy_score(y, p.argmax(axis=1)),
         }
     return {"rmse": float(np.sqrt(metrics.mean_squared_error(y, p)))}
@@ -372,36 +457,53 @@ def run_cell(args):
     """Run one cell in this process and print its record as the last line."""
     import numpy as np
 
-    task, cfg = DATASETS[args.dataset], SETTINGS[args.setting]
+    task, cfg = DATASETS[args.dataset], {"bins": BINS, "fits": 1, **SETTINGS[args.setting]}
+    cfg["num_class"] = NUM_CLASS.get(args.dataset)
     rec = {
         "python": f"{platform.python_version()} ({platform.python_compiler()})",
         "packages": {d.metadata["Name"]: d.version for d in metadata.distributions()},
     }
     try:
-        lib = ADAPTERS[args.arm.split("-")[0]](args.arm, task, cfg, args.seed, args.threads)
-        rec.update(version=lib.version, params=lib.params, **lib.extra)
         data_dir = CACHE / args.dataset
         x, y, x_te, y_te = (np.load(data_dir / f"{n}.npy") for n in ("X_train", "y_train", "X_test", "y_test"))
         rec["train_shape"], rec["test_shape"] = x.shape, x_te.shape
+        cfg["sqrt_fraction"] = x.shape[1] ** -0.5
+        lib = ADAPTERS[args.arm.split("-")[0]](args.arm, task, cfg, args.seed, args.threads)
+        rec.update(version=lib.version, params=lib.params, **lib.extra)
 
-        lib.train(lib.construct(x, y), WARMUP_TREES)
-
-        wall, cpu = time.time(), time.process_time()
         t0 = time.perf_counter()
-        data = lib.construct(x, y)
-        t1 = time.perf_counter()
-        model = lib.train(data, cfg["rounds"])
-        t2 = time.perf_counter()
-        # perf_counter stops while the Mac sleeps and time() does not, so a gap means the machine slept
-        rec["slept_s"] = round(time.time() - wall - (t2 - t0), 2)
-        rec["cpu_cores_used"] = round((time.process_time() - cpu) / (t2 - t0), 2)
-        rec.update(construct_s=t1 - t0, train_s=t2 - t1, fit_s=t2 - t0)
+        lib.train(lib.construct(x, y), WARMUP_TREES)
+        rec["warmup_s"] = time.perf_counter() - t0
+
+        fits = []
+        for _ in range(cfg["fits"]):
+            data = model = None  # free the last fit before the next one
+            wall, cpu = time.time(), time.process_time()
+            t0 = time.perf_counter()
+            data = lib.construct(x, y)
+            t1 = time.perf_counter()
+            model = lib.train(data, cfg["rounds"])
+            t2 = time.perf_counter()
+            # perf_counter stops while the Mac sleeps and time() does not, so a gap means the machine slept
+            fits.append(
+                {
+                    "fit_s": t2 - t0,
+                    "construct_s": t1 - t0,
+                    "train_s": t2 - t1,
+                    "slept_s": round(time.time() - wall - (t2 - t0), 2),
+                    "cpu_cores_used": round((time.process_time() - cpu) / (t2 - t0), 2),
+                }
+            )
+        rec.update(sorted(fits, key=lambda f: f["fit_s"])[len(fits) // 2])
+        rec["slept_s"] = max(f["slept_s"] for f in fits)
+        if len(fits) > 1:
+            rec["fits"] = fits
 
         t0 = time.perf_counter()
         pred = np.asarray(lib.predict(model, x_te))
         rec["predict_s"] = time.perf_counter() - t0
         rec["peak_gb"] = _peak_footprint_gb()
-        rec["quality"] = _quality(task, y_te, pred)
+        rec["quality"] = _quality(task, y_te, pred, cfg["num_class"])
         rec["resolved"] = lib.resolved(model)
         rec["shape"] = lib.shape(model)
         if hasattr(lib, "own_metrics"):
@@ -489,24 +591,37 @@ def _key(r):
     return r["dataset"], r["setting"], r["arm"], r["threads"], r["seed"]
 
 
+def _runs(ds, setting, arm):
+    if ds not in CORE:
+        return setting in XM_SETTINGS[ds]
+    if setting == "rf-deep":
+        return arm in RF_ARMS and ds in RF_DATASETS
+    return not setting.startswith("xm-") and arm != "sklearn-rf"
+
+
 def plan(datasets, settings, arms, threads, seeds):
     """Cells in run order: libraries alternate, and every seed starts at a different library."""
     cells = []
     for ds in datasets:
         for seed in seeds:
             for setting in settings:
-                group = []
-                for arm in arms:
-                    if (arm == "sklearn-rf") != (setting == "rf-deep"):
-                        continue
-                    if arm == "sklearn-rf" and ds not in RF_DATASETS:
-                        continue
-                    group += [
-                        (ds, setting, arm, t, seed) for t in ([0] if arm.startswith("xgboost-metal") else threads)
-                    ]
+                group = [
+                    (ds, setting, arm, t, seed)
+                    for arm in arms
+                    if _runs(ds, setting, arm)
+                    for t in ([0] if _on_gpu(arm) else threads)
+                ]
                 shift = (seed - 1) * len(group) // len(SEEDS) if group else 0
                 cells += group[shift:] + group[:shift]
     return cells
+
+
+def _slower_thread_count(done, cell):
+    """Whether seed 1 ran this cell faster with another thread count; only the faster one is published."""
+    ds, setting, arm, threads, _ = cell
+    first = {k[3]: r for k, r in done.items() if k[:3] == (ds, setting, arm) and k[4] == SEEDS[0]}
+    times = {t: r["fit_s"] for t, r in first.items() if r["status"] == "ok"}
+    return threads in times and times[threads] > min(times.values())
 
 
 def _sha_manifest():
@@ -532,6 +647,8 @@ def suite(args):
         first = done.get((ds, setting, arm, threads, SEEDS[0]))
         if seed != SEEDS[0] and first and (first["status"] != "ok" or first["fit_s"] > LONG_RUN_S):
             continue
+        if seed != SEEDS[0] and _slower_thread_count(done, cell):
+            continue
         before = _wait_until_quiet(args.max_background, args.max_wait)
         print(
             f"[{i}/{len(cells)}] {time.strftime('%H:%M:%S')} {ds} {setting} {arm} t={threads} seed={seed}", flush=True
@@ -552,6 +669,9 @@ def suite(args):
                 rec.update(json.loads(tail))
             else:
                 rec.update(status="crash", returncode=p.returncode, error=(p.stderr or p.stdout)[-2000:])
+            warnings = re.findall(r"^\[Falcata\] \[Warning\] (.*)", p.stdout, re.MULTILINE)
+            if warnings:
+                rec["warnings"] = dict(Counter(warnings).most_common(20))
             if p.stderr.strip():
                 rec["stderr"] = p.stderr[-1000:]
         except subprocess.TimeoutExpired:
@@ -587,6 +707,67 @@ def setup(_args):
         cmd = ["uv", "pip", "install", "-q", "--python", str(env / "bin" / "python"), "numpy", SKLEARN_PIN, *packages]
         subprocess.run(cmd, check=True)
         print(f"{name}: ready")
+
+
+def _xm_arrays(name):
+    """One dataset of xgboost-metal's ``benchmarks/paired_metal.py``, made with the same generator and seed."""
+    import numpy as np
+
+    rows, cols, queries = {
+        "xm-dense": (65536, 32, 8192),
+        "xm-missing": (65536, 32, 8192),
+        "xm-large": (262144, 64, 100000),
+        "xm-wide": (65536, 256, 65536),
+        "xm-binary": (100000, 32, 100000),
+        "xm-multi": (100000, 32, 100000),
+    }[name]
+    rng = np.random.default_rng(271828)
+
+    def features(n):
+        if name in ("xm-dense", "xm-missing"):
+            return rng.integers(-128, 128, (n, cols)).astype(np.float32) / 16
+        return rng.standard_normal((n, cols), dtype=np.float32)
+
+    def target(x):
+        if name == "xm-multi":
+            return x[:, :5].argmax(axis=1).astype(np.float32)
+        y = (x[:, 0] - 0.5 * x[:, 1] + x[:, 2] * x[:, 3] * 0.125).astype(np.float32)
+        return (y > 0).astype(np.float32) if name == "xm-binary" else y
+
+    x, x_te = features(rows), features(queries)
+    y, y_te = target(x), target(x_te)
+    if name == "xm-missing":
+        for a in (x, x_te):
+            a[rng.random(a.shape) < 0.15] = np.nan
+    return x, y, x_te, y_te
+
+
+def prepare(_args):
+    """Make the datasets outside the shared store: the images come from OpenML, the others are synthetic."""
+    import numpy as np
+    from sklearn.datasets import fetch_openml
+
+    for name in XM_SETTINGS:
+        out = CACHE / name
+        if (out / "y_test.npy").exists():
+            continue
+        if name.startswith("xm-"):
+            arrays = _xm_arrays(name)
+        else:
+            x, y = fetch_openml(
+                {"mnist": "mnist_784", "fashion-mnist": "Fashion-MNIST"}[name],
+                version=1,
+                as_frame=False,
+                parser="liac-arff",  # the other parser needs pandas
+                return_X_y=True,
+                data_home=ROOT / "cache" / "openml",
+            )
+            x, y = x.astype(np.float32) / np.float32(255), y.astype(np.float32)
+            arrays = x[:60000], y[:60000], x[60000:], y[60000:]
+        out.mkdir(parents=True, exist_ok=True)
+        for part, a in zip(("X_train", "y_train", "X_test", "y_test"), arrays, strict=True):
+            np.save(out / f"{part}.npy", a)
+        print(name, [a.shape for a in arrays], flush=True)
 
 
 def verify(args):
@@ -679,16 +860,22 @@ def main():
         return [int(v) for v in text.split(",")]
 
     sub.add_parser("setup").set_defaults(func=setup)
+    sub.add_parser("prepare").set_defaults(func=prepare)
     for name, func in (("verify", verify), ("suite", suite), ("report", report)):
         p = sub.add_parser(name)
         p.set_defaults(func=func)
-        p.add_argument("--datasets", type=names(DATASETS), default=list(DATASETS))
+        p.add_argument("--datasets", type=names(DATASETS), default=list(CORE if name == "verify" else DATASETS))
         if name == "verify":
             p.add_argument("--catalog", help="the shared store's CATALOG.md")
         if name == "suite":
             p.add_argument("--settings", type=names(SETTINGS), default=list(SETTINGS))
             p.add_argument("--arms", type=names(ARMS), default=list(ARMS))
-            p.add_argument("--threads", type=ints, default=[os.cpu_count(), 6], help="default: all cores, then 6")
+            p.add_argument(
+                "--threads",
+                type=ints,
+                default=[os.cpu_count(), 6],
+                help="default: all cores and 6; after seed 1 only the faster",
+            )
             p.add_argument("--seeds", type=ints, default=list(SEEDS))
             p.add_argument("--timeout", type=float, default=3 * 3600)
             p.add_argument("--min-pause", type=float, default=20)
