@@ -289,7 +289,7 @@ def test_custom_objective_while_rounds_are_queued(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize(
-    "extra, reason",
+    ("extra", "reason"),
     [
         ({"objective": "l1"}, "fits its leaf values again"),
         ({"boosting": "dart"}, "the boosting type"),
