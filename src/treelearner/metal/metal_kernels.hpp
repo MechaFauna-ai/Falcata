@@ -280,7 +280,9 @@ struct MetalRoundParams {
 /*! \brief GPU rounds: gradient sums of a block of rows. */
 struct MetalRoundBlockStats {
   float sum_g;
+  float sum_g_lo;
   float sum_h;
+  float sum_h_lo;
   float sum_abs_g;
   float sum_abs_h;
   float max_abs_g;
@@ -6439,7 +6441,9 @@ struct MetalRoundParams {
 
 struct MetalRoundBlockStats {
   float sum_g;
+  float sum_g_lo;
   float sum_h;
+  float sum_h_lo;
   float sum_abs_g;
   float sum_abs_h;
   float max_abs_g;
@@ -6469,7 +6473,7 @@ constant uint kRoundBlockRows = 4096u;
 
 inline float2 round_pointwise_gradient(float2 score, float label, constant MetalRoundParams& p) {
   if (p.kind == 0u) {
-    return float2((score.x - label) + score.y, 1.0f);
+    return float2(dd_sub({score.x, score.y}, dd_make(label)).hi, 1.0f);
   }
   const bool pos = label > 0.0f;
   const float t = (pos ? p.sigmoid : -p.sigmoid) * score.x;
@@ -6479,35 +6483,61 @@ inline float2 round_pointwise_gradient(float2 score, float label, constant Metal
   return float2((pos ? -a : a) * w, a * b * w);
 }
 
-// Sums of (g, h) pairs over one block, by a threadgroup of 256 threads in 8 simdgroups.
+// Sums of (g, h) pairs over one block, by a threadgroup of 256 threads in 8 simdgroups. The signed sums are
+// double-floats: they cancel, and the root's leaf value and gain come from them.
 struct RoundSums {
-  float4 sums;  // sum_g, sum_h, sum_abs_g, sum_abs_h
+  dd g;
+  dd h;
+  float2 abs_sums;
   float2 maxs;
 };
 
+inline RoundSums round_sums_zero() {
+  return {{0.0f, 0.0f}, {0.0f, 0.0f}, float2(0.0f), float2(0.0f)};
+}
+
 inline void round_add(thread RoundSums& s, float2 gh) {
-  s.sums += float4(gh, abs(gh));
+  s.g = dd_add(s.g, dd_make(gh.x));
+  s.h = dd_add(s.h, dd_make(gh.y));
+  s.abs_sums += abs(gh);
   s.maxs = max(s.maxs, abs(gh));
 }
 
-inline void round_store_block(RoundSums s, uint tid, threadgroup float4* tg_sums, threadgroup float2* tg_maxs,
+inline dd round_simd_sum(dd v) {
+  for (ushort step = 16u; step > 0u; step >>= 1) {
+    v = dd_add(v, {simd_shuffle_xor(v.hi, step), simd_shuffle_xor(v.lo, step)});
+  }
+  return v;
+}
+
+inline void round_store_block(RoundSums s, uint tid, threadgroup RoundSums* tg_sums,
                               device MetalRoundBlockStats* out) {
-  const float4 ss = simd_sum(s.sums);
-  const float2 sm = simd_max(s.maxs);
-  if ((tid & 31u) == 0u) {
-    tg_sums[tid >> 5] = ss;
-    tg_maxs[tid >> 5] = sm;
-  }
+  s.g = round_simd_sum(s.g);
+  s.h = round_simd_sum(s.h);
+  s.abs_sums = simd_sum(s.abs_sums);
+  s.maxs = simd_max(s.maxs);
+  if ((tid & 31u) == 0u) tg_sums[tid >> 5] = s;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    float4 a = tg_sums[0];
-    float2 m = tg_maxs[0];
-    for (uint i = 1u; i < 8u; ++i) {
-      a += tg_sums[i];
-      m = max(m, tg_maxs[i]);
-    }
-    *out = {a.x, a.y, a.z, a.w, m.x, m.y, 0.0f, 0.0f, 0u, 0u};
+  if (tid != 0u) return;
+  RoundSums a = tg_sums[0];
+  for (uint i = 1u; i < 8u; ++i) {
+    a.g = dd_add(a.g, tg_sums[i].g);
+    a.h = dd_add(a.h, tg_sums[i].h);
+    a.abs_sums += tg_sums[i].abs_sums;
+    a.maxs = max(a.maxs, tg_sums[i].maxs);
   }
+  out->sum_g = a.g.hi;
+  out->sum_g_lo = a.g.lo;
+  out->sum_h = a.h.hi;
+  out->sum_h_lo = a.h.lo;
+  out->sum_abs_g = a.abs_sums.x;
+  out->sum_abs_h = a.abs_sums.y;
+  out->max_abs_g = a.maxs.x;
+  out->max_abs_h = a.maxs.y;
+  out->small_sum_g = 0.0f;
+  out->small_sum_h = 0.0f;
+  out->small_cnt_g = 0;
+  out->small_cnt_h = 0;
 }
 
 kernel void round_gradients_pointwise(
@@ -6520,9 +6550,8 @@ kernel void round_gradients_pointwise(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
-  threadgroup float4 tg_sums[8];
-  threadgroup float2 tg_maxs[8];
-  RoundSums s = {float4(0.0f), float2(0.0f)};
+  threadgroup RoundSums tg_sums[8];
+  RoundSums s = round_sums_zero();
   const uint begin = tgid * kRoundBlockRows;
   const uint end = min(begin + kRoundBlockRows, p.num_data);
   for (uint i = begin + tid; i < end; i += 256u) {
@@ -6531,7 +6560,7 @@ kernel void round_gradients_pointwise(
     grad[i] = gh;
     round_add(s, gh);
   }
-  round_store_block(s, tid, tg_sums, tg_maxs, &blocks[tgid]);
+  round_store_block(s, tid, tg_sums, &blocks[tgid]);
 }
 
 kernel void round_gradients_softmax(
@@ -6574,16 +6603,15 @@ kernel void round_gradient_stats(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
-  threadgroup float4 tg_sums[8];
-  threadgroup float2 tg_maxs[8];
-  RoundSums s = {float4(0.0f), float2(0.0f)};
+  threadgroup RoundSums tg_sums[8];
+  RoundSums s = round_sums_zero();
   device const float2* plane = grad + (ulong)p.class_id * p.num_data;
   const uint begin = tgid * kRoundBlockRows;
   const uint end = min(begin + kRoundBlockRows, p.num_data);
   for (uint i = begin + tid; i < end; i += 256u) {
     round_add(s, plane[i]);
   }
-  round_store_block(s, tid, tg_sums, tg_maxs, &blocks[tgid]);
+  round_store_block(s, tid, tg_sums, &blocks[tgid]);
 }
 
 // Scale of one of the two columns, as MetalTreeLearner::PrepareTreeGradients picks it on the host.
@@ -6591,7 +6619,8 @@ inline float round_scale(float sum_abs, float max_abs, uint n, float budget, thr
   dither = 0u;
   if (!(sum_abs > 0.0f) || !isfinite(sum_abs)) return 1.0f;
   const float mean = sum_abs / (float)n;
-  const float scale = min(budget / sum_abs, 65536.0f / mean);
+  // 12 significant bits, as ShortScale() on the host
+  const float scale = as_type<float>(as_type<uint>(min(budget / sum_abs, 65536.0f / mean)) & 0xFFFFF000u);
   dither = (scale * mean < 256.0f || max_abs > 16.0f * mean) ? 1u : 0u;
   return scale;
 }
@@ -6613,8 +6642,8 @@ kernel void round_begin_tree(
   float4 m = float4(0.0f);  // sum_abs_g, sum_abs_h, max_abs_g, max_abs_h
   for (uint b = tid; b < p.num_blocks; b += 256u) {
     MetalRoundBlockStats s = blocks[b];
-    sg = dd_add(sg, dd_make(s.sum_g));
-    sh = dd_add(sh, dd_make(s.sum_h));
+    sg = dd_add(sg, {s.sum_g, s.sum_g_lo});
+    sh = dd_add(sh, {s.sum_h, s.sum_h_lo});
     m.xy += float2(s.sum_abs_g, s.sum_abs_h);
     m.zw = max(m.zw, float2(s.max_abs_g, s.max_abs_h));
   }

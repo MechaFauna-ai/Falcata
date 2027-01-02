@@ -67,6 +67,15 @@ constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
 // The planning kernel holds one level's leaves, at most 1024, in threadgroup memory.
 constexpr int kMaxCompleteDeviceTreeDepth = 11;
 
+// Quantization scales keep 12 significant bits. The GPU rounds sum |gradient| in single precision and the host
+// in double: without the last bits both pick the same scale, and so the same integers.
+inline double ShortScale(double scale) {
+  if (!std::isfinite(scale) || scale <= 0.0) return scale;
+  int exponent = 0;
+  const double mantissa = std::frexp(scale, &exponent);
+  return std::ldexp(std::floor(std::ldexp(mantissa, 12)), exponent - 12);
+}
+
 inline double ElapsedUs(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -2068,7 +2077,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     } else {
       const double mean_abs_g = sum_abs_g / std::max<double>(1.0, static_cast<double>(n_used));
       if (sum_abs_g > 0.0 && mean_abs_g > 0.0) {
-        i32_scale_g = std::min(i32_budget / sum_abs_g, 65536.0 / mean_abs_g);
+        i32_scale_g = ShortScale(std::min(i32_budget / sum_abs_g, 65536.0 / mean_abs_g));
         i32_levels = std::min(i32_levels, i32_scale_g * mean_abs_g);
         if (n_used > 1 && max_abs_g > 16.0 * mean_abs_g) {
           // Guard against 1 or more outliers crushing resolution of ordinary rows.
@@ -2097,7 +2106,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       if (want_i32 && !is_constant_hessian_) {
         const double mean_abs_h = sum_abs_h / std::max<double>(1.0, static_cast<double>(n_used));
         if (sum_abs_h > 0.0 && mean_abs_h > 0.0) {
-          i32_scale_h = std::min(i32_budget / sum_abs_h, 65536.0 / mean_abs_h);
+          i32_scale_h = ShortScale(std::min(i32_budget / sum_abs_h, 65536.0 / mean_abs_h));
           i32_levels = std::min(i32_levels, i32_scale_h * mean_abs_h);
           if (n_used > 1 && max_abs_h > 16.0 * mean_abs_h) {
             const double small_thresh = 0.01 * max_abs_h;
@@ -2438,7 +2447,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
             }
 #endif
             for (; i < end; ++i) {
-              dst_gh[2 * i] = static_cast<int32_t>(std::llrint(static_cast<double>(gradients[i]) * scale_g_));
+              dst_gh[2 * i] = static_cast<int32_t>(std::lrint(gradients[i] * sg_f));
               dst_gh[2 * i + 1] = 1;
             }
           }
@@ -2447,7 +2456,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           for (data_size_t i = 0; i < n_used; ++i) {
             data_size_t row = used_data_indices_[i];
             data_size_t dst_i = gh_by_pos ? i : row;
-            dst_gh[2 * dst_i] = static_cast<int32_t>(std::llrint(static_cast<double>(gradients[row]) * scale_g_));
+            dst_gh[2 * dst_i] = static_cast<int32_t>(std::lrint(gradients[row] * sg_f));
             dst_gh[2 * dst_i + 1] = 1;
           }
         }
@@ -2474,8 +2483,8 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
             }
 #endif
             for (; i < end; ++i) {
-              dst_gh[2 * i] = static_cast<int32_t>(std::llrint(static_cast<double>(gradients[i]) * scale_g_));
-              dst_gh[2 * i + 1] = static_cast<int32_t>(std::llrint(static_cast<double>(hessians[i]) * scale_h_));
+              dst_gh[2 * i] = static_cast<int32_t>(std::lrint(gradients[i] * sg_f));
+              dst_gh[2 * i + 1] = static_cast<int32_t>(std::lrint(hessians[i] * sh_f));
             }
           }
         } else {
@@ -2483,8 +2492,8 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           for (data_size_t i = 0; i < n_used; ++i) {
             data_size_t row = used_data_indices_[i];
             data_size_t dst_i = gh_by_pos ? i : row;
-            dst_gh[2 * dst_i] = static_cast<int32_t>(std::llrint(static_cast<double>(gradients[row]) * scale_g_));
-            dst_gh[2 * dst_i + 1] = static_cast<int32_t>(std::llrint(static_cast<double>(hessians[row]) * scale_h_));
+            dst_gh[2 * dst_i] = static_cast<int32_t>(std::lrint(gradients[row] * sg_f));
+            dst_gh[2 * dst_i + 1] = static_cast<int32_t>(std::lrint(hessians[row] * sh_f));
           }
         }
       }

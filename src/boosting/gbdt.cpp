@@ -22,6 +22,7 @@
 #include <chrono>
 #include <deque>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <limits>
 #include <memory>
@@ -4771,6 +4772,11 @@ bool GBDT::TryTrainManyItersDecoupled(int, bool, int*, bool*) {
 
 #ifdef USE_METAL
 bool GBDT::MetalRoundsUsable(ObjectiveFunction::DeviceGradientSpec* spec) const {
+  // For comparing with, and testing, the path that computes gradients on the host
+  const char* rounds_env = std::getenv("FALCATA_METAL_GPU_ROUNDS");
+  if (rounds_env != nullptr && std::string(rounds_env) == "0") {
+    return false;
+  }
   // The first iteration always runs on the host: it owns the initial scores and the constant trees.
   if (config_->device_type != std::string("metal") || config_->boosting != std::string("gbdt") ||
       config_->data_sample_strategy != std::string("bagging") || train_data_ == nullptr ||
@@ -4806,6 +4812,7 @@ bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& s
     metal_multiclass_trainer_.reset();
     metal_round_trainer_.reset(new MetalRoundTrainer(
         config_.get(), train_data_, is_constant_hessian_, num_tree_per_iteration_, tree_learner_.get()));
+    Log::Debug("Boosting rounds run on the GPU: scores and gradients stay in GPU memory.");
   }
   std::vector<std::unique_ptr<Tree>> trees;
   double mean_abs_gradient = 0.0;
