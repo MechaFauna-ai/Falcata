@@ -3442,6 +3442,7 @@ struct MetalTreeLearner::DeviceTreeLane {
   uint32_t n_used = 0u;
   uint32_t first_level = 0u;
   uint32_t num_levels = 0u;  // end of the levels to encode, for trees that grow by levels
+  bool skip_terminal_scatter = false;  // true when scores are updated by tree walk (col_bins), not leaf row indices
   metal::MetalDevTreeConfig dev_cfg{};
   metal::MetalSplitDispatchParams sp_dev{};
   metal::MetalHistDispatchParams hp_dev{};
@@ -3791,9 +3792,10 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
 
   const uint32_t is_last_lvl_u = (d + 1u == max_d) ? 1u : 0u;
   const bool best_first = lane.dev_cfg.best_first_splits > 0u;
-  // dev_part_scan_and_advance splits no histogram of a level into pieces while the smaller children have fewer than
-  // 32768 rows together, and then gives all work to hist_and_split_pair_i32.
-  const bool always_fused = d > 0u && lane.dev_cfg.fuse_split != 0u && num_data_ < 65536;
+  // dev_part_scan_and_advance splits no histogram of a level into pieces when next_comp_rows <= 32768 (guaranteed for
+  // num_data <= 65536 since sum of smaller children <= N/2) or when fgroups >= 64 (tasks >= 64), giving all work to
+  // hist_and_split_pair_i32.
+  const bool always_fused = d > 0u && lane.dev_cfg.fuse_split != 0u && (num_data_ <= 65536 || fgroups >= 64u);
   // Kernels that run once per level: not at all once a best-first tree has stopped growing
   const auto dispatch_level_kernel = [&]() {
     if (best_first && d > 0u) {
@@ -3995,12 +3997,13 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
     [enc setBuffer:metal_->feat_meta offset:0 atIndex:2];
     [enc setBuffer:metal_->best_leaf_out offset:0 atIndex:3];
     [enc setBytes:&na_u length:sizeof(na_u) atIndex:4];
+    const NSUInteger reduce_tg = (num_active <= 32u) ? 32 : 128;
     if (d == 0u) {
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(reduce_tg, 1, 1)];
     } else {
       [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
                              indirectBufferOffset:ind_base + metal::kIndirectArgmax * sizeof(metal::MetalIndirectEntry)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            threadsPerThreadgroup:MTLSizeMake(reduce_tg, 1, 1)];
     }
       return true;
     }
@@ -4037,7 +4040,8 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       return true;
     }
     case 7: {
-    // 5. Count left/right per tile (2048 rows/TG) + write 1-bit simd_ballot mask
+    // 5. Count left/right per tile (2048 rows/TG) + write 1-bit simd_ballot mask (skipped on terminal add_by_row level)
+    const uint32_t skip_bm_u = (is_last_lvl_u != 0u && lane.skip_terminal_scatter) ? 1u : 0u;
     [enc setComputePipelineState:metal_->pso_dev_part_count];
     [enc setBuffer:col_bins_safe offset:0 atIndex:0];
     [enc setBuffer:metal_->tiled_bins offset:0 atIndex:1];
@@ -4046,6 +4050,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
     [enc setBuffer:metal_->dev_part_tiles offset:0 atIndex:4];
     [enc setBuffer:metal_->dev_part_bitmask offset:0 atIndex:5];
     lane.BindConfig(enc, 6);
+    [enc setBytes:&skip_bm_u length:sizeof(skip_bm_u) atIndex:7];
     [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
                            indirectBufferOffset:ind_base + metal::kIndirectPartTiles * sizeof(metal::MetalIndirectEntry)
                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -4076,6 +4081,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       return true;
     }
     case 9: {
+    if (is_last_lvl_u != 0u && lane.skip_terminal_scatter) return false;
     // 7. Scatter indices + gh/packed_gh into ping-pong dst buffers using 1-bit mask
     [enc setComputePipelineState:metal_->pso_dev_part_scatter];
     [enc setBuffer:metal_->dev_part_bitmask offset:0 atIndex:0];
@@ -8870,9 +8876,14 @@ struct MetalRoundTrainer::Impl {
     round.tree_index_before = sampler->tree_index();
 
     @autoreleasepool {
+      const bool concurrent = (num_class > 1);
+      const MTLDispatchType dispatch_type = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+      const bool add_by_row = has_bag || (main()->has_col_bins_ && num_data >= kMinRowsToAddByRow);
       id<MTLCommandBuffer> cb = [queue commandBuffer];
-      ScopedComputeEncoder enc_guard(metal::NewComputeEncoder(cb, MTLDispatchTypeConcurrent));
-      const auto barrier = [&]() { [enc_guard.enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+      ScopedComputeEncoder enc_guard(metal::NewComputeEncoder(cb, dispatch_type));
+      const auto barrier = [&]() {
+        if (concurrent) [enc_guard.enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      };
       const MTLSize group = MTLSizeMake(256, 1, 1);
       const MTLSize blocks = MTLSizeMake(num_blocks, 1, 1);
 
@@ -8945,7 +8956,7 @@ struct MetalRoundTrainer::Impl {
           [cb commit];
           round.cbs.push_back(cb);
           cb = [queue commandBuffer];
-          enc_guard.enc = metal::NewComputeEncoder(cb, MTLDispatchTypeConcurrent);
+          enc_guard.enc = metal::NewComputeEncoder(cb, dispatch_type);
           cb_work = 0.0;
         }
         cb_work += tree_work * count;
@@ -8984,6 +8995,8 @@ struct MetalRoundTrainer::Impl {
           host_params->cfg = lanes[i].dev_cfg;
           host_params->sp = lanes[i].sp_dev;
           lanes[i].params = io.params;
+          // GPU rounds scored by row walk col_bins and never read terminal leaf indices_a/b.
+          lanes[i].skip_terminal_scatter = add_by_row && complete && lanes[i].dev_cfg.best_first_splits == 0u;
           lane_ptrs.push_back(&lanes[i]);
 
           [enc setComputePipelineState:m.pso_round_begin_tree];
@@ -9011,9 +9024,9 @@ struct MetalRoundTrainer::Impl {
         }
         barrier();
 
-        MetalTreeLearner::EncodeDeviceTrees(enc, lane_ptrs, complete, true);
+        MetalTreeLearner::EncodeDeviceTrees(enc, lane_ptrs, complete, concurrent);
 
-        if (has_bag || (main()->has_col_bins_ && num_data >= kMinRowsToAddByRow)) {
+        if (add_by_row) {
           [enc setComputePipelineState:m.pso_round_build_nodes];
           for (int i = 0; i < count; ++i) {
             const auto& b = *slots[i]->metal_;
@@ -9025,7 +9038,7 @@ struct MetalRoundTrainer::Impl {
             [enc setBuffer:b.round_leaf_out offset:0 atIndex:5];
             [enc setBuffer:b.round_links offset:0 atIndex:6];
             lanes[i].BindConfig(enc, 7);
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
           }
           barrier();
           [enc setComputePipelineState:m.pso_round_add_scores_by_row];
