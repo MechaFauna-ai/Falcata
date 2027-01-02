@@ -251,6 +251,12 @@ struct MetalDevTreeConfig {
   float monotone_penalty;
 };
 
+/*! \brief GPU rounds: the tree parameters as a buffer, because a kernel fills in the gradient scales. */
+struct MetalRoundTreeParams {
+  MetalDevTreeConfig cfg;
+  MetalSplitDispatchParams sp;
+};
+
 struct MetalDevPartTask {
   uint32_t leaf_id;
   uint32_t right_id;

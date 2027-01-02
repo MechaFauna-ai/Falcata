@@ -16,6 +16,10 @@
 
 #include "../serial_tree_learner.h"
 
+#if defined(USE_METAL) && defined(__OBJC__)
+#import <Metal/Metal.h>
+#endif
+
 namespace Falcata {
 
 class ScoreUpdater;
@@ -160,6 +164,7 @@ class MetalTreeLearner : public SerialTreeLearner {
 
  private:
   struct MetalBuffers;
+  struct DeviceTreeLane;
   std::unique_ptr<MetalBuffers> metal_;
   std::unique_ptr<metal::MetalAdvancedModes> adv_;
   std::unique_ptr<metal::MetalLeafOps> leaf_ops_;
@@ -302,10 +307,26 @@ class MetalTreeLearner : public SerialTreeLearner {
                                       std::vector<uint32_t>* cat_act_indices,
                                       std::vector<int>* active_wide_feats);
   std::unique_ptr<Tree> CreateInitializedRootTree();
-  void* EncodeCompleteDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
-                                   const std::vector<uint32_t>& cat_act_indices);
-  void* EncodeSelectiveDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
-                                    const std::vector<uint32_t>& cat_act_indices);
+  void* EncodeDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
+                           const std::vector<uint32_t>& cat_act_indices, bool complete);
+#ifdef __OBJC__
+  // Encoders of a whole tree, one pipeline stage at a time, so that the trees of several classes can
+  // share a concurrent encoder. A stage that has nothing to do returns false.
+  void SetupDeviceTreeLane(const std::vector<uint32_t>& active_gpu_feats,
+                           const std::vector<uint32_t>& cat_act_indices, DeviceTreeLane* lane);
+  void EncodeCompactGather(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
+  void EncodeReducePartials(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                            NSUInteger level_offset, NSInteger indirect_offset);
+  bool EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                uint32_t d, int stage);
+  bool SelectiveNeedsCompactGather(const DeviceTreeLane& lane) const;
+  bool EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane, int stage);
+  bool EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                uint32_t s, int stage);
+  void EncodeSyncTerminal(id<MTLComputeCommandEncoder> enc);
+  static void EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc, const std::vector<DeviceTreeLane*>& lanes,
+                                bool complete, bool concurrent);
+#endif  // __OBJC__
   void WaitAndReleaseDeviceTreeCB(void* retained_cb);
   void CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_cur_depth);
   void RunCompleteDeviceTree(Tree* tree_ptr,
