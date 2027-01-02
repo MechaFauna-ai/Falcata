@@ -8,26 +8,16 @@ min_data_in_leaf and min_sum_hessian_in_leaf divided by the number of machines, 
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
+from .free_ports import find_free_ports
 from .utils import BuildInfo
 
 pytestmark = pytest.mark.skipif(BuildInfo.has_cuda, reason="These tree learners are not supported by CUDA version")
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def _params(tree_learner, rank, ports, **extra):
@@ -96,7 +86,7 @@ def _two_workers(target, *args):
     """What the worker of each rank put in the queue."""
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=target, args=(rank, ports, *args, queue)) for rank in range(2)]
     try:
         for p in procs:

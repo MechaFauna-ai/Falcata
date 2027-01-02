@@ -225,7 +225,7 @@ class CUDAPackedForest {
     return VectorBytes(nodes_float_) + VectorBytes(nodes_double_) + VectorBytes(slots_float_) +
            VectorBytes(slots_double_) + VectorBytes(slot_start_) + VectorBytes(tree_root_) +
            VectorBytes(tree_leaf_begin_) + VectorBytes(leaf_values_) + VectorBytes(node_zero_frac_) +
-           VectorBytes(tree_has_zero_cover_) + VectorBytes(tree_quad_order_) + VectorBytes(tree_expected_) +
+           VectorBytes(tree_quad_order_) + VectorBytes(tree_expected_) +
            VectorBytes(cat_words_) + VectorBytes(cat_range_) + VectorBytes(tree_is_linear_) +
            VectorBytes(linear_begin_) + VectorBytes(linear_const_) + VectorBytes(linear_coeff_) +
            VectorBytes(linear_feature_) + VectorBytes(oblique_begin_) + VectorBytes(oblique_feature_) +
@@ -245,7 +245,6 @@ class CUDAPackedForest {
     int64_t num_leaves_total = 0;
     std::vector<double> leaf_values;
     std::vector<double2> node_zero_frac;
-    std::vector<uint8_t> tree_has_zero_cover;
     std::vector<uint8_t> tree_quad_order;
     std::vector<double> tree_expected;
     std::vector<uint32_t> cat_words;
@@ -280,7 +279,6 @@ class CUDAPackedForest {
       };
       tree_root.push_back(num_leaves > 1 ? static_cast<int32_t>(node_base) : static_cast<int32_t>(~leaf_base));
       tree_leaf_begin.push_back(static_cast<int32_t>(leaf_base));
-      bool tree_zero_cover = false;
       int tree_depth = 0;
       if (num_leaves > 1) {
         const auto& feature = P::SplitFeature(t);
@@ -371,9 +369,6 @@ class CUDAPackedForest {
           const double w = static_cast<double>(ic);
           node_zero_frac.push_back(double2{w > 0.0 ? (static_cast<double>(lc) / w) : 0.0,
                                            w > 0.0 ? (static_cast<double>(rc) / w) : 0.0});
-          if (ic <= 0 || lc <= 0 || rc <= 0) {
-            tree_zero_cover = true;
-          }
         }
         // Exact maximum root-to-leaf edge count for this tree and across all trees.
         std::vector<std::pair<int, int>> stack(1, std::make_pair(0, 1));
@@ -403,7 +398,6 @@ class CUDAPackedForest {
         linear_begin.push_back(static_cast<int64_t>(linear_coeff.size()));
       }
       tree_is_linear.push_back(linear ? 1 : 0);
-      tree_has_zero_cover.push_back(tree_zero_cover ? 1 : 0);
       tree_quad_order.push_back(static_cast<uint8_t>(QuadSHAP::SelectQuadOrder(tree_depth)));
       // TreeSHAP's base value; vector-leaf trees have none (their contributions are refused before any kernel)
       tree_expected.push_back(leaf_dim_ == 1 ? P::ExpectedValue(t) : 0.0);
@@ -429,7 +423,6 @@ class CUDAPackedForest {
     }
     if (!leaf_values.empty()) leaf_values_.InitFromHostVector(leaf_values);
     if (!node_zero_frac.empty()) node_zero_frac_.InitFromHostVector(node_zero_frac);
-    if (!tree_has_zero_cover.empty()) tree_has_zero_cover_.InitFromHostVector(tree_has_zero_cover);
     if (!tree_quad_order.empty()) tree_quad_order_.InitFromHostVector(tree_quad_order);
     if (!tree_expected.empty()) tree_expected_.InitFromHostVector(tree_expected);
     if (has_categorical_) {
@@ -591,7 +584,6 @@ class CUDAPackedForest {
     v.max_depth = max_depth_;
     v.leaf_values = leaf_values_.RawData();
     v.node_zero_frac = node_zero_frac_.RawData();
-    v.tree_has_zero_cover = tree_has_zero_cover_.RawData();
     v.tree_quad_order = tree_quad_order_.RawData();
     v.tree_expected = tree_expected_.RawData();
     v.cat_words = cat_words_.RawData();
@@ -636,7 +628,6 @@ class CUDAPackedForest {
   CUDAVector<int32_t> tree_leaf_begin_;
   CUDAVector<double> leaf_values_;
   CUDAVector<double2> node_zero_frac_;
-  CUDAVector<uint8_t> tree_has_zero_cover_;
   CUDAVector<uint8_t> tree_quad_order_;
   CUDAVector<double> tree_expected_;
   CUDAVector<uint32_t> cat_words_;

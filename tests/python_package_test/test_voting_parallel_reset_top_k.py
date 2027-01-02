@@ -9,24 +9,14 @@ as starting at top_k=1 and resetting to 20 before the first iteration.
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
+from .free_ports import find_free_ports
 from .utils import BuildInfo
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def _worker(rank, ports, initial_top_k, reset_top_k, queue):
@@ -55,7 +45,7 @@ def _worker(rank, ports, initial_top_k, reset_top_k, queue):
 def _train(initial_top_k, reset_top_k=None):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_worker, args=(r, ports, initial_top_k, reset_top_k, queue)) for r in range(2)]
     for p in procs:
         p.start()

@@ -9,24 +9,14 @@ aggregates every voted feature and must match serial training here (constant hes
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
+from .free_ports import find_free_ports
 from .utils import BuildInfo
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def _data():
@@ -69,7 +59,7 @@ def test_voting_aggregates_fresh_histograms():
     expected = flc.train(PARAMS, flc.Dataset(X, label=y, params=PARAMS), 3).predict(X)
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_worker, args=(r, ports, queue)) for r in range(2)]
     for p in procs:
         p.start()

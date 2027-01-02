@@ -4,10 +4,11 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pytest
+from free_ports import find_free_ports  # found through conftest.py
 from sklearn.datasets import make_blobs, make_regression
 from sklearn.metrics import accuracy_score
 
@@ -18,18 +19,6 @@ TESTS_DIR = Path(__file__).absolute().parent
 def executable(pytestconfig) -> str:
     """Returns the path to the falcata executable."""
     return pytestconfig.getoption("execfile")
-
-
-def _find_random_open_port() -> int:
-    """Find a random open port on localhost."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        port = s.getsockname()[1]
-    return port  # noqa: RET504
-
-
-def _generate_n_ports(n: int) -> Generator[int, None, None]:
-    return (_find_random_open_port() for _ in range(n))
 
 
 def _write_dict(d: Dict, file: io.TextIOWrapper) -> None:
@@ -81,7 +70,7 @@ class DistributedMockup:
     def __init__(self, executable: str):
         self.executable = executable
 
-    # A port found free by _find_random_open_port is released before the worker binds it, so another process can
+    # A port found free by find_free_ports is released before the worker binds it, so another process can
     # take it in between. A worker that then fails to bind ("Binding port ... failed") is retried with fresh ports.
     max_port_attempts = 5
 
@@ -118,17 +107,7 @@ class DistributedMockup:
 
     def _set_ports(self) -> None:
         """Randomly assign a port for training to each worker and save all ports to mlist.txt."""
-        ports = set(_generate_n_ports(self.n_workers))
-        i = 0
-        max_tries = 100
-        while i < max_tries and len(ports) < self.n_workers:
-            n_ports_left = self.n_workers - len(ports)
-            candidates = _generate_n_ports(n_ports_left)
-            ports.update(candidates)
-            i += 1
-        if len(ports) < self.n_workers:
-            raise RuntimeError("Unable to find non-colliding ports.")
-        self.listen_ports = list(ports)
+        self.listen_ports = find_free_ports(self.n_workers)
         with open(TESTS_DIR / "mlist.txt", "wt") as f:
             for port in self.listen_ports:
                 f.write(f"127.0.0.1 {port}\n")
@@ -278,14 +257,14 @@ def test_port_taken_before_the_worker_binds_is_retried(executable, monkeypatch):
         thief.listen(1)
         stolen = thief.getsockname()[1]
         handed_out = []
+        find_unpatched = find_free_ports
 
-        def find_port_first_stolen() -> int:
-            port = stolen if not handed_out else _find_random_open_port_unpatched()
-            handed_out.append(port)
-            return port
+        def find_ports_first_stolen(n: int) -> List[int]:
+            ports = find_unpatched(n) if handed_out else [stolen, *find_unpatched(n - 1)]
+            handed_out.extend(ports)
+            return ports
 
-        _find_random_open_port_unpatched = _find_random_open_port
-        monkeypatch.setattr(f"{__name__}._find_random_open_port", find_port_first_stolen)
+        monkeypatch.setattr(f"{__name__}.find_free_ports", find_ports_first_stolen)
         num_machines = 2
         data = create_data(task="binary-classification")
         clf = DistributedMockup(executable)
@@ -294,13 +273,3 @@ def test_port_taken_before_the_worker_binds_is_retried(executable, monkeypatch):
         assert clf.port_attempts == 2
         assert stolen not in clf.listen_ports
         assert accuracy_score(clf.label_, clf.predict(predict_config={}) > 0.5) == 1.0
-
-
-def test_ports_found_on_last_attempt(tmp_path, monkeypatch):
-    attempts = iter([[1], *([[1]] * 99), [2]])
-    monkeypatch.setattr(f"{__name__}._generate_n_ports", lambda count: next(attempts))
-    monkeypatch.setattr(f"{__name__}.TESTS_DIR", tmp_path)
-    mockup = DistributedMockup("unused")
-    mockup.n_workers = 2
-    mockup._set_ports()
-    assert set(mockup.listen_ports) == {1, 2}

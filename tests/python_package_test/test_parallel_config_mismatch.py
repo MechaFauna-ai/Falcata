@@ -11,24 +11,14 @@ VotingParallelTreeLearner::CopyLocalHistogram); now every machine stops with the
 """
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
+from .free_ports import find_free_ports
 from .utils import BuildInfo
-
-
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def _worker(rank, ports, tree_learner, overrides, queue):
@@ -79,7 +69,7 @@ def _worker(rank, ports, tree_learner, overrides, queue):
 def test_parallel_parameter_mismatch_is_an_error(tree_learner, overrides, name):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_worker, args=(r, ports, tree_learner, overrides, queue)) for r in range(2)]
     for p in procs:
         p.start()

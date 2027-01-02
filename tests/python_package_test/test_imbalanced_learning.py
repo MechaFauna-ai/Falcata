@@ -3,12 +3,13 @@
 
 import multiprocessing as mp
 import os
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
+
+from .free_ports import find_free_ports
 
 CUDA_AVAILABLE = os.getenv("TASK", "") == "cuda"
 DEVICES = ["cpu", "cuda"] if CUDA_AVAILABLE else ["cpu"]
@@ -642,16 +643,6 @@ def test_row_mult_clearing_or_masking_invalidates_const_hess_cache(device, next_
     np.testing.assert_allclose(b_test.predict(X), expected, rtol=1e-5, atol=1e-5)
 
 
-def _free_local_ports(n: int):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
-
-
 def _distributed_empty_bag_worker(rank: int, ports, rank1_uses_row_mult: bool, queue):
     rng = np.random.default_rng(300 + rank)
     n = 200
@@ -694,7 +685,7 @@ def test_row_mult_distributed_asymmetric_empty_bag_does_not_hang(rank1_uses_row_
     """Distributed CPU GBDT with row_mult + bagging must synchronize empty-bag skip decisions."""
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_local_ports(2)
+    ports = find_free_ports(2)
     procs = [
         ctx.Process(target=_distributed_empty_bag_worker, args=(r, ports, rank1_uses_row_mult, queue)) for r in range(2)
     ]

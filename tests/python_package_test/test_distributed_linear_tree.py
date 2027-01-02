@@ -2,24 +2,14 @@
 """Regression tests for #1491: distributed training must reject linear_tree=true instead of training on one worker."""
 
 import multiprocessing as mp
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 
+from .free_ports import find_free_ports
 from .utils import BuildInfo
-
-
-def _free_ports(n: int) -> list[int]:
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
 
 
 def _make_data(n: int = 400, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
@@ -141,7 +131,7 @@ def _network_worker(rank: int, ports: list[int], mode: str, queue: mp.Queue):
 def test_linear_tree_two_process_network_rejected(mode: str):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
-    ports = _free_ports(2)
+    ports = find_free_ports(2)
     procs = [ctx.Process(target=_network_worker, args=(r, ports, mode, queue)) for r in range(2)]
     for p in procs:
         p.start()

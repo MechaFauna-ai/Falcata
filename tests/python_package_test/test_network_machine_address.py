@@ -23,15 +23,11 @@ import pytest
 import falcata as flc
 from falcata.basic import FalcataError
 
-
-def _free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from .free_ports import find_free_ports
 
 
 def test_invalid_machine_address_raises():
-    port = _free_port()
+    port = find_free_ports(1)[0]
     X = np.random.default_rng(0).normal(size=(100, 2))
     params = {
         "objective": "regression",
@@ -67,7 +63,7 @@ _NETWORK_CHILD = textwrap.dedent(
 
 
 def _start_top_rank(num_machines):
-    ports = [_free_port() for _ in range(num_machines)]
+    ports = find_free_ports(num_machines)
     machines = ",".join(f"127.0.0.1:{p}" for p in ports)
     proc = subprocess.Popen(
         [sys.executable, "-c", _NETWORK_CHILD, machines, str(ports[-1]), str(num_machines)],
@@ -156,7 +152,7 @@ def test_duplicate_rank_does_not_complete_the_handshake():
     ],
 )
 def test_machine_list_rank_entry_is_validated(rank_entry, message):
-    ports = [_free_port(), _free_port()]
+    ports = find_free_ports(2)
     machines = f"127.0.0.1:{ports[0]},127.0.0.1:{ports[1]},{rank_entry}"
     try:
         with pytest.raises(FalcataError, match=message):

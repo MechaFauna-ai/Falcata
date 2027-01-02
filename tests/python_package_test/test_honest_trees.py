@@ -3,12 +3,13 @@
 
 import multiprocessing as mp
 import os
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
+
+from .free_ports import find_free_ports
 
 _CUDA_AVAILABLE = os.environ.get("TASK", "") == "cuda"
 _skip_if_no_cuda = pytest.mark.skipif(not _CUDA_AVAILABLE, reason="CUDA-only test")
@@ -325,16 +326,6 @@ def test_honest_cuda_regression_l1_renews_from_estimation_partition():
     np.testing.assert_allclose(b_gpu.predict(X), b_cpu.predict(X), rtol=1e-5, atol=1e-5)
 
 
-def _free_ports(n):
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
-    return ports
-
-
 def _honest_parallel_worker(rank, ports, tree_learner, X_local, y_local, X_eval, base_params, queue):
     try:
         params = {
@@ -391,7 +382,7 @@ def test_honest_data_and_voting_parallel_agreement_and_coordinated_fallback(tree
     ]:
         ctx = mp.get_context("spawn")
         queue = ctx.Queue()
-        ports = _free_ports(2)
+        ports = find_free_ports(2)
         procs = [
             ctx.Process(
                 target=_honest_parallel_worker,

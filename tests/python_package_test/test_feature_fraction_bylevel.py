@@ -10,13 +10,14 @@ import json
 import multiprocessing as mp
 import os
 import re
-import socket
 
 import numpy as np
 import pytest
 
 import falcata as flc
 from falcata.basic import _has_metal_predictor
+
+from .free_ports import find_free_ports
 
 CUDA = os.environ.get("TASK", "") == "cuda"
 METAL = _has_metal_predictor()
@@ -706,12 +707,7 @@ def _parallel_worker(rank, ports, tree_learner, queue):
 
 @pytest.mark.parametrize("tree_learner", ["data", "voting"])
 def test_parallel_learners(tree_learner):  # the C API refuses tree_learner=feature for every configuration
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2)]
-    for s in socks:
-        s.bind(("127.0.0.1", 0))
-    ports = [s.getsockname()[1] for s in socks]
-    for s in socks:
-        s.close()
+    ports = find_free_ports(2)
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     procs = [ctx.Process(target=_parallel_worker, args=(r, ports, tree_learner, queue)) for r in range(2)]
