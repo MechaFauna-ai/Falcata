@@ -15,6 +15,7 @@ Commands (only ``cell`` runs inside a library's environment)::
     python3 benchmarks/mac_bench.py prepare                          # make the datasets xgboost-metal reports on
     python3 benchmarks/mac_bench.py suite --datasets fraud,covtype   # resumable; one run at a time
     python3 benchmarks/mac_bench.py report                           # markdown tables
+    python3 benchmarks/mac_bench.py export FILE                      # the raw records (.jsonl.gz), for benchmarks/mac/
 
 Each run is its own process: 10 warm-up trees, then one timed fit from host arrays.
 
@@ -34,6 +35,7 @@ import argparse
 import contextlib
 import ctypes
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -842,6 +844,17 @@ def report(args):
                 )
 
 
+def export(args):
+    """Copy the raw records for the repository, without the home folder and the names of the running programs."""
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.GzipFile(out, "wb", mtime=0) as fh:  # the same records always give the same file
+        for r in load_runs():
+            for c in (r["before"], r["after"]):
+                c["busiest"] = [b[0] for b in c["busiest"]]
+            fh.write((json.dumps(r).replace(str(Path.home()), "~") + "\n").encode())
+
+
 def main():
     """Parse the command line and dispatch."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -861,6 +874,9 @@ def main():
 
     sub.add_parser("setup").set_defaults(func=setup)
     sub.add_parser("prepare").set_defaults(func=prepare)
+    p = sub.add_parser("export")
+    p.set_defaults(func=export)
+    p.add_argument("output")
     for name, func in (("verify", verify), ("suite", suite), ("report", report)):
         p = sub.add_parser(name)
         p.set_defaults(func=func)
