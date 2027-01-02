@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -20,6 +21,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#include <arm_sve.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#define FALCATA_QS_SVE_PROTOTYPE 1
+#endif
 
 #ifndef FALCATA_QS_HAS_X86
 #if defined(__x86_64__) || defined(_M_X64)
@@ -354,6 +362,33 @@ void BuildBlock(const std::vector<const Tree*>& block_trees,
   }
 }
 
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+// Opt in before first prediction. The generic translation unit retains the baseline ISA.
+bool UseSVEThresholds() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("FALCATA_EXPERIMENTAL_QS_SVE");
+    return value && std::strcmp(value, "1") == 0 && (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
+  }();
+  return enabled;
+}
+
+// Thresholds are sorted. Count only the leading matches and never read past this feature's sentinel.
+__attribute__((target("+sve"), noinline))
+int32_t ThresholdEndSVE(const float* thresholds, int32_t begin, int32_t end, float value) {
+  while (begin < end) {
+    const svbool_t active = svwhilelt_b32(begin, end);
+    const svbool_t less = svcmplt_n_f32(active, svld1_f32(active, thresholds + begin), value);
+    const svbool_t prefix = svbrkb_z(active, svnot_z(active, less));
+    const int32_t count = static_cast<int32_t>(svcntp_b32(active, prefix));
+    begin += count;
+    if (count < static_cast<int32_t>(svcntw())) {
+      break;
+    }
+  }
+  return begin;
+}
+#endif
+
 // Evaluate one block on a single float32 row (QuickScorer scalar path).
 // When WritePerTree == false, accumulates directly into *out_ptr in exact tree order.
 // When WritePerTree == true, stores per-tree leaf values into out_ptr[0..blk.num_trees-1].
@@ -361,6 +396,7 @@ template <bool WritePerTree>
 inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
                                    const float* row,
                                    bool use_merged,
+                                   [[maybe_unused]] bool use_sve,
                                    uint64_t* bv,
                                    double* out_ptr) {
   const int W = blk.total_words;
@@ -395,6 +431,16 @@ inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
         }
         continue;
       }
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+      if (use_sve) {
+        const int32_t end = fi + 1 < n_af ? fbeg[fi + 1] : static_cast<int32_t>(blk.thresholds_f32.size());
+        const int32_t stop = ThresholdEndSVE(thrs, fbeg[fi], end, v);
+        for (int32_t idx = fbeg[fi]; idx < stop; ++idx) {
+          bv[wids[idx]] &= masks[idx];
+        }
+        continue;
+      }
+#endif
       int32_t idx = fbeg[fi];
       while (v > thrs[idx]) {
         bv[wids[idx]] &= masks[idx];
@@ -1437,6 +1483,14 @@ void QuickScorerModel::PredictFloat32Features(const float* data,
   }
 
   const bool use_merged = (variant_ == QuickScorerVariant::kRapidScorer);
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+  const bool use_sve = !use_merged && UseSVEThresholds();
+  if (use_sve) {
+    Log::Debug("QuickScorer float32: SVE threshold predicates");
+  }
+#else
+  constexpr bool use_sve = false;
+#endif
   const bool use_avx2 =
       (variant_ != QuickScorerVariant::kQuickScorer) && CpuSupportsAvx2();
   const ObjectiveFunction* obj = (!raw_score && objective_ != nullptr) ? objective_.get() : nullptr;
@@ -1539,7 +1593,7 @@ void QuickScorerModel::PredictFloat32Features(const float* data,
           const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
           for (int lr = 0; lr < tn; ++lr) {
             const float* row = data + (tr + lr) * stride;
-            EvalBlockScalarF32Impl<false>(blk, row, use_merged, bv.data(), &s_sums[lr]);
+            EvalBlockScalarF32Impl<false>(blk, row, use_merged, use_sve, bv.data(), &s_sums[lr]);
           }
         }
         for (int lr = 0; lr < tn; ++lr) {
@@ -1683,7 +1737,7 @@ void QuickScorerModel::PredictFloat32Features(const float* data,
                             static_cast<size_t>(si) * static_cast<size_t>(total_active_trees) +
                             tree_off;
               EvalBlockScalarF32Impl<true>(
-                  blk, data + (r_scalar_start + si) * stride, use_merged, bv.data(), dst);
+                  blk, data + (r_scalar_start + si) * stride, use_merged, use_sve, bv.data(), dst);
             }
           }
         }
