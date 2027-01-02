@@ -152,7 +152,6 @@
     "tests/python_package_test/test_cuda_gbdt_metrics.py": 18,
     "tests/python_package_test/test_cuda_goss.py": 19,
     "tests/python_package_test/test_cuda_gpu_metrics_and_es.py": 10,
-    "tests/python_package_test/test_cuda_gradient_keys.py": 101,
     "tests/python_package_test/test_cuda_iforest_catctr_fp.py": 10,
     "tests/python_package_test/test_cuda_index_parity_canonical.py": 12,
     "tests/python_package_test/test_cuda_isolation_forest.py": 6,
