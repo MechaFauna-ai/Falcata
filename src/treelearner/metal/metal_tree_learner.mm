@@ -478,6 +478,7 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_reduce_best_leaf{"reduce_best_split_per_leaf"};
   LazyMetalPSO pso_reduce_rescore_best_leaf{"reduce_and_rescore_best_split_per_leaf"};
   LazyMetalPSO pso_dev_part_plan{"dev_part_plan_level"};
+  LazyMetalPSO pso_dev_clear_levels{"dev_clear_levels"};
   LazyMetalPSO pso_dev_select_best_first{"dev_select_best_first"};
   LazyMetalPSO pso_dev_finish_best_first{"dev_finish_best_first"};
   LazyMetalPSO pso_dev_part_count{"dev_part_count_level"};
@@ -3620,6 +3621,16 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
 
   const uint32_t is_last_lvl_u = (d + 1u == max_d) ? 1u : 0u;
   const bool best_first = lane.dev_cfg.best_first_splits > 0u;
+  // Kernels that run once per level: not at all once a best-first tree has stopped growing
+  const auto dispatch_level_kernel = [&]() {
+    if (best_first && d > 0u) {
+      [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
+                             indirectBufferOffset:ind_base + metal::kIndirectLevel * sizeof(metal::MetalIndirectEntry)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+  };
   switch (stage) {
     case -1:
       return EncodeSampleNodeFeatures(enc, lane, (d == 0u) ? -1 : static_cast<NSInteger>(
@@ -3829,7 +3840,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       [enc setBuffer:metal_->dev_best_first_leaves offset:0 atIndex:6];
       [enc setBuffer:metal_->dev_best_first_heap offset:0 atIndex:7];
       lane.BindConfig(enc, 8);
-      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      dispatch_level_kernel();
       return true;
     }
     case 6: {
@@ -3846,7 +3857,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
     [enc setBuffer:metal_->dev_indirect_args offset:ind_base atIndex:8];
     [enc setBuffer:metal_->split_cat_bitsets offset:0 atIndex:9];
     lane.BindConfig(enc, 10);
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    dispatch_level_kernel();
       return true;
     }
     case 7: {
@@ -3885,7 +3896,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
     [enc setBytes:&cur_d_u length:sizeof(cur_d_u) atIndex:14];
     [enc setBuffer:metal_->dev_best_first_splits offset:0 atIndex:15];
     [enc setBuffer:metal_->dev_best_first_leaves offset:0 atIndex:16];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    dispatch_level_kernel();
       return true;
     }
     case 9: {
@@ -4259,6 +4270,18 @@ bool MetalTreeLearner::EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc
   }
 }
 
+bool MetalTreeLearner::EncodeClearLevels(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane) {
+  if (lane.dev_cfg.best_first_splits == 0u || lane.first_level > 0u) return false;
+  const uint32_t slots = metal::kIndirectSlotsPerLevel;
+  const NSUInteger levels = static_cast<NSUInteger>(MaxLevels()) + 1u;
+  [enc setComputePipelineState:metal_->pso_dev_clear_levels];
+  [enc setBuffer:metal_->dev_level_state offset:0 atIndex:0];
+  [enc setBuffer:metal_->dev_indirect_args offset:0 atIndex:1];
+  [enc setBytes:&slots length:sizeof(slots) atIndex:2];
+  [enc dispatchThreads:MTLSizeMake(levels, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  return true;
+}
+
 bool MetalTreeLearner::EncodeFinishBestFirst(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane) {
   if (lane.dev_cfg.best_first_splits == 0u) return false;
   const uint32_t is_last_level = (lane.num_levels >= MaxLevels()) ? 1u : 0u;
@@ -4333,6 +4356,7 @@ void MetalTreeLearner::EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc,
   });
   const MetalTreeLearner* first = lanes[0]->learner;
   if (complete) {
+    run([&](MetalTreeLearner* learner, Lane lane) { return learner->EncodeClearLevels(enc, lane); });
     for (uint32_t d = lanes[0]->first_level; d < lanes[0]->num_levels; ++d) {
       for (int stage = -1; stage < 10; ++stage) {
         run([&](MetalTreeLearner* learner, Lane lane) {

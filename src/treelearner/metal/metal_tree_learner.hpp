@@ -354,6 +354,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   bool EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane, int stage);
   bool EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
                                 uint32_t s, int stage);
+  bool EncodeClearLevels(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
   bool EncodeFinishBestFirst(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
   void EncodeSyncTerminal(id<MTLComputeCommandEncoder> enc);
   static void EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc, const std::vector<DeviceTreeLane*>& lanes,

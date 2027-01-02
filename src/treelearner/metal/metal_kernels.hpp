@@ -387,7 +387,7 @@ struct MetalIndirectEntry {
 
 // 8 indirect entries per level = 128 bytes/level:
 // [0]=part_tiles, [1]=hist, [2]=reduce_partials, [3]=sub, [4]=split, [5]=argmax, [6]=cat_split, [7]=fused
-static constexpr uint32_t kIndirectSlotsPerLevel = 8u;
+static constexpr uint32_t kIndirectSlotsPerLevel = 9u;
 static constexpr uint32_t kIndirectPartTiles = 0u;
 static constexpr uint32_t kIndirectHist = 1u;
 static constexpr uint32_t kIndirectReducePartials = 2u;
@@ -396,6 +396,7 @@ static constexpr uint32_t kIndirectSplit = 4u;
 static constexpr uint32_t kIndirectArgmax = 5u;
 static constexpr uint32_t kIndirectCatSplit = 6u;
 static constexpr uint32_t kIndirectFused = 7u;
+static constexpr uint32_t kIndirectLevel = 8u;  // best-first growth: 1 while the tree still grows
 
 inline const char* GetTreeLearnerMetalSource() {
   return R"MSL(
@@ -4152,6 +4153,17 @@ inline float4 bf_pop(Heap heap, thread uint& size) {
 
 constant uint kBestFirstOpenLeaf = 0x80000000u;
 
+// Levels after the last one of a best-first tree are not even planned: they have to be empty from the start.
+kernel void dev_clear_levels(
+    device MetalDevLevelState* lstate [[buffer(0)]],
+    device MetalIndirectEntry* indirect [[buffer(1)]],
+    constant uint& slots_per_level [[buffer(2)]],
+    uint level [[thread_position_in_grid]])
+{
+  if (level > 0u) lstate[level] = {0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u};  // the host writes the first
+  for (uint s = 0u; s < slots_per_level; ++s) indirect[level * slots_per_level + s] = {0u, 1u, 1u, 0u};
+}
+
 kernel void dev_select_best_first(
     device MetalBestLeafOut* best_out [[buffer(0)]],
     device const uint* frontier_ids [[buffer(1)]],
@@ -4441,7 +4453,7 @@ kernel void dev_part_scan_and_advance(
   if (ntasks == 0u) {
     if (tid == 0u && cur_depth + 1u < cfg.max_depth) {
       *next_lstate = {0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u};
-      for (uint s = 0u; s < 8u; ++s) {
+      for (uint s = 0u; s < 9u; ++s) {
         next_indirect[s] = {0u, 1u, 1u, 0u};
       }
     }
@@ -4693,6 +4705,7 @@ kernel void dev_part_scan_and_advance(
   }
   *next_lstate = {next_comp, next_comp, next_eval, B_next, 0u, 0u, 0u, 0u};
   next_indirect[0] = {0u, 1u, 1u, 0u};
+  next_indirect[8] = {(next_eval > 0u) ? 1u : 0u, 1u, 1u, 0u};
   // Histograms that one threadgroup builds alone never need to leave its memory: one kernel does all three steps.
   const bool fused = cfg.fuse_split != 0u && B_next == 1u;
   next_indirect[7] = {fused ? next_comp * fgroups : 0u, 1u, 1u, 0u};
