@@ -520,6 +520,18 @@ class RegressionHuberLoss: public RegressionL2loss {
     }
   }
 
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionHuberLoss)) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kHuber;
+    out->label = label_;
+    out->weights = weights_;
+    out->param = alpha_;
+    return true;
+  }
+
   bool GetPointwiseLoss(PointwiseLoss* out) const override {
     *out = PointwiseLoss();
     out->kind = PointwiseLoss::Kind::kHuber;
@@ -567,6 +579,18 @@ class RegressionFairLoss: public RegressionL2loss {
         hessians[i] = static_cast<score_t>(c_ * c_ / ((std::fabs(x) + c_) * (std::fabs(x) + c_)) * weights_[i]);
       }
     }
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionFairLoss)) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kFair;
+    out->label = label_;
+    out->weights = weights_;
+    out->param = c_;
+    return true;
   }
 
   bool GetPointwiseLoss(PointwiseLoss* out) const override {
@@ -665,6 +689,18 @@ class RegressionPoissonLoss: public RegressionL2loss {
 
   OutputTransform DescribeOutputTransform() const override {
     return OutputTransform{OutputTransformKind::kExp, 1.0};
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionPoissonLoss)) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kPoisson;
+    out->label = label_;
+    out->weights = weights_;
+    out->param = std::exp(max_delta_step_);
+    return true;
   }
 
   bool GetPointwiseLoss(PointwiseLoss* out) const override {
@@ -1184,6 +1220,17 @@ class RegressionGammaLoss : public RegressionPoissonLoss {
     return (max_neg_off + std::log(sum_wye)) - std::log(sum_w);
   }
 
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionGammaLoss)) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kGamma;
+    out->label = label_;
+    out->weights = weights_;
+    return true;
+  }
+
   bool GetPointwiseLoss(PointwiseLoss* out) const override {
     *out = PointwiseLoss();
     out->kind = PointwiseLoss::Kind::kGamma;
@@ -1286,6 +1333,18 @@ class RegressionTweedieLoss: public RegressionPoissonLoss {
       return 0.0;
     }
     return (max_a + std::log(sum_num)) - (max_b + std::log(sum_den));
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionTweedieLoss)) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kTweedie;
+    out->label = label_;
+    out->weights = weights_;
+    out->param = rho_;
+    return true;
   }
 
   bool GetPointwiseLoss(PointwiseLoss* out) const override {

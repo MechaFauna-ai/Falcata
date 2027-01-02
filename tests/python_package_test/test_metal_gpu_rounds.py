@@ -89,6 +89,50 @@ def test_rounds_match_host_gradients(
         np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"objective": "huber", "alpha": 0.7},
+        {"objective": "fair", "fair_c": 1.5},
+        {"objective": "poisson"},
+        {"objective": "gamma"},
+        {"objective": "tweedie", "tweedie_variance_power": 1.3},
+        {"objective": "cross_entropy"},
+        {"objective": "multiclassova", "num_class": 4, "sigmoid": 0.8},
+        {"objective": "multiclassova", "num_class": 4, "is_unbalance": True},
+    ],
+    ids=lambda e: "-".join(str(v) for v in e.values()),
+)
+def test_other_objectives_match_host_gradients(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture, extra: Dict[str, Any], weighted: bool
+) -> None:
+    objective = extra["objective"]
+    X, signal = _data("regression")
+    if objective in ("poisson", "tweedie"):
+        y = np.random.default_rng(2).poisson(np.exp(0.3 * signal)).astype(np.float64)
+    elif objective == "gamma":
+        y = np.exp(0.3 * signal)
+    elif objective == "cross_entropy":
+        y = 1.0 / (1.0 + np.exp(-signal))
+    elif objective == "multiclassova":
+        X, y = _data("multiclass")
+    else:
+        y = signal
+    w = np.random.default_rng(1).uniform(0.2, 3.0, len(y)) if weighted else None
+    if weighted:
+        w[::50] = 0.0
+    params = {**_params("regression"), "metric": objective, "verbosity": 2, **extra}
+    losses = []
+    for train in (flc.train, lambda *a, **k: _without_rounds(monkeypatch, *a, **k)):
+        booster = train(params, flc.Dataset(X, y, weight=w), num_boost_round=ROUNDS, keep_training_booster=True)
+        assert booster.num_trees() == ROUNDS * extra.get("num_class", 1)
+        losses.append(booster.eval_train()[0][2])
+    captured = capfd.readouterr()
+    assert (captured.out + captured.err).count("Boosting rounds run on the GPU") == 1
+    np.testing.assert_allclose(losses[0], losses[1], rtol=2e-3)
+
+
 @pytest.mark.parametrize("objective", OBJECTIVES)
 def test_training_scores_match_the_model(objective: str) -> None:
     """The scores that stay on the GPU are what the trees predict, whenever they are read."""

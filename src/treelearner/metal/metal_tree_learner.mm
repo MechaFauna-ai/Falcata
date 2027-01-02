@@ -8638,6 +8638,7 @@ struct MetalRoundTrainer::Impl {
     base.negative_weight = static_cast<float>(spec.negative_weight);
     base.positive_weight = static_cast<float>(spec.positive_weight);
     base.factor = static_cast<float>(spec.factor);
+    base.param = static_cast<float>(spec.param);
     DoubleToDD(shrinkage, &base.rate_hi, &base.rate_lo);
     base.sum_budget = static_cast<float>(
         std::max(1.0, static_cast<double>((1ULL << 31) - 16777216ULL) - static_cast<double>(num_data)));
@@ -8676,9 +8677,17 @@ struct MetalRoundTrainer::Impl {
             [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
           }
         } else {
-          [enc setBuffer:round.io[0].blocks offset:0 atIndex:4];
-          [enc setBytes:&base length:sizeof(base) atIndex:5];
-          [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+          for (int k = 0; k < num_class; ++k) {
+            metal::MetalRoundParams p = base;
+            p.class_id = static_cast<uint32_t>(k);
+            if (!spec.class_weights.empty()) {
+              p.negative_weight = static_cast<float>(spec.class_weights[k].first);
+              p.positive_weight = static_cast<float>(spec.class_weights[k].second);
+            }
+            [enc setBuffer:round.io[k].blocks offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+          }
         }
         barrier();
       }

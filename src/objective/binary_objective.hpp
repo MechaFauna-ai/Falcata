@@ -327,8 +327,12 @@ class BinaryLogloss: public ObjectiveFunction {
   }
 
   bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    return is_pos_.target<DefaultLabelPredicate>() != nullptr && GetLogisticSpec(out);
+  }
+
+  /*! \brief GetDeviceGradientSpec for any rule of which rows are positive */
+  bool GetLogisticSpec(DeviceGradientSpec* out) const {
     if (typeid(*this) != typeid(BinaryLogloss) || !need_train_ ||
-        is_pos_.target<DefaultLabelPredicate>() == nullptr ||
         focal_gamma_ > 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0) {
       return false;
     }

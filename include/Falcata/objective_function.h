@@ -13,6 +13,7 @@
 #include <Falcata/utils/log.h>
 
 #include <string>
+#include <utility>
 #include <functional>
 #include <vector>
 
@@ -70,7 +71,9 @@ class ObjectiveFunction {
 
   /*! \brief A pointwise (or softmax) gradient formula that a device backend can evaluate without the host */
   struct DeviceGradientSpec {
-    enum class Kind { kL2, kLogistic, kSoftmax };
+    enum class Kind {
+      kL2, kLogistic, kSoftmax, kOneVsAll, kHuber, kFair, kPoisson, kGamma, kTweedie, kCrossEntropy
+    };
     Kind kind = Kind::kL2;
     const label_t* label = nullptr;
     /*! \brief Row weights, or nullptr */
@@ -81,6 +84,10 @@ class ObjectiveFunction {
     double positive_weight = 1.0;
     /*! \brief kSoftmax: the hessian factor */
     double factor = 1.0;
+    /*! \brief kHuber: delta; kFair: c; kPoisson: exp(poisson_max_delta_step); kTweedie: the variance power */
+    double param = 0.0;
+    /*! \brief kOneVsAll: the negative and the positive weight of every class */
+    std::vector<std::pair<double, double>> class_weights;
   };
   /*!
   * \brief Describe GetGradients for a device backend

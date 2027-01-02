@@ -292,7 +292,7 @@ struct MetalRoundParams {
   float rate_hi;
   float rate_lo;
   float sum_budget;       // bound of sum |q| that keeps int32 histograms from overflowing
-  float pad0;
+  float param;            // ObjectiveFunction::DeviceGradientSpec::param
 };
 
 /*! \brief GPU rounds: gradient sums of a block of rows. */
@@ -7126,7 +7126,7 @@ struct MetalRoundParams {
   float rate_hi;
   float rate_lo;
   float sum_budget;
-  float pad0;
+  float param;
 };
 
 struct MetalRoundBlockStats {
@@ -7165,7 +7165,39 @@ inline float2 round_pointwise_gradient(float2 score, float label, constant Metal
   if (p.kind == 0u) {
     return float2(dd_sub({score.x, score.y}, dd_make(label)).hi, 1.0f);
   }
-  const bool pos = label > 0.0f;
+  // Kinds as in ObjectiveFunction::DeviceGradientSpec, formulas as in the objectives' GetGradients
+  const float c = p.param;
+  switch (p.kind) {
+    case 4u: {  // Huber
+      const float d = dd_sub({score.x, score.y}, dd_make(label)).hi;
+      return float2(clamp(d, -c, c), 1.0f);
+    }
+    case 5u: {  // Fair
+      const float d = dd_sub({score.x, score.y}, dd_make(label)).hi;
+      const float r = c / (abs(d) + c);
+      return float2(d * r, r * r);
+    }
+    case 6u: {  // Poisson
+      const float e = exp(score.x);
+      return float2(e - label, e * c);
+    }
+    case 7u: {  // Gamma
+      const float e = label * exp(-score.x);
+      return float2(1.0f - e, e);
+    }
+    case 8u: {  // Tweedie
+      const float e2 = exp((2.0f - c) * score.x);
+      const float e1 = (label != 0.0f) ? label * exp((1.0f - c) * score.x) : 0.0f;
+      return float2(e2 - e1, (2.0f - c) * e2 - (1.0f - c) * e1);
+    }
+    case 9u: {  // cross-entropy: z = 1 / (1 + exp(-score)), 1 - z without cancellation
+      const float z = 1.0f / (1.0f + exp(-score.x));
+      const float q = 1.0f / (1.0f + exp(score.x));
+      return float2(z * (1.0f - label) - q * label, z * q);
+    }
+    default: break;
+  }
+  const bool pos = (p.kind == 3u) ? (int)label == (int)p.class_id : label > 0.0f;
   const float t = (pos ? p.sigmoid : -p.sigmoid) * score.x;
   const float a = p.sigmoid / (1.0f + exp(t));   // |response|
   const float b = p.sigmoid / (1.0f + exp(-t));  // sigmoid - |response|, without cancellation
@@ -7244,10 +7276,11 @@ kernel void round_gradients_pointwise(
   RoundSums s = round_sums_zero();
   const uint begin = tgid * kRoundBlockRows;
   const uint end = min(begin + kRoundBlockRows, p.num_data);
+  const ulong plane = (ulong)p.class_id * p.num_data;
   for (uint i = begin + tid; i < end; i += 256u) {
-    float2 gh = round_pointwise_gradient(score[i], label[i], p);
-    if (p.has_weight != 0u) gh *= weight[i];
-    grad[i] = gh;
+    float2 gh = round_pointwise_gradient(score[plane + i], label[i], p);
+    if (p.has_weight != 0u) gh = (weight[i] == 0.0f) ? float2(0.0f) : gh * weight[i];
+    grad[plane + i] = gh;
     round_add(s, gh);
   }
   round_store_block(s, tid, tg_sums, &blocks[tgid]);
