@@ -103,6 +103,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   once instead of once per bin, on all devices (#1557). With uneven weights this avoids the smallest leaves: in a test with
   Poisson(1) weights and `min_data_in_leaf=20`, the smallest leaf had 9 rows instead of 1. It is still an estimate, so leaves
   can have fewer rows than `min_data_in_leaf`.
+- Fixed: with sample weights and quantized training, the two CUDA split finders rounded an estimate that ends in exactly one
+  half differently, so `cuda_plan` could change whether `min_data_in_leaf` allowed a split, and so could scaling all
+  weights. Both now round from the integer Hessians.
 - Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on
   the data, and with 65,536 leaves or more it stopped with "invalid argument".
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`

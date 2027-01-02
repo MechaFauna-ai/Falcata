@@ -162,6 +162,15 @@ __device__ __forceinline__ void WarpFindBest(
   // (lambda_l2 + ridge, parent_gain + min_gain_to_split) was computed in double before casting to GAIN_T
   const GAIN_T sum_hessians = static_cast<GAIN_T>(static_cast<uint32_t>(sum_gradients_hessians)) * hess_scale;
   const GAIN_T cnt_factor = static_cast<GAIN_T>(num_data) / sum_hessians;
+  // prep counts a side's rows in the unit the block kernel uses (CUDABestSplitFinder::SetTaskCountUnits). cnt_factor
+  // stays scaled for the fp32 screens of the fp64 kernels, which hold for either unit at any leaf size: with
+  // X = p_int * num_data / sum_int, prep's x is within 4 * 2^-53 * X of X in both units, and a screen's x within
+  // 4 * 2^-24 * X here (7 * 2^-24 * X in WarpFindWidePruneCoalesced), far inside their margins of 2^-20 (2^-19) to
+  // accept and 1e-5 to reject
+  const bool in_quanta = task->count_in_quanta;
+  // in quanta, divide in fp64 and round once, as the block kernel does: a total above 2^24 is not exact in fp32
+  const GAIN_T prep_cnt_factor = !in_quanta ? cnt_factor :
+    static_cast<GAIN_T>(num_data / static_cast<double>(static_cast<uint32_t>(sum_gradients_hessians)));
 
   const uint32_t fnb = task->num_bin - task->mfb_offset;
   const uint32_t na = static_cast<uint32_t>(task->na_as_missing);
@@ -278,8 +287,9 @@ __device__ __forceinline__ void WarpFindBest(
     const int64_t packed = WarpUnpackPacked<B16, ACC_T>(static_cast<ACC_T>(accu));
     const int64_t other = sum_gradients_hessians - packed;
     const GAIN_T p_g = static_cast<GAIN_T>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * grad_scale;
-    const GAIN_T p_h = static_cast<GAIN_T>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hess_scale;
-    const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * cnt_factor));
+    const GAIN_T p_h_int = static_cast<GAIN_T>(static_cast<int32_t>(packed & 0x00000000ffffffff));
+    const GAIN_T p_h = p_h_int * hess_scale;
+    const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt((in_quanta ? p_h_int : p_h) * prep_cnt_factor));
     const GAIN_T o_g = static_cast<GAIN_T>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * grad_scale;
     const GAIN_T o_h = static_cast<GAIN_T>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hess_scale;
     const data_size_t o_c = num_data - p_c;
@@ -948,7 +958,7 @@ struct WarpCoalesceMeta {
   uint8_t reverse;
   uint8_t shift;
   uint8_t active;
-  uint8_t pad;
+  uint8_t count_in_quanta;  // the task's: the unit of cnt_factor and of the hessians the counts are rounded from
 };
 
 struct WarpCoalesceSmem {
@@ -1197,8 +1207,8 @@ __device__ __forceinline__ void WarpCoalesceEvalAndWrite(
   }
   // Coalesced FP64 cnt_factor: 1 single warp-divide in Warp 0 lanes 0..3.
   if (threadIdx.x < 4u && sm.cnt[threadIdx.x] > 0) {
-    const double sum_h = static_cast<double>(
-        static_cast<uint32_t>(sm.meta[threadIdx.x].sum_gradients_hessians)) * hscale_d;
+    const double sum_h = static_cast<double>(static_cast<uint32_t>(sm.meta[threadIdx.x].sum_gradients_hessians)) *
+                         (sm.meta[threadIdx.x].count_in_quanta != 0u ? 1.0 : hscale_d);
     sm.meta[threadIdx.x].cnt_factor = static_cast<double>(sm.meta[threadIdx.x].num_data) / sum_h;
   }
   const bool warp0_only = total_blk <= 32;
@@ -1224,8 +1234,10 @@ __device__ __forceinline__ void WarpCoalesceEvalAndWrite(
       const int64_t packed = sm.val[ow][li];
       const int64_t other = m.sum_gradients_hessians - packed;
       const double p_g = static_cast<double>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * gscale_d;
-      const double p_h = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hscale_d;
-      const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * m.cnt_factor));
+      const double p_h_int = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff));
+      const double p_h = p_h_int * hscale_d;
+      const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(
+          (m.count_in_quanta != 0u ? p_h_int : p_h) * m.cnt_factor));
       const double o_g = static_cast<double>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * gscale_d;
       const double o_h = static_cast<double>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hscale_d;
       const data_size_t o_c = m.num_data - p_c;
@@ -1327,8 +1339,10 @@ __device__ __forceinline__ void WarpCoalesceEvalAndWrite(
       const int64_t packed = sm.val[ow][sm.red_li[0][ow]];
       const int64_t other = m.sum_gradients_hessians - packed;
       const double p_g = static_cast<double>(static_cast<int32_t>((packed & 0xffffffff00000000) >> 32)) * gscale_d;
-      const double p_h = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff)) * hscale_d;
-      const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(p_h * m.cnt_factor));
+      const double p_h_int = static_cast<double>(static_cast<int32_t>(packed & 0x00000000ffffffff));
+      const double p_h = p_h_int * hscale_d;
+      const data_size_t p_c = static_cast<data_size_t>(CUDARoundInt(
+          (m.count_in_quanta != 0u ? p_h_int : p_h) * m.cnt_factor));
       const double o_g = static_cast<double>(static_cast<int32_t>((other & 0xffffffff00000000) >> 32)) * gscale_d;
       const double o_h = static_cast<double>(static_cast<int32_t>(other & 0x00000000ffffffff)) * hscale_d;
       const data_size_t o_c = m.num_data - p_c;
@@ -1475,6 +1489,7 @@ __global__ void __launch_bounds__(128, 6) FindBestSplitsDiscretizedForLevelWarpC
               sm.meta[w].reverse = task->reverse ? 1u : 0u;
               sm.meta[w].shift = (!task->reverse && task->na_as_missing && task->mfb_offset == 1) ? 1u : 0u;
               sm.meta[w].active = 1u;
+              sm.meta[w].count_in_quanta = task->count_in_quanta ? 1u : 0u;
             }
             if (leaf_num_bits <= 16) {
               if (mid_ppl_slots_c == 2u) {
@@ -1746,6 +1761,7 @@ __global__ void __launch_bounds__(128) FindBestSplitsDiscretizedForLevelWarpKern
                         sm.meta[w].reverse = task->reverse ? 1u : 0u;
                         sm.meta[w].shift = (!task->reverse && task->na_as_missing && task->mfb_offset == 1) ? 1u : 0u;
                         sm.meta[w].active = 1u;
+                        sm.meta[w].count_in_quanta = task->count_in_quanta ? 1u : 0u;
                       }
                       if (leaf_num_bits <= 16) {
                         if (mid_ppl_slots_c == 2u) {
