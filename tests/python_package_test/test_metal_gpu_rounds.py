@@ -597,3 +597,86 @@ def test_members_that_sample_nodes_do_not_share_cut_columns() -> None:
         return result["boosters"][-1].predict(X)
 
     np.testing.assert_allclose(last_member([{}, by_node]), last_member([by_node]), atol=1e-6)
+
+
+def test_empty_nan_bin_half_row_tie_metal_cpu_parity() -> None:
+    """Weighted NaN-enabled feature whose child has no NaNs must evaluate both directions at half-row ties."""
+    X = np.array(
+        [[0.0, np.nan]] * 20 + [[1.0, 0.0]] * 2 + [[1.0, 1.0]] * 6 + [[1.0, 2.0]] * 2,
+        dtype=np.float64,
+    )
+    y = np.array([-50.0] * 20 + [10.0] * 2 + [30.0] * 6 + [30.0] * 2, dtype=np.float64)
+    w = np.array([1.0] * 20 + [16.0, 16.0] + [92.0 / 6.0] * 6 + [2.0, 2.0], dtype=np.float64)
+    common = {
+        "objective": "regression",
+        "quant_mode": "none",
+        "max_depth": 2,
+        "num_leaves": 3,
+        "min_data_in_leaf": 3,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0.0,
+        "lambda_l2": 0.0,
+        "learning_rate": 1.0,
+        "boost_from_average": False,
+        "verbose": -1,
+    }
+    preds = {}
+    for dev in ("cpu", "metal"):
+        ds = flc.Dataset(X, label=y, weight=w, params={"min_data_in_bin": 1, "device_type": dev, "verbose": -1})
+        bst = flc.train({**common, "device_type": dev}, ds, num_boost_round=1)
+        assert bst.dump_model()["tree_info"][0]["num_leaves"] == 3, f"{dev} missed forward half-row tie split"
+        preds[dev] = bst.predict(X)
+    np.testing.assert_allclose(preds["metal"], preds["cpu"], rtol=1e-5, atol=1e-5)
+
+
+def test_deep_bagged_parallel_round_build_nodes_parity(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture
+) -> None:
+    """Deep bagged trees (>256 splits) exercise GPU rounds, parallel round_build_nodes, and terminal scatter skip."""
+    X, y = _data("regression", n=12000, m=16, seed=42)
+    params = _params(
+        "regression",
+        max_depth=9,
+        num_leaves=512,
+        min_data_in_leaf=1,
+        bagging_fraction=0.7,
+        bagging_freq=1,
+        verbosity=2,
+    )
+    gpu = flc.train(params, flc.Dataset(X, y), num_boost_round=6)
+    captured = capfd.readouterr()
+    assert "Boosting rounds run on the GPU" in captured.out + captured.err
+    host = _without_rounds(monkeypatch, params, flc.Dataset(X, y), num_boost_round=6)
+    leaves = [t["num_leaves"] for t in gpu.dump_model()["tree_info"]]
+    # Post-initial trees feeding subsequent rounds must exceed 256 splits (>257 leaves).
+    assert max(leaves[1:-1]) > 257
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_empty_bins_zero_missing_and_unit_hess_collapse_parity() -> None:
+    """Empty bins next to default_bin (missing_mode=0) and empty NaN bin with unit Hessians match CPU."""
+    rng = np.random.default_rng(1641)
+    n = 4000
+    # Discrete columns with empty bins in child leaves: f0/f1 exercise mode=0 (zero_as_missing=True) around
+    # default_bin, while f2 exercises mode=1 (NaN missing) whose right-branch leaves contain no NaNs.
+    X = np.zeros((n, 4), dtype=np.float64)
+    X[:, 0] = rng.choice([-5.0, -2.0, 0.0, 3.0, 7.0], size=n, p=[0.05, 0.05, 0.80, 0.05, 0.05])
+    X[:, 1] = rng.choice([-4.0, -1.0, 0.0, 2.0, 6.0], size=n, p=[0.08, 0.07, 0.70, 0.08, 0.07])
+    X[:, 2] = np.where(X[:, 0] < 0.0, np.nan, rng.choice([0.0, 1.0, 5.0, 9.0], size=n))
+    X[:, 3] = rng.choice([-3.0, -1.0, 1.0, 4.0], size=n)
+    y = 3.1 * X[:, 0] - 1.7 * X[:, 1] + np.nan_to_num(X[:, 2]) * 0.53 + 0.19 * X[:, 3] + 0.1 * rng.standard_normal(n)
+    for zero_as_missing in (True, False):
+        common = {
+            "objective": "regression",
+            "zero_as_missing": zero_as_missing,
+            "max_depth": 5,
+            "num_leaves": 32,
+            "min_data_in_leaf": 20,
+            "min_sum_hessian_in_leaf": 1.0,
+            "learning_rate": 0.1,
+            "lambda_l2": 1.0,
+            "verbosity": -1,
+        }
+        metal = flc.train({**common, "device_type": "metal"}, flc.Dataset(X, y, params=common), num_boost_round=8)
+        cpu = flc.train({**common, "device_type": "cpu"}, flc.Dataset(X, y, params=common), num_boost_round=8)
+        np.testing.assert_allclose(metal.predict(X), cpu.predict(X), rtol=1e-5, atol=1e-5)
