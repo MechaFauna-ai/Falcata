@@ -250,6 +250,8 @@ struct MetalDevTreeConfig {
   uint32_t tree_ctr_hi;
   float monotone_penalty;
   uint32_t fuse_split;  // 1: hist_and_split_pair_i32 may replace histogram, subtraction and split search
+  uint32_t sample_features;  // as MetalSplitDispatchParams::sample_features, for leaf-wise trees
+  uint32_t sample_seed;
 };
 
 /*! \brief GPU rounds: the tree parameters as a buffer, because a kernel fills in the gradient scales. */
@@ -578,6 +580,8 @@ struct MetalDevTreeConfig {
   uint tree_ctr_hi;
   float monotone_penalty;
   uint fuse_split;
+  uint sample_features;
+  uint sample_seed;
 };
 
 struct MetalDevPartTask {
@@ -2386,10 +2390,10 @@ inline uint node_mask_words(uint num_active) {
   return (num_active + 31u) >> 5;
 }
 
-inline bool node_has_feature(device const atomic_uint* node_masks, constant MetalSplitDispatchParams& p,
+inline bool node_has_feature(device const atomic_uint* node_masks, uint sample_features, uint num_active,
                              uint eval_idx, uint act_idx) {
-  if (p.sample_features == 0u) return true;
-  const uint word = atomic_load_explicit(&node_masks[eval_idx * node_mask_words(p.num_active) + (act_idx >> 5)],
+  if (sample_features == 0u) return true;
+  const uint word = atomic_load_explicit(&node_masks[eval_idx * node_mask_words(num_active) + (act_idx >> 5)],
                                          memory_order_relaxed);
   return ((word >> (act_idx & 31u)) & 1u) != 0u;
 }
@@ -2400,9 +2404,29 @@ inline uint hash_mix(uint x) {
   return x ^ (x >> 16);
 }
 
-// Draws sample_features of the active features without replacement (Floyd's algorithm) from a hash of the seed, the
-// tree and the node, so that neither the order nor the batches in which nodes are grown matter. One threadgroup per
-// leaf; a single thread draws, since every draw depends on the ones before.
+// Draws k of the n active features without replacement (Floyd's algorithm) from a hash of the seed, the tree and the
+// node, so that neither the order nor the batches in which nodes are grown matter. Every draw depends on the ones
+// before, so this is for one thread.
+inline void draw_node_features(device atomic_uint* node_masks, uint eval_idx, uint n, uint k,
+                               uint seed, uint tree, uint node) {
+  const uint words = node_mask_words(n);
+  device atomic_uint* mask = node_masks + eval_idx * words;
+  // More than half: draw the features to leave out.
+  const bool invert = k > n / 2u;
+  const uint draws = invert ? n - k : k;
+  for (uint w = 0u; w < words; ++w) {
+    atomic_store_explicit(&mask[w], invert ? ~0u : 0u, memory_order_relaxed);
+  }
+  const uint state = hash_mix(hash_mix(hash_mix(seed + 0x9E3779B9u) ^ tree) ^ node);
+  for (uint j = n - draws; j < n; ++j) {
+    uint pick = mulhi(hash_mix(state + (j + 1u) * 0x9E3779B9u), j + 1u);
+    const uint word = atomic_load_explicit(&mask[pick >> 5], memory_order_relaxed);
+    if ((((invert ? ~word : word) >> (pick & 31u)) & 1u) != 0u) pick = j;
+    atomic_fetch_xor_explicit(&mask[pick >> 5], 1u << (pick & 31u), memory_order_relaxed);
+  }
+}
+
+// One threadgroup per leaf of the level (or the root)
 kernel void sample_node_features(
     device const MetalSplitLeafDesc* leaves [[buffer(0)]],
     device atomic_uint* node_masks [[buffer(1)]],
@@ -2412,22 +2436,7 @@ kernel void sample_node_features(
     uint tid [[thread_position_in_threadgroup]])
 {
   if (tid != 0u) return;
-  const uint n = p.num_active;
-  const uint words = node_mask_words(n);
-  device atomic_uint* mask = node_masks + tgid * words;
-  // More than half: draw the features to leave out.
-  const bool invert = p.sample_features > n / 2u;
-  const uint draws = invert ? n - p.sample_features : p.sample_features;
-  for (uint w = 0u; w < words; ++w) {
-    atomic_store_explicit(&mask[w], invert ? ~0u : 0u, memory_order_relaxed);
-  }
-  const uint state = hash_mix(hash_mix(hash_mix(seed + 0x9E3779B9u) ^ p.tree_ctr_lo) ^ leaves[tgid].pad0);
-  for (uint j = n - draws; j < n; ++j) {
-    uint pick = mulhi(hash_mix(state + (j + 1u) * 0x9E3779B9u), j + 1u);
-    const uint word = atomic_load_explicit(&mask[pick >> 5], memory_order_relaxed);
-    if ((((invert ? ~word : word) >> (pick & 31u)) & 1u) != 0u) pick = j;
-    atomic_fetch_xor_explicit(&mask[pick >> 5], 1u << (pick & 31u), memory_order_relaxed);
-  }
+  draw_node_features(node_masks, tgid, p.num_active, p.sample_features, seed, p.tree_ctr_lo, leaves[tgid].pad0);
 }
 
 kernel void hist_sub_and_split_pair_i32(
@@ -2617,7 +2626,7 @@ kernel void hist_and_split_pair_i32(
       if (child == 0u ? !has_small : !has_large) continue;
       const uint eval_idx = (child == 0u) ? pair.eval_idx_small : pair.eval_idx_large;
       device MetalSplitOut* out = &out_splits[(ulong)eval_idx * p.num_active + act_idx];
-      if (categorical || fm.num_bin <= 1u || !node_has_feature(node_masks, sp, eval_idx, act_idx)) {
+      if (categorical || fm.num_bin <= 1u || !node_has_feature(node_masks, sp.sample_features, sp.num_active, eval_idx, act_idx)) {
         if (lane == 0u) *out = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, 0L, 0L};
         continue;
       }
@@ -3775,7 +3784,7 @@ kernel void reduce_and_rescore_best_split_per_leaf(
   // among those this close to the largest.
   float top = -INFINITY;
   for (uint a = tid; a < num_active; a += tg_size) {
-    if ((row[a].bin_and_flag & kSplitGainDeferred) != 0u && node_has_feature(node_masks, p, tgid, a)) top = max(top, row[a].gain_hi);
+    if ((row[a].bin_and_flag & kSplitGainDeferred) != 0u && node_has_feature(node_masks, p.sample_features, p.num_active, tgid, a)) top = max(top, row[a].gain_hi);
   }
   top = simd_max(top);
   if ((tid & 31u) == 0u) sg_ghi[tid >> 5] = top;
@@ -3792,7 +3801,7 @@ kernel void reduce_and_rescore_best_split_per_leaf(
 
   for (uint a = tid; a < num_active; a += tg_size) {
     MetalSplitOut so = row[a];
-    if ((so.bin_and_flag & (1u << 17)) == 0u || !node_has_feature(node_masks, p, tgid, a)) continue;
+    if ((so.bin_and_flag & (1u << 17)) == 0u || !node_has_feature(node_masks, p.sample_features, p.num_active, tgid, a)) continue;
     uint feat = active_feats[a];
     MetalFeatMeta fm = feat_meta[feat];
     dd g = {so.gain_hi, so.gain_lo};
@@ -4833,6 +4842,7 @@ kernel void dev_lw_pick_and_plan(
     device MetalDevPartTile* part_tiles [[buffer(11)]],
     device MetalIndirectEntry* indirect [[buffer(12)]],
     constant MetalDevTreeConfig& cfg [[buffer(13)]],
+    device const atomic_uint* node_masks [[buffer(14)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
@@ -4859,7 +4869,8 @@ kernel void dev_lw_pick_and_plan(
     bool found = false;
     for (uint a = tid; a < cfg.num_active; a += tg_size) {
       MetalSplitOut so = row[a];
-      if ((so.bin_and_flag & (1u << 17)) == 0u) continue;
+      if ((so.bin_and_flag & (1u << 17)) == 0u ||
+          !node_has_feature(node_masks, cfg.sample_features, cfg.num_active, e, a)) continue;
       uint feat = active_feats[a];
       MetalFeatMeta fm = feat_meta[feat];
       dd g = {so.gain_hi, so.gain_lo};
@@ -5161,6 +5172,7 @@ kernel void dev_lw_scan_and_advance(
     device MetalIndirectEntry* indirect [[buffer(11)]],
     device uint* dev_tree_cat_bitsets [[buffer(12)]],
     constant MetalDevTreeConfig& cfg [[buffer(13)]],
+    device atomic_uint* node_masks [[buffer(14)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
@@ -5361,6 +5373,11 @@ kernel void dev_lw_scan_and_advance(
                                         sst.sum_h_hi, sst.sum_h_lo, sst.parent_out_hi, sst.parent_out_lo,
                                         sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
                                         child_mpen, smaller_leaf, 0u, 0u};
+        if (cfg.sample_features > 0u) {
+          // A node is named as in dev_part_scan_and_advance
+          draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
+                             cfg.tree_ctr_lo, smaller_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+        }
         next_eval++;
       }
       if (large_ok) {
@@ -5369,6 +5386,11 @@ kernel void dev_lw_scan_and_advance(
                                         lst.sum_h_hi, lst.sum_h_lo, lst.parent_out_hi, lst.parent_out_lo,
                                         lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
                                         child_mpen, larger_leaf, 0u, 0u};
+        if (cfg.sample_features > 0u) {
+          // A node is named as in dev_part_scan_and_advance
+          draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
+                             cfg.tree_ctr_lo, larger_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+        }
         next_eval++;
       }
     }
@@ -5718,6 +5740,7 @@ kernel void dev_lw_pick_part_and_advance(
     device MetalIndirectEntry* indirect [[buffer(23)]],
     constant MetalDevTreeConfig& cfg [[buffer(24)]],
     constant uint& skip_gh_scatter [[buffer(25)]],
+    device atomic_uint* node_masks [[buffer(26)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
@@ -5749,7 +5772,8 @@ kernel void dev_lw_pick_part_and_advance(
     bool found = false;
     for (uint a = tid; a < cfg.num_active; a += tg_size) {
       MetalSplitOut so = row[a];
-      if ((so.bin_and_flag & (1u << 17)) == 0u) continue;
+      if ((so.bin_and_flag & (1u << 17)) == 0u ||
+          !node_has_feature(node_masks, cfg.sample_features, cfg.num_active, e, a)) continue;
       uint feat = active_feats[a];
       MetalFeatMeta fm = feat_meta[feat];
       dd g = {so.gain_hi, so.gain_lo};
@@ -6170,6 +6194,11 @@ kernel void dev_lw_pick_part_and_advance(
                                         sst.sum_h_hi, sst.sum_h_lo, sst.parent_out_hi, sst.parent_out_lo,
                                         sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
                                         child_mpen, smaller_leaf, 0u, 0u};
+        if (cfg.sample_features > 0u) {
+          // A node is named as in dev_part_scan_and_advance
+          draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
+                             cfg.tree_ctr_lo, smaller_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+        }
         next_eval++;
       }
       if (large_ok) {
@@ -6178,6 +6207,11 @@ kernel void dev_lw_pick_part_and_advance(
                                         lst.sum_h_hi, lst.sum_h_lo, lst.parent_out_hi, lst.parent_out_lo,
                                         lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
                                         child_mpen, larger_leaf, 0u, 0u};
+        if (cfg.sample_features > 0u) {
+          // A node is named as in dev_part_scan_and_advance
+          draw_node_features(node_masks, next_eval, cfg.num_active, cfg.sample_features, cfg.sample_seed,
+                             cfg.tree_ctr_lo, larger_leaf == actual_right ? actual_right : ctrl->max_leaves + rec_idx);
+        }
         next_eval++;
       }
     }

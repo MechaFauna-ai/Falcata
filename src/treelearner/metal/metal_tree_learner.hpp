@@ -332,6 +332,9 @@ class MetalTreeLearner : public SerialTreeLearner {
                             NSUInteger level_offset, NSInteger indirect_offset);
   bool EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
                                 uint32_t d, int stage);
+  /*! \brief Draw the features of the nodes about to be searched; indirect_offset < 0: of the root */
+  bool EncodeSampleNodeFeatures(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                NSInteger indirect_offset);
   bool SelectiveNeedsCompactGather(const DeviceTreeLane& lane) const;
   bool EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane, int stage);
   bool EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,

@@ -865,7 +865,7 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
     return false;
   }
   const bool complete_ok = DeviceTreeIsComplete(*config_);
-  if (col_sampler_.samples_by_node() && !(complete_ok && SamplesFeaturesByNode())) {
+  if (col_sampler_.samples_by_node() && !SamplesFeaturesByNode()) {
     return false;
   }
   // Enforce the per-slot GPU watchdog budget (250B / 4 concurrent slots) up front so
@@ -917,7 +917,7 @@ bool MetalTreeLearner::ForestConcurrentSupported() const {
     return false;
   }
   const bool complete_ok = DeviceTreeIsComplete(*config_);
-  if (col_sampler_.samples_by_node() && !(complete_ok && SamplesFeaturesByNode())) {
+  if (col_sampler_.samples_by_node() && !SamplesFeaturesByNode()) {
     return false;
   }
   // Enforce the per-slot GPU watchdog budget (250B / 4 concurrent slots) up front so
@@ -3319,6 +3319,26 @@ struct MetalTreeLearner::DeviceTreeLane {
   }
 };
 
+bool MetalTreeLearner::EncodeSampleNodeFeatures(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                                NSInteger indirect_offset) {
+  if (lane.sp_dev.sample_features == 0u) return false;
+  const uint32_t seed = static_cast<uint32_t>(config_->feature_fraction_seed);
+  const MTLSize one = MTLSizeMake(1, 1, 1);
+  [enc setComputePipelineState:metal_->pso_sample_node_features];
+  [enc setBuffer:metal_->split_leaves offset:0 atIndex:0];
+  [enc setBuffer:metal_->dev_node_masks offset:0 atIndex:1];
+  lane.BindSplit(enc, 2);
+  [enc setBytes:&seed length:sizeof(seed) atIndex:3];
+  if (indirect_offset < 0) {
+    [enc dispatchThreadgroups:one threadsPerThreadgroup:one];
+  } else {
+    [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
+                           indirectBufferOffset:static_cast<NSUInteger>(indirect_offset)
+                          threadsPerThreadgroup:one];
+  }
+  return true;
+}
+
 bool MetalTreeLearner::SamplesFeaturesByNode() const {
   return config_->feature_fraction_bynode < 1.0 && !col_sampler_.level_sampling() &&
          !col_sampler_.has_interaction_constraints() && !col_sampler_.has_custom_bynode_sampling();
@@ -3410,6 +3430,13 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
   dev_cfg.tree_ctr_hi = static_cast<uint32_t>((tree_counter_ >> 32) & 0xFFFFFFFFULL);
   dev_cfg.monotone_penalty = static_cast<float>(config_->monotone_penalty);
   dev_cfg.fuse_split = FusesSplit(num_active) ? 1u : 0u;
+  dev_cfg.sample_features = 0u;
+  if (SamplesFeaturesByNode()) {
+    const uint32_t per_node = static_cast<uint32_t>(
+        ColSampler::GetCnt(static_cast<size_t>(num_active), config_->feature_fraction_bynode));
+    dev_cfg.sample_features = (per_node < num_active) ? per_node : 0u;
+  }
+  dev_cfg.sample_seed = static_cast<uint32_t>(config_->feature_fraction_seed);
 
   lane->hp_dev = {
       static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
@@ -3443,12 +3470,7 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
   sp_dev.tree_ctr_lo = dev_cfg.tree_ctr_lo;
   sp_dev.tree_ctr_hi = dev_cfg.tree_ctr_hi;
   sp_dev.cat_random_search = dev_cfg.cat_random_search;
-  sp_dev.sample_features = 0u;
-  if (SamplesFeaturesByNode()) {
-    const uint32_t per_node = static_cast<uint32_t>(
-        ColSampler::GetCnt(static_cast<size_t>(num_active), config_->feature_fraction_bynode));
-    sp_dev.sample_features = (per_node < num_active) ? per_node : 0u;
-  }
+  sp_dev.sample_features = dev_cfg.sample_features;
   // Only complete trees have the reduction that turns deferred gains into exact ones.
   sp_dev.defer_gain = (max_d > 0u && dev_cfg.fuse_split != 0u && config_->lambda_l1 <= 0.0 &&
                        config_->max_delta_step <= 0.0 && DeviceTreeIsComplete(*config_) &&
@@ -3548,23 +3570,9 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
 
   const uint32_t is_last_lvl_u = (d + 1u == max_d) ? 1u : 0u;
   switch (stage) {
-    case -1: {
-      if (lane.sp_dev.sample_features == 0u) return false;
-      const uint32_t seed = static_cast<uint32_t>(config_->feature_fraction_seed);
-      [enc setComputePipelineState:metal_->pso_sample_node_features];
-      [enc setBuffer:metal_->split_leaves offset:0 atIndex:0];
-      [enc setBuffer:metal_->dev_node_masks offset:0 atIndex:1];
-      lane.BindSplit(enc, 2);
-      [enc setBytes:&seed length:sizeof(seed) atIndex:3];
-      if (d == 0u) {
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-      } else {
-        [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
-                               indirectBufferOffset:ind_base + metal::kIndirectArgmax * sizeof(metal::MetalIndirectEntry)
-                              threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-      }
-      return true;
-    }
+    case -1:
+      return EncodeSampleNodeFeatures(enc, lane, (d == 0u) ? -1 : static_cast<NSInteger>(
+          ind_base + metal::kIndirectArgmax * sizeof(metal::MetalIndirectEntry)));
     case 0: {
     if (d > 0u && FusesSplit(num_active)) {
       // The GPU gives the work to this kernel or to the separate ones; the other dispatches are empty.
@@ -4001,6 +4009,7 @@ bool MetalTreeLearner::EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc
       [enc setComputePipelineState:metal_->pso_dev_lw_pick_plan];
       [enc setBuffers:pick_bufs offsets:zero_offs withRange:NSMakeRange(0, 13)];
       lane.BindConfig(enc, 13);
+      [enc setBuffer:metal_->dev_node_masks offset:0 atIndex:14];
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
@@ -4017,6 +4026,7 @@ bool MetalTreeLearner::EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc
       [enc setBuffers:pick_part_bufs offsets:zero_offs withRange:NSMakeRange(0, 24)];
       lane.BindConfig(enc, 24);
       [enc setBytes:&skip_gh_u length:sizeof(skip_gh_u) atIndex:25];
+      [enc setBuffer:metal_->dev_node_masks offset:0 atIndex:26];
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -4046,6 +4056,7 @@ bool MetalTreeLearner::EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc
     [enc setComputePipelineState:metal_->pso_dev_lw_scan];
     [enc setBuffers:scan_bufs offsets:zero_offs withRange:NSMakeRange(0, 13)];
     lane.BindConfig(enc, 13);
+    [enc setBuffer:metal_->dev_node_masks offset:0 atIndex:14];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       return true;
@@ -4221,6 +4232,7 @@ void MetalTreeLearner::EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc,
     }
     return;
   }
+  run([&](MetalTreeLearner* learner, Lane lane) { return learner->EncodeSampleNodeFeatures(enc, lane, -1); });
   for (int stage = 0; stage < 4; ++stage) {
     run([&](MetalTreeLearner* learner, Lane lane) { return learner->EncodeSelectiveRootStage(enc, lane, stage); });
   }
@@ -6893,7 +6905,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   const bool use_local_imp = (config_->missing_value_policy != std::string("default_direction"));
   const bool has_per_node_col = col_sampler_.node_sampling() ||
                                 !config_->interaction_constraints_vector.empty();
-  // Complete trees draw the features of each node on the GPU, other trees on the host.
+  // Trees grown whole on the GPU draw the features of each node there, other trees on the host.
   const bool host_samples_nodes = has_per_node_col && !SamplesFeaturesByNode();
   const bool is_complete_depth_budget =
       config_->max_depth > 0 && config_->max_depth <= 20 &&
@@ -6939,7 +6951,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       (!use_mc || use_mc_basic) &&
       !use_cegb &&
       (forced_split_json_ == nullptr) &&
-      !has_per_node_col &&
+      !host_samples_nodes &&
       active_wide_feats.empty() &&
       has_gpu_active &&
       config_->num_leaves > 1 &&
