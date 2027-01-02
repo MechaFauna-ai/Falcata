@@ -51,7 +51,15 @@ namespace {
 
 constexpr const char* kMetalTreeLibKey = "falcata_treelearner_v12";
 constexpr size_t kMaxColBinsBytes = 256ULL * 1024ULL * 1024ULL;
-constexpr data_size_t kMaxI32HistRows = 2000000;
+// 32-bit histograms bound sum_i |q_i| by the int32 range, so more rows leave fewer integer levels per
+// row. Rows are dithered (see kMinUnditheredLevels) before that costs accuracy; this many rows still
+// leave about four levels on average.
+constexpr data_size_t kMaxI32HistRows = 500000000;
+// Below this many levels for the mean row, rounding to the nearest level would bias sums of similar
+// rows, so rows round up or down at random with the right expectation.
+constexpr double kMinUnditheredLevels = 256.0;
+// Below this many levels even unbiased rounding is too coarse: use 64-bit histograms.
+constexpr double kMinDitheredLevels = 4.0;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
 
 inline double ElapsedUs(std::chrono::steady_clock::time_point t0) {
@@ -70,6 +78,18 @@ inline uint64_t SplitMix64(uint64_t x) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
   return z ^ (z >> 31);
+}
+
+// Per-row, per-tree dither for int32 gradients with few levels. 32-bit, so that a Metal kernel can
+// repeat it exactly.
+inline uint32_t DitherHash(uint32_t x) {
+  x = (x ^ (x >> 16)) * 0x7FEB352DU;
+  x = (x ^ (x >> 15)) * 0x846CA68BU;
+  return x ^ (x >> 16);
+}
+
+inline uint32_t DitherTreeSeed(uint64_t tree_counter) {
+  return DitherHash(static_cast<uint32_t>(tree_counter) + 0x9E3779B9U);
 }
 
 inline double SplitMixUnit(uint64_t x) {
@@ -1198,6 +1218,11 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
   const size_t max_sparse_nnz_per_col =
       (num_data_ > 0) ? (static_cast<size_t>(num_data_) * 3ULL) / 20ULL : 0ULL;
 
+  const size_t dense_budget =
+      std::max<size_t>(kMaxColBinsBytes, static_cast<size_t>([metal_->dev recommendedMaxWorkingSetSize]) / 8ULL);
+  const char* compressed_env = std::getenv("FALCATA_METAL_COMPRESSED_COLUMNS");
+  const bool force_compressed_cols = compressed_env != nullptr && std::strcmp(compressed_env, "1") == 0;
+
   struct SparseColExtract {
     int inner_feat = -1;
     uint32_t omitted_bin = 0u;
@@ -1306,9 +1331,8 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
         const size_t dense_rem_f_pad = (dense_feats.size() + 7ULL) & ~7ULL;
         const size_t hybrid_bytes =
             dense_feats.size() * n_pad_est + dense_rem_f_pad * n_pad_est + sparse_bytes;
-        const bool majority_sparse = (sparse_extracts.size() * 2ULL >= total_gpu_feats);
         const bool saves_large_mem =
-            (full_dense_col_bytes + full_dense_tiled_bytes > kMaxColBinsBytes) &&
+            (full_dense_col_bytes + full_dense_tiled_bytes > dense_budget) &&
             (hybrid_bytes * 4ULL <= (full_dense_col_bytes + full_dense_tiled_bytes) * 3ULL);
         bool demote_sparse = false;
         if (total_sparse_nnz > max_u32_nnz) {
@@ -1316,9 +1340,9 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
                        "offset limit; demoting sparse columns to dense storage.",
                        total_sparse_nnz);
           demote_sparse = true;
-        } else if (!majority_sparse && !saves_large_mem) {
-          // Keep full dense device-tree / packed16 / concurrent-multiclass fast path when only a
-          // minority of features are sparse and dense buffers fit comfortably in memory.
+        } else if (!force_compressed_cols && !saves_large_mem) {
+          // Only dense columns can grow whole trees on the GPU (one command buffer per tree), so
+          // compress only when the dense buffers would take a large share of memory.
           demote_sparse = true;
         }
         if (demote_sparse) {
@@ -1355,10 +1379,9 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
     const size_t rem_dense = dense_feats.size();
     const size_t rem_f_pad = (rem_dense + 7ULL) & ~7ULL;
     const size_t hybrid_bytes = rem_dense * n_pad_est + rem_f_pad * n_pad_est + sb_bytes;
-    const bool majority_subbyte = (subbyte_extracts.size() * 2ULL >= total_gpu_feats);
     const bool saves_large_mem =
-        (full_dense_bytes > kMaxColBinsBytes) && (hybrid_bytes * 4ULL <= full_dense_bytes * 3ULL);
-    if (!majority_subbyte && !saves_large_mem) {
+        (full_dense_bytes > dense_budget) && (hybrid_bytes * 4ULL <= full_dense_bytes * 3ULL);
+    if (!force_compressed_cols && !saves_large_mem) {
       for (const auto& sb : subbyte_extracts) {
         dense_feats.push_back(sb.inner_feat);
       }
@@ -2010,6 +2033,8 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   bool want_i32 = (n_used <= kMaxI32HistRows);
   double i32_scale_g = 1.0;
   double i32_scale_h = 1.0;
+  // Fewest levels that ordinary (non-outlier) rows keep; decides between rounding, dithering and int64.
+  double i32_levels = std::numeric_limits<double>::infinity();
   if (want_i32 && (is_stoch || is_fixed)) {
     const uint64_t worst_q = static_cast<uint64_t>(qbins_) + 2ULL;
     if (static_cast<uint64_t>(n_used) * worst_q >= kMaxI32Sum) {
@@ -2023,6 +2048,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       const double mean_abs_g = sum_abs_g / std::max<double>(1.0, static_cast<double>(n_used));
       if (sum_abs_g > 0.0 && mean_abs_g > 0.0) {
         i32_scale_g = std::min(i32_budget / sum_abs_g, 65536.0 / mean_abs_g);
+        i32_levels = std::min(i32_levels, i32_scale_g * mean_abs_g);
         if (n_used > 1 && max_abs_g > 16.0 * mean_abs_g) {
           // Guard against 1 or more outliers crushing resolution of ordinary rows.
           const double small_thresh = 0.01 * max_abs_g;
@@ -2038,13 +2064,11 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           }
           if (cnt_small_g > 0 && static_cast<double>(cnt_small_g) >= 0.01 * static_cast<double>(n_used)) {
             const double mean_small_g = sum_small_g / static_cast<double>(cnt_small_g);
-            if (i32_scale_g * mean_small_g < 256.0) {
-              want_i32 = false;
-            }
+            i32_levels = std::min(i32_levels, i32_scale_g * mean_small_g);
           } else {
             const double mean_non_out_g = std::max(0.0, sum_abs_g - max_abs_g) / static_cast<double>(n_used - 1);
-            if (mean_non_out_g > 0.0 && i32_scale_g * mean_non_out_g < 256.0) {
-              want_i32 = false;
+            if (mean_non_out_g > 0.0) {
+              i32_levels = std::min(i32_levels, i32_scale_g * mean_non_out_g);
             }
           }
         }
@@ -2053,6 +2077,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         const double mean_abs_h = sum_abs_h / std::max<double>(1.0, static_cast<double>(n_used));
         if (sum_abs_h > 0.0 && mean_abs_h > 0.0) {
           i32_scale_h = std::min(i32_budget / sum_abs_h, 65536.0 / mean_abs_h);
+          i32_levels = std::min(i32_levels, i32_scale_h * mean_abs_h);
           if (n_used > 1 && max_abs_h > 16.0 * mean_abs_h) {
             const double small_thresh = 0.01 * max_abs_h;
             double sum_small_h = 0.0;
@@ -2067,13 +2092,11 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
             }
             if (cnt_small_h > 0 && static_cast<double>(cnt_small_h) >= 0.01 * static_cast<double>(n_used)) {
               const double mean_small_h = sum_small_h / static_cast<double>(cnt_small_h);
-              if (i32_scale_h * mean_small_h < 256.0) {
-                want_i32 = false;
-              }
+              i32_levels = std::min(i32_levels, i32_scale_h * mean_small_h);
             } else {
               const double mean_non_out_h = std::max(0.0, sum_abs_h - max_abs_h) / static_cast<double>(n_used - 1);
-              if (mean_non_out_h > 0.0 && i32_scale_h * mean_non_out_h < 256.0) {
-                want_i32 = false;
+              if (mean_non_out_h > 0.0) {
+                i32_levels = std::min(i32_levels, i32_scale_h * mean_non_out_h);
               }
             }
           }
@@ -2081,6 +2104,10 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       }
     }
   }
+  if (i32_levels < kMinDitheredLevels) {
+    want_i32 = false;
+  }
+  const bool dither = want_i32 && i32_levels < kMinUnditheredLevels;
   if (want_i32 != use_i32_hist_) {
     use_i32_hist_ = want_i32;
     AllocateHistBuffers(config_->num_leaves);
@@ -2350,7 +2377,25 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       scale_g_ = i32_scale_g;
       inv_scale_g_ = 1.0 / scale_g_;
 
-      if (is_constant_hessian_) {
+      if (dither) {
+        const double h0 = static_cast<double>(hessians[has_bag ? used_data_indices_[0] : 0]);
+        scale_h_ = is_constant_hessian_ ? 1.0 : i32_scale_h;
+        inv_scale_h_ = is_constant_hessian_ ? h0 : 1.0 / scale_h_;
+        const float sg_f = static_cast<float>(scale_g_);
+        const float sh_f = static_cast<float>(scale_h_);
+        const uint32_t seed = DitherTreeSeed(tree_counter_);
+        #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
+        for (data_size_t i = 0; i < n_used; ++i) {
+          const data_size_t row = has_bag ? used_data_indices_[i] : i;
+          const data_size_t dst_i = (has_bag && gh_by_pos) ? i : row;
+          const uint32_t u = DitherHash(static_cast<uint32_t>(row) ^ seed);
+          dst_gh[2 * dst_i] = static_cast<int32_t>(
+              std::floor(gradients[row] * sg_f + static_cast<float>(u >> 16) * 0x1p-16f));
+          dst_gh[2 * dst_i + 1] = is_constant_hessian_
+              ? 1
+              : static_cast<int32_t>(std::floor(hessians[row] * sh_f + static_cast<float>(u & 0xFFFFu) * 0x1p-16f));
+        }
+      } else if (is_constant_hessian_) {
         double h0 = static_cast<double>(hessians[has_bag ? used_data_indices_[0] : 0]);
         scale_h_ = 1.0;
         inv_scale_h_ = h0;
