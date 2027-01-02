@@ -5,6 +5,52 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## [1.5.1] - not released
+
+- **Models change:** plain binary random forests (`boosting=rf`, `objective=binary`, `data_sample_strategy=bagging`,
+  without `honest`, `linear_tree`, `monotone_constraints`, focal/ASL/margin terms, or explicit leaf regularizers
+  `lambda_l1`/`lambda_l2`/`path_smooth`/positive `max_delta_step`) now enable `rf_breiman_leaves=true` by default
+  (#1594). Previously, 1-step Newton leaves scaled as `(q - p) / (p (1 - p))`, saturating probabilities to `1.0` / `0.0`
+  on rare classes and losing their ranking order (PR-AUC). Pass `rf_breiman_leaves=false` to keep 1-step Newton leaves;
+  existing saved models and pickles keep their original leaf type across `refit` / `refit_many` / CLI continuation.
+  CUDA and Metal wide learners (`wide_bynode_histograms` and custom per-node sampling) now support `rf_breiman_leaves`
+  natively on device.
+- Fixed: rebuilding a Python `Dataset` with `free_raw_data=False` keeps the labels it was built with even if the caller
+  edits the original array. Only 1.5.0 was affected (#1612).
+- Fixed: multiclass `Ensemble` on CUDA applied only half of `trees_per_gradient` above 1: members had the lower
+  learning rate but took new gradients in every round. A member now shares gradients between rounds as it does alone,
+  so such ensembles give different models. Only 1.5.0 was affected (#1606).
+- Fixed: `Booster.update(train_set=...)` and `Booster.add_valid(...)` with data built without `reference=` could crash
+  (a numeric column in one dataset and categorical in the other) or take data that uses other columns; both now refuse
+  such data with "different bin mappers". On CPU, data it rightly takes whose columns have another most frequent bin could
+  overflow memory or silently train a different model. On the card, data built without `reference=` can be refused even
+  if its bins are the same, because the order of the feature groups depends on the number of rows. 1.4.0 took such data
+  on the card and trained a different model without a message.
+- Fixed: after `Booster.update(train_set=...)`, `tree_learner=data` and `tree_learner=voting` kept buffers and feature
+  metadata of the old data, which could overflow memory or train a wrong model.
+- Fixed: after training data is released, `reset_parameter` keeps the model's other settings. Copies and saved
+  models retain their objective and boosting type, and refitting a binary forest keeps its leaf type (#1609, #1610).
+- Fixed: Python `Dataset.get_label()` and `Dataset.label` reflect replacements made with `set_field("label", ...)`.
+  Python copies the labels from the native dataset on first access (#1583). Editing the array returned by
+  `get_label()` leaves the dataset's labels unchanged, even on a rebuild. In 1.4.0 a rebuild used those edits.
+  Use `set_label()` to replace the labels.
+- Changed: a rebuilt subset keeps its own labels even if its parent received new labels through `set_label` (#1612).
+- Changed: rebuilding a Python `Dataset` that was read from a text file with another `label_column` raises an error and
+  asks for a new `Dataset`. Before, the old labels stayed and the original label column became a feature (#1619).
+- Fixed: Python accepts a single-column PyArrow table or Polars frame as a label.
+- CUDA `Ensemble` on one card now refuses a member whose `gpu_device_id` or `gpu_device_id_list` names another card
+  than the ensemble's. A conflicting `gpu_device_id` put that member's learner on another card than the data; a list
+  alone never moved a learner and is refused as a contradiction.
+- Added: distributed training (several machines, with Dask, the C API or the command line) logs one warning when the
+  machines' samples of a feature differ strongly, as with rows sorted or grouped by a feature. It names the features
+  and asks for shuffled rows: the bins of a feature come from the rows of one machine only, so sorted data can cost
+  much accuracy (RMSE 0.52 instead of 0.13 in a test, GitHub issue 1441). Bins and models do not change. The check
+  runs once per dataset. In socket tests on a loaded machine, the time spent in it was 0.6 to 44 ms (median time of its
+  computation plus median time of its exchange): 0.2% to 1.3% of the construction of the dataset with 2 machines, and
+  0.4% to 11.5% with 3 machines, the most with 20,000 rows per machine.
+- Changed: building from source with CUDA 13.0 is refused, and CUDA 13.1 and 13.2 give a warning that they are untested
+  (#1584).
+
 ## [1.5.0] - 2027-01-01
 
 - Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
@@ -64,14 +110,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   from run to run; `deterministic=true` prevents it.
 - Fixed: CUDA training kept a histogram per leaf in host memory that nothing read, which took gigabytes on data with
   many features and leaves. They are no longer allocated.
-- Fixed: `Booster.update(train_set=...)` and `Booster.add_valid(...)` with data built without `reference=` could crash
-  (a numeric column in one dataset and categorical in the other) or take data that uses other columns; both now refuse
-  such data with "different bin mappers". On CPU, data it rightly takes whose columns have another most frequent bin could
-  overflow memory or silently train a different model. On the card, data built without `reference=` can be refused even
-  if its bins are the same, because the order of the feature groups depends on the number of rows. 1.4.0 took such data
-  on the card and trained a different model without a message.
-- Fixed: after `Booster.update(train_set=...)`, `tree_learner=data` and `tree_learner=voting` kept buffers and feature
-  metadata of the old data, which could overflow memory or train a wrong model.
 - Fixed: with monotone constraints and `monotone_constraints_method=intermediate` or `advanced`, a small
   `histogram_pool_size` could give models that break the constraints. The limit is now ignored there, with a warning.
   The same could happen on wide data with `split_select_weights`, `always_split_variables`, `feature_groups` or
@@ -79,16 +117,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
   rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
   same for zero weights.
-- **Models change:** plain binary random forests (`boosting=rf`, `objective=binary`, `data_sample_strategy=bagging`,
-  without `honest`, `linear_tree`, `monotone_constraints`, focal/ASL/margin terms, or explicit leaf regularizers
-  `lambda_l1`/`lambda_l2`/`path_smooth`/positive `max_delta_step`) now enable `rf_breiman_leaves=true` by default
-  (#1594). Previously, 1-step Newton leaves scaled as `(q - p) / (p (1 - p))`, saturating probabilities to `1.0` / `0.0`
-  on rare classes and losing their ranking order (PR-AUC). Pass `rf_breiman_leaves=false` to keep 1-step Newton leaves;
-  existing saved models and pickles keep their original leaf type across `refit` / `refit_many` / CLI continuation.
-  CUDA and Metal wide learners (`wide_bynode_histograms` and custom per-node sampling) now support `rf_breiman_leaves`
-  natively on device.
-- Fixed: after training data is released, `reset_parameter` keeps the model's other settings. Copies and saved
-  models retain their objective and boosting type, and refitting a binary forest keeps its leaf type (#1609, #1610).
 - **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
   each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
   34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on
@@ -218,14 +246,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `refit` with `quantile`, `mape` and `regression_l1` renews the leaf values as training does (#1574).
 - Fixed: binary Dataset files keep every target of a 2-D label, and `DiverseEnsemble.fit` takes sparse data with missing
   values (#1574).
-- Fixed: rebuilding a Python `Dataset` with `free_raw_data=False` keeps the labels it was built with even if the caller
-  edits the original array. Only development versions after 1.4.0 were affected (#1612).
-- Changed: a rebuilt subset keeps its own labels even if its parent received new labels through `set_label` (#1612).
-- Fixed: Python `Dataset.get_label()` and `Dataset.label` reflect replacements made with `set_field("label", ...)`.
-  Python copies the labels from the native dataset on first access (#1583). Editing the array returned by
-  `get_label()` leaves the dataset's labels unchanged, even on a rebuild. In 1.4.0 a rebuild used those edits.
-  Use `set_label()` to replace the labels.
-- Fixed: Python accepts a single-column PyArrow table or Polars frame as a label.
 - Fixed: `sklearn.base.clone` works with the forest, imputation, multi-label, EBM, causal and categorical-set estimators
   (#1574).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
@@ -333,16 +353,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   the Hessians before they were written.
 - Fixed: `Ensemble` on CUDA with `time_limit` returned NaN for all out-of-fold rows of a fold when one of its members
   had not started yet, although others had trained. The rows are now those of the fold's last member with trees.
-- Fixed: multiclass `Ensemble` on CUDA applied only half of `trees_per_gradient` above 1: members had the lower
-  learning rate but took new gradients in every round. A member now shares gradients between rounds as it does alone,
-  so such ensembles give different models.
 - Fixed: two identical CUDA ensemble fits could give different models. The
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that
   find no split can now stop earlier than in 1.4.0.
-- CUDA `Ensemble` on one card now refuses a member whose `gpu_device_id` or `gpu_device_id_list` names another card
-  than the ensemble's. A conflicting `gpu_device_id` put that member's learner on another card than the data; a list
-  alone never moved a learner and is refused as a contradiction.
 - Fixed: CUDA ensemble fits with non-integer row weights could differ in the last
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
   Weighted ensemble fits can change in the last digits, and so can Breiman forest
@@ -674,13 +688,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: a parameter reset of a CUDA random forest that grows several trees at once no longer reads the freed old
   configuration. If such a reset fails part-way, the booster still predicts and saves but refuses further
   training and model changes.
-- Added: distributed training (several machines, with Dask, the C API or the command line) logs one warning when the
-  machines' samples of a feature differ strongly, as with rows sorted or grouped by a feature. It names the features
-  and asks for shuffled rows: the bins of a feature come from the rows of one machine only, so sorted data can cost
-  much accuracy (RMSE 0.52 instead of 0.13 in a test, GitHub issue 1441). Bins and models do not change. The check
-  runs once per dataset. In socket tests on a loaded machine, the time spent in it was 0.6 to 44 ms (median time of its
-  computation plus median time of its exchange): 0.2% to 1.3% of the construction of the dataset with 2 machines, and
-  0.4% to 11.5% with 3 machines, the most with 20,000 rows per machine.
+- Known problems: copies and saved files of a model after `reset_parameter` have default parameters, which `refit` of them
+  follows (#1609); binary random forests can predict exactly 1.0 with rare positives unless `rf_breiman_leaves=true` is
+  set (#1594); deep training with the default `quant_mode="none"` was 5.5% slower than in
+  1.4.0 on covtype (#1608).
 
 ## [1.4.0] - 2026-12-19
 
