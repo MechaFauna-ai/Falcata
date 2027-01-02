@@ -1566,6 +1566,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_cuda_split_record_order.cpp
       tests/cpp_tests/test_cuda_ensemble_stream_order.cpp
       tests/cpp_tests/test_cuda_device_levels.cpp
+      tests/cpp_tests/test_cuda_max_num_leaves.cpp
       tests/cpp_tests/test_cuda_selective_device_prefix.cpp
       tests/cpp_tests/test_cuda_device_tree_nonquant.cpp
       tests/cpp_tests/test_cuda_predictor.cpp

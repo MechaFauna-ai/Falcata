@@ -193,6 +193,12 @@ class Booster {
                                        -1, params.c_str(), &length, out.data()), 0) << FLC_GetLastError();
     return out;
   }
+  /*! \brief The number of weak sub-models held by the booster. */
+  int NumTrees() const {
+    int count = 0;
+    EXPECT_EQ(FLC_BoosterNumberOfTotalModel(handle_, &count), 0) << FLC_GetLastError();
+    return count;
+  }
   /*! \brief The model as the JSON of FLC_BoosterDumpModel. */
   std::string Dump() const {
     int64_t length = 0;
