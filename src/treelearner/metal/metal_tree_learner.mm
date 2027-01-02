@@ -69,6 +69,12 @@ constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
 // The planning kernel holds one level's leaves, at most 2048 (kMaxLevelLeaves), in threadgroup memory.
 constexpr int kMaxCompleteDeviceTreeDepth = 12;
 
+// Whether num_leaves leaves room for every leaf of a tree of max_depth, so that the GPU can grow whole levels.
+inline bool DeviceTreeIsComplete(const Config& config) {
+  return config.max_depth > 0 && config.max_depth <= kMaxCompleteDeviceTreeDepth &&
+         (1LL << config.max_depth) <= static_cast<int64_t>(config.num_leaves) + 1;
+}
+
 // Quantization scales keep 12 significant bits. The GPU rounds sum |gradient| in single precision and the host
 // in double: without the last bits both pick the same scale, and so the same integers.
 inline double ShortScale(double scale) {
@@ -468,10 +474,12 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_split_sg_long{"split_find_numerical_simdgroup_long"};
   // Shared argmax reduction + Complete & Selective Leaf-Wise Device Tree pipelines
   LazyMetalPSO pso_reduce_best_leaf{"reduce_best_split_per_leaf"};
+  LazyMetalPSO pso_reduce_rescore_best_leaf{"reduce_and_rescore_best_split_per_leaf"};
   LazyMetalPSO pso_dev_part_plan{"dev_part_plan_level"};
   LazyMetalPSO pso_dev_part_count{"dev_part_count_level"};
   LazyMetalPSO pso_dev_part_scan{"dev_part_scan_and_advance"};
   LazyMetalPSO pso_dev_part_scatter{"dev_part_scatter_level"};
+  LazyMetalPSO pso_hist_and_split_pair_i32{"hist_and_split_pair_i32"};
   LazyMetalPSO pso_dev_sync_terminal{"dev_sync_terminal_indices"};
   LazyMetalPSO pso_round_gradients_pointwise{"round_gradients_pointwise"};
   LazyMetalPSO pso_round_gradients_softmax{"round_gradients_softmax"};
@@ -1512,7 +1520,9 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
     if (num_dense_gpu_features_ > 0u) {
       size_t tiled_bytes = static_cast<size_t>(fg_count_) * n_pad_ * 8ULL;
       size_t col_bytes = static_cast<size_t>(num_dense_gpu_features_) * n_pad_;
-      has_col_bins_ = (col_bytes <= kMaxColBinsBytes);
+      // A second copy by column makes partitioning cheaper, where memory allows it.
+      has_col_bins_ = col_bytes <= std::max<size_t>(
+          kMaxColBinsBytes, static_cast<size_t>([metal_->dev recommendedMaxWorkingSetSize]) / 32ULL);
 
       EnsureSharedBuffer(metal_->dev, metal_->tiled_bins, tiled_bytes);
       metal_->tiled_bins_ptr = reinterpret_cast<uint8_t*>(metal_->tiled_bins.contents);
@@ -3177,7 +3187,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
       sp.tree_ctr_lo = static_cast<uint32_t>(tree_counter_ & 0xFFFFFFFFULL);
       sp.tree_ctr_hi = static_cast<uint32_t>((tree_counter_ >> 32) & 0xFFFFFFFFULL);
       sp.cat_random_search = static_cast<uint32_t>(std::max(0, config_->cat_random_search));
-      sp.pad_sp1 = sp.pad_sp2 = 0u;
+      sp.defer_gain = sp.pad_sp2 = 0u;
 
       const bool use_local_imp = (config_->missing_value_policy != std::string("default_direction"));
       if (use_local_imp && adv_ != nullptr) {
@@ -3313,6 +3323,11 @@ struct MetalTreeLearner::DeviceTreeLane {
   }
 };
 
+bool MetalTreeLearner::FusesSplit(uint32_t num_active) const {
+  return !use_packed16_ && (compact_active_ || num_active == gpu_num_features_) &&
+         config_->monotone_constraints.empty() && !config_->extra_trees && config_->path_smooth <= kEpsilon;
+}
+
 void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_gpu_feats,
                                            const std::vector<uint32_t>& cat_act_indices,
                                            DeviceTreeLane* lane) {
@@ -3393,6 +3408,7 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
   dev_cfg.tree_ctr_lo = static_cast<uint32_t>(tree_counter_ & 0xFFFFFFFFULL);
   dev_cfg.tree_ctr_hi = static_cast<uint32_t>((tree_counter_ >> 32) & 0xFFFFFFFFULL);
   dev_cfg.monotone_penalty = static_cast<float>(config_->monotone_penalty);
+  dev_cfg.fuse_split = FusesSplit(num_active) ? 1u : 0u;
 
   lane->hp_dev = {
       static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
@@ -3426,8 +3442,12 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
   sp_dev.tree_ctr_lo = dev_cfg.tree_ctr_lo;
   sp_dev.tree_ctr_hi = dev_cfg.tree_ctr_hi;
   sp_dev.cat_random_search = dev_cfg.cat_random_search;
-  sp_dev.pad_sp1 = sp_dev.pad_sp2 = 0u;
-
+  sp_dev.pad_sp2 = 0u;
+  // Only complete trees have the reduction that turns deferred gains into exact ones.
+  sp_dev.defer_gain = (max_d > 0u && dev_cfg.fuse_split != 0u && config_->lambda_l1 <= 0.0 &&
+                       config_->max_delta_step <= 0.0 && DeviceTreeIsComplete(*config_) &&
+                       std::all_of(host_feat_metas_.begin(), host_feat_metas_.end(),
+                                   [](const auto& meta) { return meta.penalty == 1.0; })) ? 1u : 0u;
 
   lane->learner = this;
   lane->num_active = num_active;
@@ -3523,6 +3543,29 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
   const uint32_t is_last_lvl_u = (d + 1u == max_d) ? 1u : 0u;
   switch (stage) {
     case 0: {
+    if (d > 0u && FusesSplit(num_active)) {
+      // The GPU gives the work to this kernel or to the separate ones; the other dispatches are empty.
+      [enc setComputePipelineState:metal_->pso_hist_and_split_pair_i32];
+      [enc setBuffer:tiled_bins_use offset:0 atIndex:0];
+      [enc setBuffer:src_gh_buf offset:0 atIndex:1];
+      [enc setBuffer:src_idx_buf offset:0 atIndex:2];
+      [enc setBuffer:metal_->hist_leaves offset:0 atIndex:3];
+      [enc setBuffer:metal_->hist_g offset:0 atIndex:4];
+      [enc setBuffer:metal_->hist_h offset:0 atIndex:5];
+      [enc setBuffer:metal_->feat_meta offset:0 atIndex:6];
+      [enc setBuffer:metal_->sub_pairs offset:0 atIndex:7];
+      [enc setBuffer:metal_->dev_level_state offset:lstate_off atIndex:8];
+      [enc setBytes:&hp_dev length:sizeof(hp_dev) atIndex:9];
+      [enc setBuffer:metal_->common_bins offset:0 atIndex:10];
+      [enc setBuffer:metal_->active_feats offset:0 atIndex:11];
+      [enc setBuffer:metal_->split_leaves offset:0 atIndex:12];
+      [enc setBuffer:metal_->split_out offset:0 atIndex:13];
+      lane.BindSplit(enc, 14);
+      [enc setBytes:&is_last_lvl_u length:sizeof(is_last_lvl_u) atIndex:15];
+      [enc dispatchThreadgroupsWithIndirectBuffer:metal_->dev_indirect_args
+                             indirectBufferOffset:ind_base + metal::kIndirectFused * sizeof(metal::MetalIndirectEntry)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     // 1. Histogram + optional partial reduction
     if (d == 0u && root_implicit_iota_ && has_col_bins_ && !(skips_common_bins_ && is_contig_active)) {
       metal::MetalHistDispatchParams hp0{
@@ -3668,7 +3711,13 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       return true;
     }
     case 4: {
-    [enc setComputePipelineState:metal_->pso_reduce_best_leaf];
+    const bool rescore = lane.sp_dev.defer_gain != 0u;
+    [enc setComputePipelineState:rescore ? metal_->pso_reduce_rescore_best_leaf.get()
+                                         : metal_->pso_reduce_best_leaf.get()];
+    if (rescore) {
+      [enc setBuffer:metal_->split_leaves offset:0 atIndex:5];
+      lane.BindSplit(enc, 6);
+    }
     [enc setBuffer:metal_->split_out offset:0 atIndex:0];
     [enc setBuffer:metal_->active_feats offset:0 atIndex:1];
     [enc setBuffer:metal_->feat_meta offset:0 atIndex:2];
@@ -8093,11 +8142,6 @@ struct MetalRoundTrainer::Impl {
   MetalTreeLearner* main() const { return slots[0]; }
   size_t total_scores() const { return static_cast<size_t>(num_data) * static_cast<size_t>(num_class); }
 
-  static bool IsComplete(const Config& config) {
-    return config.max_depth > 0 && config.max_depth <= kMaxCompleteDeviceTreeDepth &&
-           (1LL << config.max_depth) <= static_cast<int64_t>(config.num_leaves) + 1;
-  }
-
   /*! \brief Exchange a set with the learner's buffers of the same names. */
   static void Swap(MetalTreeLearner* learner, MetalRoundTreeIO* io) {
     auto& m = *learner->metal_;
@@ -8232,7 +8276,7 @@ struct MetalRoundTrainer::Impl {
     id<MTLBuffer> score_out = score[(r + 1) % kScoreBuffers];
     id<MTLBuffer> weight_or_label = (spec.weights != nullptr) ? weight : label;
     const auto& m = *main()->metal_;
-    const bool complete = IsComplete(*config);
+    const bool complete = DeviceTreeIsComplete(*config);
 
     metal::MetalRoundParams base{};
     base.num_data = static_cast<uint32_t>(num_data);
