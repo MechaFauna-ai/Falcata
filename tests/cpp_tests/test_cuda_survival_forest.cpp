@@ -387,6 +387,56 @@ TEST(CUDASurvivalForest, SameSeedGivesTheSameForest) {
   }
 }
 
+TEST(CUDASurvivalForest, RoundingNeitherAddsNorBlocksSplits) {
+  auto fit = [](const std::vector<float>& X, const std::vector<double>& time, const std::vector<uint8_t>& event,
+                const double* weight, int32_t criterion, int32_t use_cuda) {
+    Falcata::SurvivalForestConfig cfg;
+    cfg.num_trees = 1;
+    cfg.max_depth = 3;
+    cfg.bootstrap = 0;
+    cfg.subsample_fraction = 1.0;
+    cfg.colsample_fraction = 1.0;
+    cfg.min_samples_leaf = 10;
+    cfg.min_events_leaf = 1;
+    cfg.criterion = criterion;
+    cfg.use_cuda = use_cuda;
+    std::unique_ptr<Falcata::SurvivalForestModel> model;
+    Falcata::FitSurvivalForest(X.data(), static_cast<int32_t>(X.size()), 1, time.data(), event.data(), weight, cfg,
+                               &model);
+    return model;
+  };
+  for (int32_t criterion = 0; criterion < 5; ++criterion) {
+    // Two halves with the same three events each in 200,000 rows: the statistic is exactly 0, so nothing may split.
+    const int32_t n = 200000;
+    std::vector<float> X(n);
+    std::vector<double> time(n, 1.0);
+    std::vector<uint8_t> event(n, 0);
+    for (int32_t i = 0; i < n; ++i) {
+      X[i] = static_cast<float>(i % 2);
+      event[i] = i < 6 ? 1u : 0u;
+    }
+    auto null_cpu = fit(X, time, event, nullptr, criterion, 0);
+    auto null_gpu = fit(X, time, event, nullptr, criterion, 1);
+    EXPECT_EQ(null_cpu->node_feature.size(), null_gpu->node_feature.size()) << "null split, criterion " << criterion;
+
+    // The light half has exactly the smallest total weight that a leaf may have.
+    const int32_t m = 80000;
+    X.resize(m);
+    time.resize(m);
+    event.assign(m, 1u);
+    std::vector<double> weight(m);
+    for (int32_t i = 0; i < m; ++i) {
+      const bool light = i % 2 == 0;
+      X[i] = light ? 0.0f : 1.0f;
+      time[i] = light ? 2.0 : 1.0;
+      weight[i] = light ? 1.0 : 7999.0;
+    }
+    auto edge_cpu = fit(X, time, event, weight.data(), criterion, 0);
+    auto edge_gpu = fit(X, time, event, weight.data(), criterion, 1);
+    EXPECT_EQ(edge_cpu->node_feature.size(), edge_gpu->node_feature.size()) << "smallest leaf, criterion " << criterion;
+  }
+}
+
 TEST(CUDASurvivalForest, HugeMaxLeavesSmallDatasetNoOOM) {
   // Regression test: max_leaves=1<<20 on small data with max_depth=1 and ncol=1024 must bound
   // preallocation by reachable active nodes rather than attempting a ~28 GiB allocation.
