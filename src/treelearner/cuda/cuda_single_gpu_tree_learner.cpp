@@ -37,6 +37,7 @@
 #include "cuda_single_gpu_tree_learner.hpp"
 #include "cuda_selective_r3.hpp"
 #include "../../boosting/predict_device_router.hpp"
+#include "../categorical_leaf_l2.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../linear_leaf_solver.h"
 #include "../quantized_rare_class.hpp"
@@ -14455,8 +14456,23 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
     CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
     CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(caller_stream, nccl_reduce_done_event_, 0));
   }
-  LaunchCalcLeafValuesGivenGradStat(cuda_tree);
   const cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+  const double* leaf_cat_l2 = nullptr;
+  if (has_categorical_feature_ && config_->cat_l2 != 0.0 && cuda_tree->num_leaves() > 1) {
+    const std::vector<int> features = cuda_tree->LeafParentFeatures(exec_stream);
+    std::vector<double> host_cat_l2(features.size());
+    for (size_t leaf = 0; leaf < features.size(); ++leaf) {
+      host_cat_l2[leaf] = CategoricalSplitL2(train_data_, config_, features[leaf]);
+    }
+    if (cuda_renew_leaf_cat_l2_.Size() < host_cat_l2.size()) {
+      cuda_renew_leaf_cat_l2_.ResizeDiscard(static_cast<size_t>(config_->num_leaves));
+    }
+    CopyFromHostToCUDADeviceAsync<double>(cuda_renew_leaf_cat_l2_.RawData(), host_cat_l2.data(), host_cat_l2.size(),
+                                          exec_stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);  // host_cat_l2 ends here
+    leaf_cat_l2 = cuda_renew_leaf_cat_l2_.RawDataReadOnly();
+  }
+  LaunchCalcLeafValuesGivenGradStat(cuda_tree, leaf_cat_l2);
   if (exec_stream != nullptr) {
     SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
   } else {

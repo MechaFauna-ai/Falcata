@@ -1225,6 +1225,31 @@ void CUDATree::AsConstantTree(double val, int count) {
   }
 }
 
+std::vector<int> CUDATree::LeafParentFeatures(cudaStream_t stream) const {
+  const size_t num_leaves = static_cast<size_t>(num_leaves_);
+  std::vector<int> features(num_leaves, -1);
+  if (num_leaves <= 1) {
+    return features;
+  }
+  std::vector<int> device_parent, device_feature;
+  const bool on_device = cuda_split_feature_inner_.Size() > 0;  // ToHost() clears it
+  if (on_device) {
+    device_parent.resize(num_leaves);
+    device_feature.resize(num_leaves - 1);
+    CopyFromCUDADeviceToHostAsync<int>(device_parent.data(), cuda_leaf_parent_.RawData(), num_leaves, stream,
+                                       __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int>(device_feature.data(), cuda_split_feature_inner_.RawData(), num_leaves - 1,
+                                       stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
+  const std::vector<int>& parent = on_device ? device_parent : leaf_parent_;
+  const std::vector<int>& feature = on_device ? device_feature : split_feature_inner_;
+  for (size_t leaf = 0; leaf < num_leaves; ++leaf) {
+    features[leaf] = feature[static_cast<size_t>(parent[leaf])];
+  }
+  return features;
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

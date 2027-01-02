@@ -29,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "categorical_leaf_l2.hpp"
 #include "cost_effective_gradient_boosting.hpp"
 #include "oblique_mhld_math.hpp"
 #include "serial_vector_leaf.hpp"
@@ -2556,6 +2557,7 @@ struct ObliviousCandidate {
 
 void SerialTreeLearner::TrainOblivious(Tree* tree) {
   Common::FunctionTimer fun_timer("SerialTreeLearner::TrainOblivious", global_timer);
+  oblivious_level_cat_l2_.clear();
   const int target_depth = std::max(1, std::min(config_->max_depth, 12));
   const int max_leaves = 1 << target_depth;
   const uint64_t tree_idx = oblivious_tree_counter_++;
@@ -3469,6 +3471,7 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     if (best.inner_feature < 0 || !(best.total_gain > config_->min_gain_to_split)) {
       break;
     }
+    oblivious_level_cat_l2_.push_back((best.is_categorical && best.use_cat_l2) ? config_->cat_l2 : 0.0);
     const double level_pen = oblivious_cegb_.PenaltyForFeature(best.real_feature);
     oblivious_cegb_.OnSplitSelected(best.real_feature, cegb_used_ptr, root_cnt);
 
@@ -5672,11 +5675,16 @@ void SerialTreeLearner::RenewQuantizedLeafOutputsCPU(Tree* tree,
       tree->SetLeafOutput(leaf_id, 0.0);
       continue;
     }
+    // the same L2 as in the split that made the leaf
+    const double cat_l2 =
+        config_->tree_growth == std::string("oblivious")
+            ? oblivious_level_cat_l2_[static_cast<size_t>(tree->leaf_depth(leaf_id) - 1)]
+            : CategoricalSplitL2(train_data_, config_, tree->split_feature_inner(tree->leaf_parent(leaf_id)));
     double output = FeatureHistogram::CalculateSplittedLeafOutput<true, true, false>(
         sum_g[static_cast<size_t>(leaf_id)],
         sum_h[static_cast<size_t>(leaf_id)],
         config_->lambda_l1,
-        config_->lambda_l2,
+        config_->lambda_l2 + cat_l2,
         config_->max_delta_step,
         0.0,
         cnt,

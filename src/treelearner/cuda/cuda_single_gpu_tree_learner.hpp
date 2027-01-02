@@ -1234,7 +1234,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void RenewDiscretizedTreeLeaves(CUDATree* cuda_tree);
 
-  void LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree);
+  /*! \brief leaf_cat_l2: per leaf, the L2 term to add to lambda_l2 (nullptr: none) */
+  void LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree, const double* leaf_cat_l2);
 
   /*! \brief Bottom-up post-pruning hook after ToHost/RebuildFromHostSplits and AddSplitGainOffset.
    *  Zero-cost no-op when config_->post_prune_gamma <= 0.0. */
@@ -2062,6 +2063,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   mutable CUDAVector<double> cuda_leaf_gradient_stat_buffer_;
   mutable CUDAVector<double> cuda_leaf_hessian_stat_buffer_;
+  /*! \brief per leaf, the cat_l2 of the split that made it, for quant_train_renew_leaf */
+  CUDAVector<double> cuda_renew_leaf_cat_l2_;
   mutable CUDAVector<data_size_t> cuda_leaf_count_stat_buffer_;
   mutable CUDAVector<ExactSumDigit> cuda_refit_exact_buffer_;
   mutable CUDAVector<unsigned int> cuda_refit_nonfin_buffer_;

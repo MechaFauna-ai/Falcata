@@ -1093,28 +1093,31 @@ void CUDASingleGPUTreeLearner::LaunchConstructBitsetForCategoricalSplitKernel(
 }
 
 // quant_train_renew_leaf: each leaf's output from the full-precision gradient sums of its rows, as the CPU
-// GradientDiscretizer::RenewIntGradTreeOutput computes it (L1 and max_delta_step, no path smoothing, no decay). The
+// SerialTreeLearner::RenewQuantizedLeafOutputsCPU computes it (L1, max_delta_step and the cat_l2 of the split that made
+// the leaf, no path smoothing, no decay). The
 // tree is not shrunk yet: GBDT applies the learning rate afterwards.
 __global__ void RenewLeafOutputKernel(const int num_leaves, const double* leaf_grad_stat_buffer,
                                       const double* leaf_hess_stat_buffer, const double lambda_l1,
-                                      const double lambda_l2, const double max_delta_step, double* leaf_value) {
+                                      const double lambda_l2, const double* leaf_cat_l2, const double max_delta_step,
+                                      double* leaf_value) {
   const int leaf_index = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
   if (leaf_index < num_leaves) {
+    const double l2 = lambda_l2 + (leaf_cat_l2 == nullptr ? 0.0 : leaf_cat_l2[leaf_index]);
     const double output = CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
-      leaf_grad_stat_buffer[leaf_index], leaf_hess_stat_buffer[leaf_index], lambda_l1, lambda_l2, 0.0,
+      leaf_grad_stat_buffer[leaf_index], leaf_hess_stat_buffer[leaf_index], lambda_l1, l2, 0.0,
       max_delta_step, 0, 0.0);
     // a leaf without rows (0 / 0) keeps a zero output instead of NaN
     leaf_value[leaf_index] = isnan(output) ? 0.0 : output;
   }
 }
 
-void CUDASingleGPUTreeLearner::LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree) {
+void CUDASingleGPUTreeLearner::LaunchCalcLeafValuesGivenGradStat(CUDATree* cuda_tree, const double* leaf_cat_l2) {
   const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (cuda_tree->num_leaves() + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) /
                         CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
   RenewLeafOutputKernel<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
     cuda_tree->num_leaves(), cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
-    config_->lambda_l1, config_->lambda_l2, config_->max_delta_step, cuda_tree->cuda_leaf_value_ref());
+    config_->lambda_l1, config_->lambda_l2, leaf_cat_l2, config_->max_delta_step, cuda_tree->cuda_leaf_value_ref());
 }
 
 // ---- linear tree ----

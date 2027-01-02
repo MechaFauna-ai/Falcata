@@ -29,6 +29,60 @@ def _leaf_values(node, out):
     return out
 
 
+@pytest.mark.parametrize("device_type", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "growth",
+    [
+        {"num_leaves": 15},
+        {"num_leaves": 31, "max_depth": 5},
+        {"num_leaves": 255, "max_depth": 12},
+        {"num_leaves": 63, "post_prune_gamma": 20.0},
+        {"num_leaves": 2, "max_depth": 1, "tree_growth": "oblivious"},
+        {"num_leaves": 31, "deterministic": True},
+    ],
+)
+def test_renewed_leaves_below_categorical_splits_keep_cat_l2(device_type, growth):
+    """Without cat_l2 the renewed leaves of rare categories are far too large."""
+    rng = np.random.default_rng(3)
+    n = 20000
+    X = np.column_stack([rng.integers(0, 60, n), rng.integers(0, 4, n), rng.integers(0, 3, n)]).astype(float)
+    y = (0.1 + X[:, 1] + X[:, 2]) * rng.standard_normal(60)[X[:, 0].astype(int)] + 0.3 * rng.standard_normal(n)
+    params = {
+        "objective": "regression",
+        "device_type": device_type,
+        "learning_rate": 1.0,
+        "lambda_l2": 2.0,
+        "cat_l2": 50.0,
+        "quant_mode": "fixedpoint",
+        "quant_train_renew_leaf": True,
+        "boost_from_average": False,
+        "verbose": -1,
+        **growth,
+    }
+    data = flc.Dataset(X, y, categorical_feature=[0, 2], params=params)
+    booster = flc.train(params, data, num_boost_round=1)
+    leaves = booster.predict(X, pred_leaf=True).ravel().astype(int)
+    parents = {}
+
+    def walk(node, feature):
+        if "leaf_index" in node:
+            parents[node["leaf_index"]] = (feature, node["leaf_value"])
+        else:
+            walk(node["left_child"], node["split_feature"])
+            walk(node["right_child"], node["split_feature"])
+
+    walk(booster.dump_model()["tree_info"][0]["tree_structure"], -1)
+    # feature 2 has so few categories that they are split one at a time, which does not use cat_l2
+    seen = {feature for feature, _ in parents.values()}
+    assert 0 in seen
+    for leaf, (feature, value) in parents.items():
+        rows = y[leaves == leaf].astype(np.float32).astype(np.float64)
+        if len(rows) == 0:
+            continue  # symmetric trees only
+        expected = rows.sum() / (len(rows) + 2.0 + (50.0 if feature == 0 else 0.0))
+        np.testing.assert_allclose(value, expected, rtol=1e-5, atol=1e-7)
+
+
 @pytest.mark.parametrize("quant_mode", ["stochastic", "fixedpoint"])
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize(
