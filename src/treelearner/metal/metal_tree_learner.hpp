@@ -9,6 +9,7 @@
 #include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -34,6 +35,24 @@ namespace metal {
 class MetalAdvancedModes;
 class MetalLeafOps;
 }  // namespace metal
+
+/*!
+ * \brief A numerical feature with more than 256 bins as several columns of at most 256, one per range of thresholds
+ * (MetalTreeLearner::SplitsWideFeatures). A column holds clamp(bin - first, 0, cnt): "bin <= first + t" is the same
+ * as "value <= t" for every t < cnt, so each column is an ordinary feature that offers its share of the thresholds.
+ * Missing values keep a last bin of their own.
+ */
+struct WideColumn {
+  uint32_t first = 0u;  // the column's first threshold
+  uint32_t cnt = 0u;    // its thresholds
+  uint32_t nan_bin = 0u;  // the feature's bin for missing values; 0: none
+
+  uint32_t num_bin() const { return cnt + (nan_bin > 0u ? 2u : 1u); }
+  uint32_t threshold(uint32_t t) const {
+    // All values to the left and only missing ones to the right
+    return (nan_bin > 0u && t >= cnt) ? nan_bin - 1u : first + t;
+  }
+};
 
 /*!
  * \brief Apple Silicon Metal GPU-accelerated tree learner.
@@ -147,6 +166,14 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief Set how many levels the next best-first tree gets; false if the last one needs more */
   bool UpdateBestFirstLevels();
 
+  /*! \brief Whether features with more than 256 bins can become several GPU columns (WideColumn) */
+  bool SplitsWideFeatures() const;
+  void StopSplittingWideFeatures();
+  bool IsWideColumn(uint32_t gpu_feat) const;
+  void ExtractGpuColumn(uint32_t gpu_feat, uint8_t* out) const;
+  /*! \brief Whether trees of several classes can grow at once, for trainers that do not need Train() as fallback */
+  bool GrowsConcurrently() const;
+
   /*! \brief Whether nodes search random features that the GPU can draw (feature_fraction_bynode and nothing else) */
   bool SamplesFeaturesByNode() const;
 
@@ -236,6 +263,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   // Mapping between Dataset inner features [0..num_features_-1] and GPU features [0..gpu_num_features_-1]
   std::vector<int32_t> feat_to_gpu_;
   std::vector<int32_t> gpu_to_feat_;
+  bool splits_wide_features_ = false;
+  bool wide_columns_allowed_ = true;
+  std::vector<WideColumn> wide_columns_;  // per GPU feature, if splits_wide_features_
   std::vector<int32_t> wide_feats_;
   std::vector<std::vector<uint32_t>> wide_cols_;
 

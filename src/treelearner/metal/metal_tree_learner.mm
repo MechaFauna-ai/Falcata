@@ -268,6 +268,19 @@ void ExtractSingleFeatureU32(const Dataset* ds, int inner_feat, data_size_t num_
   }
 }
 
+// The columns of a feature with more than 256 bins
+inline std::vector<WideColumn> CutWideFeature(const BinMapper* bm) {
+  const uint32_t nb = static_cast<uint32_t>(bm->num_bin());
+  const uint32_t nan_bin = (bm->missing_type() == MissingType::NaN) ? nb - 1u : 0u;
+  const uint32_t thresholds = nb - (nan_bin > 0u ? 2u : 1u);
+  const uint32_t per_column = (nan_bin > 0u) ? 254u : 255u;
+  std::vector<WideColumn> columns;
+  for (uint32_t first = 0u; first < thresholds; first += per_column) {
+    columns.push_back({first, std::min(per_column, thresholds - first), nan_bin});
+  }
+  return columns;
+}
+
 inline bool FindInBitsetU32(const uint32_t* bits, int n_words, uint32_t val) {
   int word = static_cast<int>(val >> 5);
   if (word >= n_words) return false;
@@ -796,6 +809,8 @@ void MetalTreeLearner::AttachSharedDatasetFrom(const MetalTreeLearner* src) {
   gpu_to_feat_ = src->gpu_to_feat_;
   wide_feats_ = src->wide_feats_;
   wide_cols_ = src->wide_cols_;
+  splits_wide_features_ = src->splits_wide_features_;
+  wide_columns_ = src->wide_columns_;
   host_feat_metas_ = src->host_feat_metas_;
 
   metal_->tiled_bins = src->metal_->tiled_bins;
@@ -858,6 +873,11 @@ void MetalTreeLearner::PresizeDeviceTreeBuffers() {
 }
 
 bool MetalTreeLearner::MulticlassConcurrentSupported() const {
+  // Trees that turn out to need int64 histograms would need other columns; Train() can switch to those.
+  return !splits_wide_features_ && GrowsConcurrently();
+}
+
+bool MetalTreeLearner::GrowsConcurrently() const {
   if (wide_mode_requested_ || wide_learner_ != nullptr ||
       num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u ||
       !wide_feats_.empty() || has_sparse_cols_ || has_subbyte_cols_) {
@@ -903,7 +923,7 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
 
 bool MetalTreeLearner::RoundsSupported() const {
   // int64 histograms, error feedback, and leaf values that need more than the split's own sums stay with Train().
-  return MulticlassConcurrentSupported() && config_->quant_mode == std::string("none") &&
+  return GrowsConcurrently() && config_->quant_mode == std::string("none") &&
          !config_->use_quantized_grad && config_->path_smooth <= kEpsilon && config_->num_leaves > 1 &&
          config_->post_prune_gamma <= 0.0 && num_data_ >= 2 * std::max(1, config_->min_data_in_leaf) &&
          full_train_data_ == train_data_ && used_data_indices_ == nullptr;
@@ -912,7 +932,7 @@ bool MetalTreeLearner::RoundsSupported() const {
 bool MetalTreeLearner::ForestConcurrentSupported() const {
   if (wide_mode_requested_ || wide_learner_ != nullptr ||
       num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u ||
-      !wide_feats_.empty() || has_sparse_cols_ || has_subbyte_cols_) {
+      !wide_feats_.empty() || splits_wide_features_ || has_sparse_cols_ || has_subbyte_cols_) {
     return false;
   }
   if (config_ == nullptr || cegb_ != nullptr || forced_split_json_ != nullptr ||
@@ -1192,6 +1212,9 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
     shared_dataset_src_ = nullptr;
     ExtractDatasetToMetal();
   }
+  if (splits_wide_features_ && train_data_ != nullptr && !SplitsWideFeatures()) {
+    StopSplittingWideFeatures();
+  }
   if (leaves_changed) {
     best_split_per_leaf_.resize(config_->num_leaves);
     leaf_begin_.assign(config_->num_leaves, 0);
@@ -1440,9 +1463,30 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
   // strictly aligned with active_gpu_feats even when sparse or sub-byte candidates were demoted.
   std::sort(dense_feats.begin(), dense_feats.end());
 
+  // Whole trees need every feature on the GPU, and no compressed columns.
+  splits_wide_features_ = !wide_feats_.empty() && sparse_extracts.empty() && subbyte_extracts.empty() &&
+                          SplitsWideFeatures();
+  if (splits_wide_features_) {
+    dense_feats.insert(dense_feats.end(), wide_feats_.begin(), wide_feats_.end());
+    std::sort(dense_feats.begin(), dense_feats.end());
+    wide_feats_.clear();
+  } else if (!wide_feats_.empty() && num_data_ > 0) {
+    Log::Warning("MetalTreeLearner: %d features have more than 256 bins and are searched on the CPU, which is "
+                 "slower. max_bin=255 keeps them on the GPU.", static_cast<int>(wide_feats_.size()));
+  }
+  wide_columns_.clear();
+
   for (int f : dense_feats) {
     feat_to_gpu_[f] = static_cast<int32_t>(gpu_to_feat_.size());
-    gpu_to_feat_.push_back(f);
+    if (splits_wide_features_) {
+      const BinMapper* bm = train_data_->FeatureBinMapper(f);
+      const std::vector<WideColumn> cut =
+          (bm->num_bin() > 256) ? CutWideFeature(bm) : std::vector<WideColumn>(1);  // cnt 0: the feature itself
+      wide_columns_.insert(wide_columns_.end(), cut.begin(), cut.end());
+      gpu_to_feat_.insert(gpu_to_feat_.end(), cut.size(), f);
+    } else {
+      gpu_to_feat_.push_back(f);
+    }
   }
   num_dense_gpu_features_ = static_cast<uint32_t>(gpu_to_feat_.size());
   for (const auto& se : sparse_extracts) {
@@ -1516,6 +1560,11 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
       metas[g].real_feat = static_cast<uint32_t>(train_data_->RealFeatureIndex(f));
       metas[g].monotone_type = static_cast<int32_t>(host_feat_metas_[f].monotone_type);
       metas[g].inner_feat = static_cast<uint32_t>(f);
+      if (IsWideColumn(g)) {
+        metas[g].num_bin = wide_columns_[g].num_bin();
+        metas[g].default_bin = 0u;
+        common_bins[g] = 0u;
+      }
     }
     skips_common_bins_ = 2u * num_skipping >= gpu_num_features_;
 
@@ -1545,10 +1594,27 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
         #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
         for (uint32_t g = 0; g < num_dense_gpu_features_; ++g) {
           uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
-          ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g], num_data_, col);
+          ExtractGpuColumn(g, col);
           for (uint32_t k = static_cast<uint32_t>(num_data_); k < n_pad_; ++k) {
             col[k] = 0u;
           }
+        }
+        if (splits_wide_features_) {
+          // Most columns of a wide feature hold one of their two end values nearly everywhere.
+          uint32_t num_wide_skipping = 0u;
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1) reduction(+:num_wide_skipping)
+          for (uint32_t g = 0; g < num_dense_gpu_features_; ++g) {
+            if (!IsWideColumn(g)) continue;
+            const uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
+            std::array<data_size_t, 256> count{};
+            for (data_size_t r = 0; r < num_data_; ++r) ++count[col[r]];
+            const auto most = std::max_element(count.begin(), count.end());
+            if (static_cast<double>(*most) >= kMinCommonBinShare * num_data_) {
+              common_bins[g] = static_cast<uint32_t>(most - count.begin()) | 0x100u;
+              ++num_wide_skipping;
+            }
+          }
+          skips_common_bins_ = 2u * (num_skipping + num_wide_skipping) >= gpu_num_features_;
         }
         constexpr data_size_t kRowTile = 4096;
         const uint32_t n_tiles = static_cast<uint32_t>((num_data_ + kRowTile - 1) / kRowTile);
@@ -1610,8 +1676,7 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
             const uint32_t g0 = fg * 8u;
             const uint32_t nfeat = std::min(8u, num_dense_gpu_features_ - g0);
             for (uint32_t df = 0u; df < nfeat; ++df) {
-              ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g0 + df], num_data_,
-                                     tmp.data() + static_cast<size_t>(df) * num_data_);
+              ExtractGpuColumn(g0 + df, tmp.data() + static_cast<size_t>(df) * num_data_);
             }
             uint64_t* dst64 = tiled64 + static_cast<size_t>(fg) * n_pad_;
             for (data_size_t r = 0; r < num_data_; ++r) {
@@ -1732,6 +1797,26 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
       wide_cols_[wi].resize(static_cast<size_t>(num_data_));
       ExtractSingleFeatureU32(train_data_, wide_feats_[wi], num_data_, wide_cols_[wi].data());
     }
+  }
+}
+
+bool MetalTreeLearner::IsWideColumn(uint32_t g) const {
+  return splits_wide_features_ && wide_columns_[g].cnt > 0u;
+}
+
+void MetalTreeLearner::ExtractGpuColumn(uint32_t g, uint8_t* out) const {
+  if (!IsWideColumn(g)) {
+    ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g], num_data_, out);
+    return;
+  }
+  const WideColumn column = wide_columns_[g];
+  std::vector<uint32_t> bins(static_cast<size_t>(num_data_));
+  ExtractSingleFeatureU32(train_data_, gpu_to_feat_[g], num_data_, bins.data());
+  for (data_size_t r = 0; r < num_data_; ++r) {
+    const uint32_t bin = bins[r];
+    out[r] = static_cast<uint8_t>(
+        (column.nan_bin > 0u && bin == column.nan_bin) ? column.cnt + 1u
+                                                       : std::min(bin - std::min(bin, column.first), column.cnt));
   }
 }
 
@@ -3385,6 +3470,43 @@ uint32_t MetalTreeLearner::MaxLevels() const {
   return static_cast<uint32_t>(config_->max_depth > 0 ? std::min(config_->max_depth, deepest) : deepest);
 }
 
+bool MetalTreeLearner::SplitsWideFeatures() const {
+  // Only the kernels that grow whole trees know these columns.
+  if (!wide_columns_allowed_ || config_ == nullptr || num_data_ <= 0 || num_data_ > kMaxI32HistRows ||
+      config_->tree_growth != std::string("leaf_wise") || !GrowsByLevels() ||
+      CostEfficientGradientBoosting::IsEnable(config_) || forced_split_json_ != nullptr || config_->honest ||
+      config_->linear_tree || config_->pgbm_leaf_variance || config_->extra_trees ||
+      config_->era_split_mode != std::string("none") || config_->split_axis != std::string("axis_aligned") ||
+      config_->missing_value_policy != std::string("default_direction") || col_sampler_.samples_by_node() ||
+      (!config_->monotone_constraints.empty() &&
+       config_->monotone_constraints_method != std::string("basic"))) {
+    return false;
+  }
+  size_t columns = 0;
+  for (int f = 0; f < num_features_; ++f) {
+    const BinMapper* bm = train_data_->FeatureBinMapper(f);
+    if (bm->num_bin() <= 256) {
+      ++columns;
+      continue;
+    }
+    if (bm->bin_type() != BinType::NumericalBin || bm->missing_type() == MissingType::Zero) return false;
+    columns += CutWideFeature(bm).size();
+  }
+  const size_t memory = metal::MetalContext::Instance().RecommendedMaxWorkingSetSize();
+  const size_t hist_bytes = static_cast<size_t>(MaxLevelLeaves(!DeviceTreeIsComplete(*config_))) * columns * 2048ULL;
+  return 2ULL * columns * static_cast<size_t>(num_data_) <= memory / 8 && hist_bytes <= memory / 16;
+}
+
+void MetalTreeLearner::StopSplittingWideFeatures() {
+  Log::Warning("MetalTreeLearner: features with more than 256 bins are searched on the CPU from here on, because "
+               "this training no longer grows whole trees on the GPU.");
+  wide_columns_allowed_ = false;
+  shared_dataset_src_ = nullptr;
+  ExtractDatasetToMetal();
+  allocated_hist_leaves_ = 0;
+  AllocateHistBuffers(config_->num_leaves);
+}
+
 bool MetalTreeLearner::SamplesFeaturesByNode() const {
   return config_->feature_fraction_bynode < 1.0 && !col_sampler_.level_sampling() &&
          !col_sampler_.has_interaction_constraints() && !col_sampler_.has_custom_bynode_sampling();
@@ -4463,6 +4585,8 @@ void MetalTreeLearner::CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_c
     const int parent_leaf = static_cast<int>(rec.parent_leaf);
     const int inner_f = gpu_to_feat_[rec.split_gpu_feat];
     const int real_f = train_data_->RealFeatureIndex(inner_f);
+    const uint32_t threshold = IsWideColumn(rec.split_gpu_feat)
+                                   ? wide_columns_[rec.split_gpu_feat].threshold(rec.threshold) : rec.threshold;
     const data_size_t lcnt = static_cast<data_size_t>(rec.left_count);
     const data_size_t rcnt = static_cast<data_size_t>(rec.right_count);
     const data_size_t pcnt = lcnt + rcnt;
@@ -4579,8 +4703,8 @@ void MetalTreeLearner::CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_c
     int actual_right = -1;
     if (!is_cat) {
       actual_right = tree_ptr->Split(
-          parent_leaf, inner_f, real_f, rec.threshold,
-          train_data_->RealThreshold(inner_f, rec.threshold),
+          parent_leaf, inner_f, real_f, threshold,
+          train_data_->RealThreshold(inner_f, threshold),
           left_out, right_out, lcnt, rcnt,
           lh_d - kEpsilon, rh_d - kEpsilon,
           static_cast<float>(split_gain + config_->min_gain_to_split),
@@ -5946,7 +6070,9 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
     if (!is_feat_used[f]) continue;
     int32_t g = feat_to_gpu_[f];
     if (g >= 0) {
-      active_gpu_feats->push_back(static_cast<uint32_t>(g));
+      for (uint32_t c = static_cast<uint32_t>(g); c < gpu_num_features_ && gpu_to_feat_[c] == f; ++c) {
+        active_gpu_feats->push_back(c);
+      }
     } else {
       active_wide_feats->push_back(f);
     }
@@ -7109,6 +7235,14 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
 
   bool use_device_tree = false;
   PrepareTreeGradients(gradients, hessians, allow_device_tree_base, &use_device_tree);
+  if (splits_wide_features_ && !use_device_tree) {
+    // int64 histograms, say. The tree starts over with the same features.
+    StopSplittingWideFeatures();
+    next_tree_feature_sample_ = col_sampler_.used_feature_indices();
+    has_next_tree_feature_sample_ = true;
+    --tree_counter_;
+    return Train(gradients, hessians, is_first_tree);
+  }
   const bool use_complete_device_tree = use_device_tree && allow_complete_device_tree;
   const bool use_selective_device_tree = use_device_tree && allow_selective_device_tree;
 
