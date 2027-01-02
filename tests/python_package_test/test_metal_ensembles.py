@@ -189,7 +189,9 @@ def test_metal_ensemble_binary_cv_es_oof_imbalance_and_auto() -> None:
     # Cross-device training parity: int32-quantized histograms and float32 GPU split gains vs CPU
     # float64 can flip near-tied cross-feature splits (~4e-6 gain delta on member 2 tree 0) or
     # non-constant-hessian min_data_in_leaf count rounding; assert tight OOF, p99, corr, and logloss parity.
-    # The best iteration itself is not compared: the validation loss is flat there, so a tiny difference moves it far.
+    # Compare the best validation loss, not the iteration: on the CPU, iterations 24 and 28 differ by only 3e-5.
+    best_m, best_c = (float(np.min(np.mean(e.valid_metrics_, axis=1))) for e in (ens_mean_m, ens_mean_c))
+    assert abs(best_m - best_c) < 0.01
     oof_diff = np.abs(ens_mean_m.oof_predictions_ - ens_mean_c.oof_predictions_)
     assert float(np.mean(oof_diff)) < 0.04
     assert float(np.percentile(oof_diff, 99)) < 0.15
