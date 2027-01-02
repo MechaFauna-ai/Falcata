@@ -3517,7 +3517,8 @@ void MetalTreeLearner::StopSplittingWideFeatures() {
 
 bool MetalTreeLearner::TilesRoot(uint32_t num_active) const {
   const bool contiguous = compact_active_ || num_active == gpu_num_features_;
-  return contiguous && (skips_common_bins_ || (leaf_count_[0] >= 200000 && !use_packed16_));
+  return contiguous && (skips_common_bins_ ||
+                        ((leaf_count_[0] >= 200000 || num_active >= 320u) && !use_packed16_));
 }
 
 bool MetalTreeLearner::SamplesFeaturesByNode() const {
