@@ -491,6 +491,8 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_reduce_best_leaf{"reduce_best_split_per_leaf"};
   LazyMetalPSO pso_reduce_rescore_best_leaf{"reduce_and_rescore_best_split_per_leaf"};
   LazyMetalPSO pso_dev_part_plan{"dev_part_plan_level"};
+  LazyMetalPSO pso_round_build_nodes{"round_build_nodes"};
+  LazyMetalPSO pso_round_add_scores_by_row{"round_add_scores_by_row"};
   LazyMetalPSO pso_dev_clear_levels{"dev_clear_levels"};
   LazyMetalPSO pso_dev_select_best_first{"dev_select_best_first"};
   LazyMetalPSO pso_dev_finish_best_first{"dev_finish_best_first"};
@@ -567,6 +569,9 @@ struct MetalTreeLearner::MetalBuffers {
   id<MTLBuffer> dev_best_first_splits = nil;
   id<MTLBuffer> dev_best_first_leaves = nil;
   id<MTLBuffer> dev_best_first_heap = nil;
+  id<MTLBuffer> round_nodes = nil;  // round_build_nodes
+  id<MTLBuffer> round_leaf_out = nil;
+  id<MTLBuffer> round_links = nil;
   id<MTLBuffer> dev_node_masks = nil;  // feature_fraction_bynode: one bit per leaf of a level and active feature
   id<MTLBuffer> dev_part_tasks = nil;
   id<MTLBuffer> dev_part_tiles = nil;
@@ -1893,6 +1898,9 @@ void MetalTreeLearner::AllocateDeviceTreeBuffers(int max_leaves, data_size_t num
   EnsurePrivateBuffer(metal_->dev, metal_->dev_best_first_splits, grown * sizeof(metal::MetalBestFirstNode));
   EnsurePrivateBuffer(metal_->dev, metal_->dev_best_first_leaves, grown * sizeof(metal::MetalBestFirstNode));
   EnsurePrivateBuffer(metal_->dev, metal_->dev_best_first_heap, grown * 4ULL * sizeof(float));
+  EnsurePrivateBuffer(metal_->dev, metal_->round_nodes, static_cast<size_t>(max_leaves) * 8ULL * sizeof(uint32_t));
+  EnsurePrivateBuffer(metal_->dev, metal_->round_leaf_out, static_cast<size_t>(max_leaves) * 2ULL * sizeof(float));
+  EnsurePrivateBuffer(metal_->dev, metal_->round_links, static_cast<size_t>(max_leaves) * sizeof(int32_t));
   const size_t mask_words = SamplesFeaturesByNode() ? ml * ((gpu_num_features_ + 31ULL) / 32ULL) : 1ULL;
   EnsurePrivateBuffer(metal_->dev, metal_->dev_node_masks, mask_words * sizeof(uint32_t));
   EnsurePrivateBuffer(metal_->dev, metal_->dev_part_tasks, ml * sizeof(metal::MetalDevPartTask));
@@ -3507,6 +3515,11 @@ void MetalTreeLearner::StopSplittingWideFeatures() {
   AllocateHistBuffers(config_->num_leaves);
 }
 
+bool MetalTreeLearner::TilesRoot(uint32_t num_active) const {
+  const bool contiguous = compact_active_ || num_active == gpu_num_features_;
+  return contiguous && (skips_common_bins_ || (leaf_count_[0] >= 200000 && !use_packed16_));
+}
+
 bool MetalTreeLearner::SamplesFeaturesByNode() const {
   return config_->feature_fraction_bynode < 1.0 && !col_sampler_.level_sampling() &&
          !col_sampler_.has_interaction_constraints() && !col_sampler_.has_custom_bynode_sampling();
@@ -3562,6 +3575,8 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
       neg_inf, 0.0f, pos_inf, 0.0f, root_mpen, 0u, 0u, 0u};
 
   uint32_t B0 = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 200u / std::max(1u, num_active)));
+  // Much data: keep every GPU core busy. The tiled kernel takes eight features at once.
+  if (TilesRoot(num_active)) B0 = std::max(1u, std::min(32u, 160u / ((num_active + 7u) / 8u)));
   if (leaf_count_[0] < 32768) B0 = 1u;
 
   auto* lvl0 = reinterpret_cast<metal::MetalDevLevelState*>(metal_->dev_level_state.contents);
@@ -3786,7 +3801,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     // 1. Histogram + optional partial reduction
-    if (d == 0u && root_implicit_iota_ && has_col_bins_ && !(skips_common_bins_ && is_contig_active)) {
+    if (d == 0u && root_implicit_iota_ && has_col_bins_ && !TilesRoot(num_active)) {
       metal::MetalHistDispatchParams hp0{
           static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
           num_active, 1u, B0, 1u, flush_iters, const_hess_u, 1u, 0u, 0u};
@@ -4068,7 +4083,7 @@ bool MetalTreeLearner::EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc
   switch (stage) {
     case 0: {
     // 1. Root histogram
-    if (root_implicit_iota_ && has_col_bins_ && !(skips_common_bins_ && is_contig_active)) {
+    if (root_implicit_iota_ && has_col_bins_ && !TilesRoot(num_active)) {
       metal::MetalHistDispatchParams hp0{
           static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
           num_active, 1u, B0, 1u, flush_iters, const_hess_u, 1u, 0u, 0u};
@@ -4423,6 +4438,7 @@ bool MetalTreeLearner::EncodeFinishBestFirst(id<MTLComputeCommandEncoder> enc, c
   [enc setBuffer:metal_->dev_best_first_heap offset:0 atIndex:9];
   lane.BindConfig(enc, 10);
   [enc setBytes:&is_last_level length:sizeof(is_last_level) atIndex:11];
+  [enc setBuffer:metal_->round_leaf_out offset:0 atIndex:12];
   [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   return true;
 }
@@ -8407,6 +8423,8 @@ struct MetalRoundTrainer::Impl {
   static constexpr int kScoreBuffers = kRoundsInFlight + 1;
   static constexpr data_size_t kBlockRows = 4096;
   static constexpr int kCalmRounds = 3;
+  // From here on, memory in order is worth more steps per row (round_add_scores_by_row).
+  static constexpr data_size_t kMinRowsToAddByRow = 1000000;
   // Rows x features x levels of one command buffer; macOS stops buffers that run for seconds.
   static constexpr double kMaxCommandBufferWork = 4e10;
 
@@ -8728,30 +8746,61 @@ struct MetalRoundTrainer::Impl {
 
         MetalTreeLearner::EncodeDeviceTrees(enc, lane_ptrs, complete, true);
 
-        [enc setComputePipelineState:m.pso_round_plan_scores];
-        for (int i = 0; i < count; ++i) {
-          const auto& b = *slots[i]->metal_;
-          [enc setBuffer:b.dev_leaf_state offset:0 atIndex:0];
-          [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:1];
-          [enc setBuffer:b.dev_part_tiles offset:0 atIndex:2];
-          [enc setBuffer:b.dev_indirect_args offset:0 atIndex:3];
-          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
-        }
-        barrier();
-        [enc setComputePipelineState:m.pso_round_add_scores];
-        for (int i = 0; i < count; ++i) {
-          const auto& b = *slots[i]->metal_;
-          [enc setBuffer:score_in offset:0 atIndex:0];
-          [enc setBuffer:score_out offset:0 atIndex:1];
-          [enc setBuffer:b.indices_a offset:0 atIndex:2];
-          [enc setBuffer:b.indices_b offset:0 atIndex:3];
-          [enc setBuffer:b.dev_leaf_state offset:0 atIndex:4];
-          [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:5];
-          [enc setBuffer:b.dev_part_tiles offset:0 atIndex:6];
-          [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:7];
-          [enc dispatchThreadgroupsWithIndirectBuffer:b.dev_indirect_args
-                                 indirectBufferOffset:0
-                                threadsPerThreadgroup:group];
+        if (main()->has_col_bins_ && num_data >= kMinRowsToAddByRow) {
+          [enc setComputePipelineState:m.pso_round_build_nodes];
+          for (int i = 0; i < count; ++i) {
+            const auto& b = *slots[i]->metal_;
+            [enc setBuffer:b.dev_tree_splits offset:0 atIndex:0];
+            [enc setBuffer:b.dev_leaf_state offset:0 atIndex:1];
+            [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:2];
+            [enc setBuffer:b.feat_meta offset:0 atIndex:3];
+            [enc setBuffer:b.round_nodes offset:0 atIndex:4];
+            [enc setBuffer:b.round_leaf_out offset:0 atIndex:5];
+            [enc setBuffer:b.round_links offset:0 atIndex:6];
+            lanes[i].BindConfig(enc, 7);
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+          }
+          barrier();
+          [enc setComputePipelineState:m.pso_round_add_scores_by_row];
+          for (int i = 0; i < count; ++i) {
+            const auto& b = *slots[i]->metal_;
+            [enc setBuffer:score_in offset:0 atIndex:0];
+            [enc setBuffer:score_out offset:0 atIndex:1];
+            [enc setBuffer:b.col_bins offset:0 atIndex:2];
+            [enc setBuffer:b.round_nodes offset:0 atIndex:3];
+            [enc setBuffer:b.round_leaf_out offset:0 atIndex:4];
+            [enc setBuffer:b.dev_tree_cat_bitsets offset:0 atIndex:5];
+            [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:6];
+            [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:7];
+            [enc setBytes:&slots[i]->n_pad_ length:sizeof(uint32_t) atIndex:8];
+            [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(num_data), 1, 1) threadsPerThreadgroup:group];
+          }
+        } else {
+          [enc setComputePipelineState:m.pso_round_plan_scores];
+          for (int i = 0; i < count; ++i) {
+            const auto& b = *slots[i]->metal_;
+            [enc setBuffer:b.dev_leaf_state offset:0 atIndex:0];
+            [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:1];
+            [enc setBuffer:b.dev_part_tiles offset:0 atIndex:2];
+            [enc setBuffer:b.dev_indirect_args offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+          }
+          barrier();
+          [enc setComputePipelineState:m.pso_round_add_scores];
+          for (int i = 0; i < count; ++i) {
+            const auto& b = *slots[i]->metal_;
+            [enc setBuffer:score_in offset:0 atIndex:0];
+            [enc setBuffer:score_out offset:0 atIndex:1];
+            [enc setBuffer:b.indices_a offset:0 atIndex:2];
+            [enc setBuffer:b.indices_b offset:0 atIndex:3];
+            [enc setBuffer:b.dev_leaf_state offset:0 atIndex:4];
+            [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:5];
+            [enc setBuffer:b.dev_part_tiles offset:0 atIndex:6];
+            [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:7];
+            [enc dispatchThreadgroupsWithIndirectBuffer:b.dev_indirect_args
+                                   indirectBufferOffset:0
+                                  threadsPerThreadgroup:group];
+          }
         }
         barrier();
         for (int i = 0; i < count; ++i) {

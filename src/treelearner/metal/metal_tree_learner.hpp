@@ -174,6 +174,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief Whether trees of several classes can grow at once, for trainers that do not need Train() as fallback */
   bool GrowsConcurrently() const;
 
+  /*! \brief Whether the root histogram comes from the tiled kernel of the other levels, not from the one by column */
+  bool TilesRoot(uint32_t num_active) const;
+
   /*! \brief Whether nodes search random features that the GPU can draw (feature_fraction_bynode and nothing else) */
   bool SamplesFeaturesByNode() const;
 

@@ -4302,6 +4302,7 @@ kernel void dev_finish_best_first(
     device float4* heap [[buffer(9)]],
     constant MetalDevTreeConfig& cfg [[buffer(10)]],
     constant uint& is_last_level [[buffer(11)]],
+    device float2* leaf_out [[buffer(12)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
@@ -4329,6 +4330,11 @@ kernel void dev_finish_best_first(
       bf_splits[at].kept = 1u;
       const uint child[2] = {bf_splits[at].left, bf_splits[at].right};
       for (uint c = 0u; c < 2u; ++c) {
+        // Output of the child as a finished leaf; written again further down if the child's own split is kept
+        const uint grown_leaf = (c == 0u) ? grown[at].parent_leaf : at + 1u;
+        leaf_out[c == 0u ? leaf : kept] =
+            (child[c] == kNoNode) ? float2(leaf_state[grown_leaf].parent_out_hi, leaf_state[grown_leaf].parent_out_lo)
+                                  : float2(bf_splits[child[c]].out_hi, bf_splits[child[c]].out_lo);
         if (child[c] == kNoNode) continue;
         bf_push(heap, size, float4(bf_splits[child[c]].gain_hi, bf_splits[child[c]].gain_lo,
                                    as_type<float>(c == 0u ? leaf : kept), as_type<float>(child[c])));
@@ -7440,6 +7446,90 @@ kernel void round_quantize(
     blocks[tgid].small_cnt_g = c.x;
     blocks[tgid].small_cnt_h = c.y;
   }
+}
+
+// The finished tree as nodes, for round_add_scores_by_row. Also the output of every leaf, which leaf-wise growth by
+// levels has already put there (dev_finish_best_first) because it numbers its leaves differently.
+struct MetalRoundNode {
+  uint feat;
+  uint threshold;
+  uint num_bin;
+  uint default_bin;
+  uint modes;  // missing_mode | default_left << 8 | is_categorical << 9
+  int left;    // a node, or ~leaf
+  int right;
+  uint pad;
+};
+
+kernel void round_build_nodes(
+    device const MetalDevSplitRecord* splits [[buffer(0)]],
+    device const MetalDevLeafState* leaf_state [[buffer(1)]],
+    device const MetalDevTreeCtrl* ctrl [[buffer(2)]],
+    device const MetalFeatMeta* feat_meta [[buffer(3)]],
+    device MetalRoundNode* nodes [[buffer(4)]],
+    device float2* leaf_out [[buffer(5)]],
+    device int* link [[buffer(6)]],
+    constant MetalDevTreeConfig& cfg [[buffer(7)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  if (tid != 0u) return;
+  const uint num_splits = ctrl->num_splits_recorded;
+  // link[leaf]: where the tree points to that leaf, as node * 2 + side
+  for (uint s = 0u; s < num_splits; ++s) {
+    const MetalDevSplitRecord r = splits[s];
+    const MetalFeatMeta fm = feat_meta[r.split_gpu_feat];
+    if (s > 0u) {
+      const int from = link[r.parent_leaf];
+      if ((from & 1) != 0) nodes[from >> 1].right = (int)s;
+      else nodes[from >> 1].left = (int)s;
+    }
+    nodes[s] = {r.split_gpu_feat, r.threshold, fm.num_bin, fm.default_bin,
+                fm.missing_mode | (r.default_left << 8) | ((fm.is_categorical != 0u ? 1u : 0u) << 9),
+                ~(int)r.parent_leaf, ~(int)(s + 1u), 0u};
+    link[r.parent_leaf] = (int)(s * 2u);
+    link[s + 1u] = (int)(s * 2u + 1u);
+  }
+  if (cfg.best_first_splits == 0u) {
+    for (uint l = 0u; l <= num_splits; ++l) leaf_out[l] = float2(leaf_state[l].parent_out_hi, leaf_state[l].parent_out_lo);
+  }
+}
+
+// Adds the outputs of a tree by sending every row through it: more steps than round_add_scores, which goes leaf by
+// leaf, but memory is read and written in order.
+kernel void round_add_scores_by_row(
+    device const float2* score_in [[buffer(0)]],
+    device float2* score_out [[buffer(1)]],
+    device const uchar* col_bins [[buffer(2)]],
+    device const MetalRoundNode* nodes [[buffer(3)]],
+    device const float2* leaf_out [[buffer(4)]],
+    device const uint* cat_bitsets [[buffer(5)]],
+    device const MetalDevTreeCtrl* ctrl [[buffer(6)]],
+    constant MetalRoundParams& p [[buffer(7)]],
+    constant uint& n_pad [[buffer(8)]],
+    uint row [[thread_position_in_grid]])
+{
+  const float2 v = score_in[(ulong)p.class_id * p.num_data + row];
+  dd s = {v.x, v.y};
+  if (ctrl->did_any_split != 0u) {
+    int at = 0;
+    while (at >= 0) {
+      const MetalRoundNode node = nodes[at];
+      const uint bin = col_bins[(ulong)node.feat * n_pad + row];
+      bool left;
+      if ((node.modes >> 9) != 0u) {
+        left = ((cat_bitsets[(uint)at * 8u + (bin >> 5)] >> (bin & 31u)) & 1u) != 0u;
+      } else {
+        const uint mode = node.modes & 0xFFu;
+        const bool missing = (mode == 0u && bin == node.default_bin) ||
+                             ((mode == 1u || mode == 3u) && bin + 1u == node.num_bin);
+        left = missing ? ((node.modes >> 8) & 1u) != 0u : bin <= node.threshold;
+      }
+      at = left ? node.left : node.right;
+    }
+    const float2 out = leaf_out[~at];
+    s = dd_add(s, dd_mul({out.x, out.y}, {p.rate_hi, p.rate_lo}));
+  }
+  score_out[(ulong)p.class_id * p.num_data + row] = float2(s.hi, s.lo);
 }
 
 // Cuts the rows of the finished leaves into tiles for round_add_scores.
