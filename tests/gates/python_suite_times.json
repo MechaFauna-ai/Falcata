@@ -165,7 +165,6 @@
     "tests/python_package_test/test_cuda_linear_determinism.py": 15,
     "tests/python_package_test/test_cuda_linear_nan_fallback.py": 1,
     "tests/python_package_test/test_cuda_linear_refit.py": 3,
-    "tests/python_package_test/test_cuda_max_num_leaves.py": 64,
     "tests/python_package_test/test_cuda_metric_score_scope.py": 1,
     "tests/python_package_test/test_cuda_missing_zero_mfb_split.py": 1,
     "tests/python_package_test/test_cuda_monotone_categorical.py": 25,
