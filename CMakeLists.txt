@@ -1569,6 +1569,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_cuda_max_num_leaves.cpp
       tests/cpp_tests/test_cuda_selective_device_prefix.cpp
       tests/cpp_tests/test_cuda_device_tree_nonquant.cpp
+      tests/cpp_tests/test_cuda_gradient_keys.cpp
       tests/cpp_tests/test_cuda_predictor.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_oob_early_stopping.cpp
