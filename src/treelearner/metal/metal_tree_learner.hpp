@@ -502,15 +502,15 @@ class MetalRoundTrainer {
    * \param iter Number of this round
    * \param rounds_left Rounds that the training may still need, this one included: limits queueing ahead
    * \param scores The training scores. On success they stay on the GPU until they are read
+   * \param check_gradients Called with the mean magnitude of the gradients before anything changes; may throw
    * \param trees Output: one tree per class, before shrinkage
-   * \param mean_abs_gradient Output: mean magnitude of the gradients that the trees were fitted to
    * \param num_sampled Output: rows that the trees were fitted to
    * \return false if this round needs the host path; scores and learner are as before the call
    */
   bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
                   const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage, int rounds_left,
-                  ScoreUpdater* scores, std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient,
-                  data_size_t* num_sampled);
+                  ScoreUpdater* scores, const std::function<void(double)>& check_gradients,
+                  std::vector<std::unique_ptr<Tree>>* trees, data_size_t* num_sampled);
 
   /*! \brief Take over a new configuration that the main learner already has. false: make a new trainer. */
   bool ResetConfig(const Config* config);

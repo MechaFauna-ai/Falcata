@@ -309,6 +309,184 @@ def test_one_warning_when_gradients_stay_on_the_host(
     assert reason is None or reason in lines[0]
 
 
+def _root_counts(booster: flc.Booster) -> List[int]:
+    return [t["tree_structure"].get("internal_count") for t in booster.dump_model()["tree_info"]]
+
+
+def _gpu_and_host(monkeypatch: pytest.MonkeyPatch, run: Any) -> Tuple[flc.Booster, flc.Booster]:
+    boosters = []
+    for env in ("1", "0"):
+        monkeypatch.setenv("FALCATA_METAL_GPU_ROUNDS", env)
+        boosters.append(run())
+    return boosters[0], boosters[1]
+
+
+@pytest.mark.parametrize("change", [{"bagging_freq": 0}, {"bagging_fraction": 1.0}, {"bagging_seed": 9}])
+def test_bagging_settings_change_between_rounds(monkeypatch: pytest.MonkeyPatch, change: Dict[str, Any]) -> None:
+    X, y = _data("regression")
+
+    def run() -> flc.Booster:
+        booster = flc.Booster(_params("regression", bagging_fraction=0.3, bagging_freq=2), flc.Dataset(X, y))
+        for i in range(16):
+            if i == 9:
+                booster.reset_parameter(change)
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert _root_counts(gpu) == _root_counts(host)
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_row_multiplicities_after_bagged_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression")
+    mult = (np.random.default_rng(0).random(len(y)) < 0.5).astype(np.uint8)
+
+    def run() -> flc.Booster:
+        booster = flc.Booster(_params("regression", bagging_fraction=0.6, bagging_freq=3), flc.Dataset(X, y))
+        for i in range(14):
+            if i == 8:
+                booster.set_row_mult(mult)
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert _root_counts(gpu) == _root_counts(host)
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_bags_after_rounds_that_found_no_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An iteration without a split still draws a bag, and does not touch the scores."""
+    rng = np.random.default_rng(3)
+    X = (rng.random((5000, 40)) < 0.005).astype(np.float64)  # too rare for min_data_in_leaf
+    X[:, :4] = rng.standard_normal((5000, 4))
+    y = X[:, :4].sum(axis=1)
+    params = _params(
+        "regression", bagging_fraction=0.6, bagging_freq=1, feature_fraction=0.1, min_data_in_leaf=100, max_depth=3
+    )
+
+    def run() -> flc.Booster:
+        booster = flc.Booster(params, flc.Dataset(X, y, params={"feature_pre_filter": False}))
+        for _ in range(40):
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert 5 < len(_root_counts(gpu)) < 40  # some iterations found nothing
+    assert _root_counts(gpu) == _root_counts(host)
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_all_rows_after_a_goss_sample_of_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression")
+    params = _params("regression", learning_rate=0.5, data_sample_strategy="goss", top_rate=0.2, other_rate=0.1)
+    booster = flc.Booster(params, flc.Dataset(X, y))
+    for i in range(12):
+        monkeypatch.setenv("FALCATA_METAL_GPU_ROUNDS", "0" if i < 6 else "1")
+        if i == 6:
+            booster.reset_parameter({"learning_rate": 0.02})  # GOSS starts at round 50 now
+        booster.update()
+    assert _root_counts(booster)[6:] == [len(y)] * 6
+    np.testing.assert_allclose(booster.eval_train()[0][2], _loss("regression", y, booster.predict(X)), rtol=1e-6)
+
+
+def test_outliers_are_rounded_as_on_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression", n=4000)
+    y[::400] *= 40
+    gpu, host = _gpu_and_host(
+        monkeypatch, lambda: flc.train(_params("regression"), flc.Dataset(X, y), num_boost_round=ROUNDS)
+    )
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-11)
+
+
+def test_sampled_features_with_tiled_root_histograms() -> None:
+    """extra_trees with feature_fraction on many rows: the root histogram must read the sampled columns."""
+    X, y = _data("regression", n=210000, m=40)
+    X = np.nan_to_num(X)
+    params = _params("regression", extra_trees=True, feature_fraction=0.5, max_depth=-1, num_leaves=31)
+    metal = flc.train(params, flc.Dataset(X, y), num_boost_round=12)
+    cpu = flc.train({**params, "device_type": "cpu"}, flc.Dataset(X, y), num_boost_round=12)
+    np.testing.assert_allclose(
+        _loss("regression", y, metal.predict(X)), _loss("regression", y, cpu.predict(X)), rtol=0.1
+    )
+
+
+def test_speculative_trees_do_not_move_later_feature_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression", m=30)
+
+    def run() -> flc.Booster:
+        booster = flc.Booster(_params("regression"), flc.Dataset(X, y))
+        for i in range(16):
+            if i == 9:
+                booster.reset_parameter({"feature_fraction_bylevel": 0.4})
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_splits_that_gain_nothing_are_not_made() -> None:
+    """All rows of a pure node have the same gradient: whatever a split there seems to gain is rounding error."""
+    rng = np.random.default_rng(0)
+    X = rng.integers(0, 100, (3000, 8)).astype(np.float64)
+    for share in (0.07, 0.3, 0.61):
+        y = (X[:, 0] < 100 * share).astype(np.float64)
+        booster = flc.train(_params("binary", min_data_in_leaf=1), flc.Dataset(X, y), num_boost_round=1)
+        assert booster.dump_model()["tree_info"][0]["num_leaves"] == 2
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_bagged_trees_that_grow_deeper_than_expected(monkeypatch: pytest.MonkeyPatch, seed: int) -> None:
+    """Rounds whose trees need more levels than were queued are dropped and grown on the host."""
+    X, y = _data("regression", n=6000, seed=seed)
+
+    def run() -> flc.Booster:
+        params = _params("regression", max_depth=-1, num_leaves=8, min_data_in_leaf=1)
+        booster = flc.Booster({**params, "bagging_fraction": 0.5, "bagging_freq": 1}, flc.Dataset(X, y))
+        for i in range(32):
+            if i == 20:
+                booster.reset_parameter({"num_leaves": 255})
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert _root_counts(gpu) == _root_counts(host)
+    assert [t["num_leaves"] for t in gpu.dump_model()["tree_info"]][20:] == [255] * 12
+    # Leaves of a few rows have splits that tie exactly, and either may win.
+    losses = [_loss("regression", y, b.predict(X)) for b in (gpu, host)]
+    np.testing.assert_allclose(losses[0], losses[1], rtol=0.02)
+
+
+def test_all_classes_get_the_levels_that_they_need(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((40000, 8)).astype(np.float32)
+    deep_1 = 2 * np.sin(X[:, 1] * 4) * X[:, 2] + X[:, 3]
+    deep_2 = 2 * np.cos(X[:, 2] * 4) * X[:, 4] - X[:, 5]
+    y = np.argmax(np.stack([X[:, 0] * 3 - 9, deep_1, deep_2], 1) + rng.gumbel(size=(len(X), 3)) * 0.3, axis=1)
+    params = _params("multiclass", max_depth=-1, num_leaves=6, min_sum_hessian_in_leaf=30, min_data_in_leaf=5)
+
+    def run() -> flc.Booster:
+        booster = flc.Booster({**params, "num_class": 3}, flc.Dataset(X, y))
+        for i in range(63):
+            if i == 60:
+                booster.reset_parameter({"num_leaves": 127})
+            booster.update()
+        return booster
+
+    leaves = [[t["num_leaves"] for t in b.dump_model()["tree_info"]][180:] for b in _gpu_and_host(monkeypatch, run)]
+    np.testing.assert_allclose(leaves[0], leaves[1], atol=3)
+
+
+def test_small_goss_samples_do_not_look_like_divergence() -> None:
+    X, y = _data("regression", n=20000)
+    params = _params(
+        "regression", learning_rate=0.01, data_sample_strategy="goss", top_rate=0.005, other_rate=0.005,
+        min_data_in_leaf=5,
+    )  # fmt: skip
+    assert flc.train(params, flc.Dataset(X, y), num_boost_round=135).num_trees() == 135
+
+
 def test_new_tree_shape_while_rounds_are_queued() -> None:
     X, y = _data("regression")
     booster = flc.Booster(_params("regression"), flc.Dataset(X, y))

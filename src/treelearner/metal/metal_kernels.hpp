@@ -1845,6 +1845,14 @@ inline dd dd_leaf_gain(dd sum_g, dd sum_h, float l1, float l2,
   return dd_leaf_gain_given_output(sum_g, sum_h, l1, l2, out);
 }
 
+// What a split gains over its parent. Differences within the rounding error of the two terms are none: a step limit,
+// for one, can give both children the output of their parent, and the sign of what is left then means nothing.
+inline dd net_split_gain(dd raw, dd shift) {
+  const dd net = dd_sub(raw, shift);
+  if (abs(net.hi) <= 0x1p-42f * abs(shift.hi)) return {0.0f, 0.0f};
+  return net;
+}
+
 inline long sg_shuffle_up_long(long v, ushort delta) {
   return as_type<long>(simd_shuffle_up(as_type<uint2>(v), delta));
 }
@@ -2198,7 +2206,7 @@ inline void eval_numerical_split_sg_i32(
             dd_leaf_gain(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
                          p.max_delta_step, p.path_smooth, rcnt_win, parent_out));
       }
-      dd net_gain = dd_sub(gain_raw, min_gain_shift);
+      dd net_gain = net_split_gain(gain_raw, min_gain_shift);
       dd pen = dd_mul(net_gain, dd_make(fm.penalty));
       if (use_mc && fm.monotone_type != 0) {
         pen = dd_mul(pen, dd_make(ld.mono_penalty));
@@ -2240,7 +2248,7 @@ inline dd exact_split_gain(MetalSplitLeafDesc ld, constant MetalSplitDispatchPar
   const dd raw = dd_add(
       dd_leaf_gain(lg_d, lh_d, p.lambda_l1, l2, p.max_delta_step, 0.0f, left_count, parent_out),
       dd_leaf_gain(rg_d, rh_d, p.lambda_l1, l2, p.max_delta_step, 0.0f, ld.num_data - left_count, parent_out));
-  return dd_mul(dd_sub(raw, shift), dd_make(penalty));
+  return dd_mul(net_split_gain(raw, shift), dd_make(penalty));
 }
 
 inline void eval_numerical_split_fast_sg_i32(
@@ -2893,7 +2901,7 @@ kernel void split_find_numerical_simdgroup_long(
             dd_leaf_gain(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
                          p.max_delta_step, p.path_smooth, rcnt_cand, parent_out));
       }
-      dd net_gain = dd_sub(gain_raw, min_gain_shift);
+      dd net_gain = net_split_gain(gain_raw, min_gain_shift);
       if (isnan(net_gain.hi)) continue;
 
       uint dl_u = def_left ? 1u : 0u;
@@ -3207,7 +3215,7 @@ kernel void split_find_categorical_i32(
               dd_leaf_gain(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
                            p.max_delta_step, p.path_smooth, rcnt, parent_out));
         }
-        dd net_gain = dd_sub(gain_raw, min_gain_shift);
+        dd net_gain = net_split_gain(gain_raw, min_gain_shift);
         if (!isnan(net_gain.hi) && (net_gain.hi > 0.0f || (net_gain.hi == 0.0f && net_gain.lo > 0.0f))) {
           dd pen = dd_mul(net_gain, dd_make(fm.penalty));
           ulong bs_base = (ulong)tgid * 8ul;
@@ -3443,7 +3451,7 @@ kernel void split_find_categorical_i32(
               dd_leaf_gain(rg_d, rh_d, p.lambda_l1, l2_cat,
                            p.max_delta_step, p.path_smooth, rcnt, parent_out));
         }
-        dd net_gain = dd_sub(gain_raw, min_gain_shift);
+        dd net_gain = net_split_gain(gain_raw, min_gain_shift);
         if (!isnan(net_gain.hi) && (net_gain.hi > 0.0f || (net_gain.hi == 0.0f && net_gain.lo > 0.0f))) {
           dd pen = dd_mul(net_gain, dd_make(fm.penalty));
           uint bs[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -3693,7 +3701,7 @@ kernel void split_find_categorical_i32(
             dd_leaf_gain(rg_d, rh_d, p.lambda_l1, l2_cat,
                          p.max_delta_step, p.path_smooth, rcnt, parent_out));
       }
-      dd net_gain = dd_sub(gain_raw, min_gain_shift);
+      dd net_gain = net_split_gain(gain_raw, min_gain_shift);
       if (!isnan(net_gain.hi) && (net_gain.hi > 0.0f || (net_gain.hi == 0.0f && net_gain.lo > 0.0f))) {
         dd pen = dd_mul(net_gain, dd_make(fm.penalty));
         uint bs[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -7760,6 +7768,7 @@ kernel void round_build_nodes(
     uint tid [[thread_position_in_threadgroup]])
 {
   if (tid != 0u) return;
+  if (ctrl->unfinished != 0u) return;  // the host drops this round; the splits are not those of a tree yet
   const uint num_splits = ctrl->num_splits_recorded;
   // link[leaf]: where the tree points to that leaf, as node * 2 + side
   for (uint s = 0u; s < num_splits; ++s) {
@@ -7797,9 +7806,10 @@ kernel void round_add_scores_by_row(
 {
   const float2 v = score_in[(ulong)p.class_id * p.num_data + row];
   dd s = {v.x, v.y};
-  if (ctrl->did_any_split != 0u) {
+  if (ctrl->did_any_split != 0u && ctrl->unfinished == 0u) {
     int at = 0;
-    while (at >= 0) {
+    // No path is longer than the number of splits; without the bound, damaged links would hang the GPU.
+    for (uint step = 0u; at >= 0 && step < ctrl->num_splits_recorded; ++step) {
       const MetalRoundNode node = nodes[at];
       const uint bin = col_bins[(ulong)node.feat * n_pad + row];
       bool left;
@@ -7813,7 +7823,7 @@ kernel void round_add_scores_by_row(
       }
       at = left ? node.left : node.right;
     }
-    const float2 out = leaf_out[~at];
+    const float2 out = (at < 0) ? leaf_out[~at] : float2(0.0f);
     s = dd_add(s, dd_mul({out.x, out.y}, {p.rate_hi, p.rate_lo}));
   }
   score_out[(ulong)p.class_id * p.num_data + row] = float2(s.hi, s.lo);
@@ -7830,7 +7840,7 @@ kernel void round_plan_scores(
 {
   threadgroup uint tg_first[2u * kMaxLevelLeaves];
   threadgroup uint tg_sg[8];
-  const uint num_leaves = min(ctrl->num_leaves, 2u * kMaxLevelLeaves);
+  const uint num_leaves = (ctrl->unfinished != 0u) ? 0u : min(ctrl->num_leaves, 2u * kMaxLevelLeaves);
   for (uint l = tid; l < num_leaves; l += tg_size) {
     tg_first[l] = (leaf_state[l].count + kPartTileSize - 1u) / kPartTileSize;
   }

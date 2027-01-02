@@ -2203,6 +2203,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   double i32_scale_h = 1.0;
   // Fewest levels that ordinary (non-outlier) rows keep; decides between rounding, dithering and int64.
   double i32_levels = std::numeric_limits<double>::infinity();
+  bool dither_g = false, dither_h = false;  // as round_scale() decides on the GPU
   if (want_i32 && (is_stoch || is_fixed)) {
     const uint64_t worst_q = static_cast<uint64_t>(qbins_) + 2ULL;
     if (static_cast<uint64_t>(n_used) * worst_q >= kMaxI32Sum) {
@@ -2217,6 +2218,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       if (sum_abs_g > 0.0 && mean_abs_g > 0.0) {
         i32_scale_g = ShortScale(std::min(i32_budget / sum_abs_g, 65536.0 / mean_abs_g));
         i32_levels = std::min(i32_levels, i32_scale_g * mean_abs_g);
+        dither_g = i32_scale_g * mean_abs_g < kMinUnditheredLevels || max_abs_g > 16.0 * mean_abs_g;
         if (n_used > 1 && max_abs_g > 16.0 * mean_abs_g) {
           // Guard against 1 or more outliers crushing resolution of ordinary rows.
           const double small_thresh = 0.01 * max_abs_g;
@@ -2246,6 +2248,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         if (sum_abs_h > 0.0 && mean_abs_h > 0.0) {
           i32_scale_h = ShortScale(std::min(i32_budget / sum_abs_h, 65536.0 / mean_abs_h));
           i32_levels = std::min(i32_levels, i32_scale_h * mean_abs_h);
+          dither_h = i32_scale_h * mean_abs_h < kMinUnditheredLevels || max_abs_h > 16.0 * mean_abs_h;
           if (n_used > 1 && max_abs_h > 16.0 * mean_abs_h) {
             const double small_thresh = 0.01 * max_abs_h;
             double sum_small_h = 0.0;
@@ -2275,7 +2278,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   if (i32_levels < kMinDitheredLevels) {
     want_i32 = false;
   }
-  const bool dither = want_i32 && i32_levels < kMinUnditheredLevels;
+  const bool dither = want_i32 && (dither_g || dither_h);
   if (want_i32 != use_i32_hist_) {
     use_i32_hist_ = want_i32;
     AllocateHistBuffers(config_->num_leaves);
@@ -2557,11 +2560,16 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           const data_size_t row = has_bag ? used_data_indices_[i] : i;
           const data_size_t dst_i = (has_bag && gh_by_pos) ? i : row;
           const uint32_t u = DitherHash(static_cast<uint32_t>(row) ^ seed);
+          const float g = gradients[row] * sg_f;
           dst_gh[2 * dst_i] = static_cast<int32_t>(
-              std::floor(gradients[row] * sg_f + static_cast<float>(u >> 16) * 0x1p-16f));
-          dst_gh[2 * dst_i + 1] = is_constant_hessian_
-              ? 1
-              : static_cast<int32_t>(std::floor(hessians[row] * sh_f + static_cast<float>(u & 0xFFFFu) * 0x1p-16f));
+              dither_g ? std::floor(g + static_cast<float>(u >> 16) * 0x1p-16f) : std::nearbyint(g));
+          if (is_constant_hessian_) {
+            dst_gh[2 * dst_i + 1] = 1;
+          } else {
+            const float h = hessians[row] * sh_f;
+            dst_gh[2 * dst_i + 1] = static_cast<int32_t>(
+                dither_h ? std::floor(h + static_cast<float>(u & 0xFFFFu) * 0x1p-16f) : std::nearbyint(h));
+          }
         }
       } else if (is_constant_hessian_) {
         double h0 = static_cast<double>(hessians[has_bag ? used_data_indices_[0] : 0]);
@@ -4077,7 +4085,8 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
 }
 
 bool MetalTreeLearner::SelectiveNeedsCompactGather(const DeviceTreeLane& lane) const {
-  return compact_active_ && (!root_implicit_iota_ || !has_col_bins_ || lane.num_active < 16u);
+  return compact_active_ &&
+         (!root_implicit_iota_ || !has_col_bins_ || lane.num_active < 16u || TilesRoot(lane.num_active));
 }
 
 bool MetalTreeLearner::EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
@@ -4510,6 +4519,10 @@ void MetalTreeLearner::EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc,
   });
   const MetalTreeLearner* first = lanes[0]->learner;
   if (complete) {
+    // All lanes get the same levels; EncodeFinishBestFirst looks at what the last of them left.
+    uint32_t num_levels = 0u;
+    for (const DeviceTreeLane* lane : lanes) num_levels = std::max(num_levels, lane->num_levels);
+    for (DeviceTreeLane* lane : lanes) lane->num_levels = num_levels;
     run([&](MetalTreeLearner* learner, Lane lane) { return learner->EncodeClearLevels(enc, lane); });
     for (uint32_t d = lanes[0]->first_level; d < lanes[0]->num_levels; ++d) {
       for (int stage = -1; stage < 10; ++stage) {
@@ -8468,6 +8481,7 @@ struct MetalRoundTrainer::Impl {
     std::vector<uint64_t> tree_counter;           // per class
     std::vector<id<MTLCommandBuffer>> cbs;
     std::unique_ptr<ColSampler> sampler_before;   // set when trees sample their features
+    uint64_t tree_index_before = 0;
   };
 
   const Config* config;
@@ -8610,6 +8624,8 @@ struct MetalRoundTrainer::Impl {
     Round& first = rounds[next_collect % rounds.size()];
     if (first.sampler_before != nullptr) {
       *main()->mutable_col_sampler() = *first.sampler_before;
+    } else {
+      main()->mutable_col_sampler()->BeginTree(first.tree_index_before);
     }
     next_submit = next_collect;
     next_tree_counter = main()->tree_counter();
@@ -8796,6 +8812,7 @@ struct MetalRoundTrainer::Impl {
     ColSampler* sampler = main()->mutable_col_sampler();
     const bool samples_features = config->feature_fraction < 1.0 - 1e-9;
     round.sampler_before.reset(samples_features ? new ColSampler(*sampler) : nullptr);
+    round.tree_index_before = sampler->tree_index();
 
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -8882,6 +8899,10 @@ struct MetalRoundTrainer::Impl {
           sampler->ResetByTree();
           std::vector<uint32_t> active, cat_active;
           std::vector<int> wide;
+          if (!has_bag && learner->used_data_indices_ != nullptr) {
+            learner->SetBaggingData(nullptr, nullptr, num_data);  // the host's last bag
+          }
+          learner->best_first_levels_ = main()->best_first_levels_;
           learner->expected_device_bag_ = expected_rows;
           learner->PrepareTreeFeatureAndRootState(sampler->is_feature_used_bytree(), &active, &cat_active, &wide);
           learner->expected_device_bag_ = 0;
@@ -9088,7 +9109,6 @@ bool MetalRoundTrainer::ResetConfig(const Config* config) {
     round.io.clear();
   }
   s.Allocate();
-  s.uploaded = false;  // a new bagging seed starts new streams
   return true;
 }
 
@@ -9111,16 +9131,13 @@ bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class,
 bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
                                    const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage,
                                    int rounds_left, ScoreUpdater* scores,
-                                   std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient,
-                                   data_size_t* num_sampled) {
+                                   const std::function<void(double)>& check_gradients,
+                                   std::vector<std::unique_ptr<Tree>>* trees, data_size_t* num_sampled) {
   Impl& s = *impl_;
   if (s.score_owner != scores || s.score_version != scores->host_version() || !s.uploaded ||
       s.field_version != s.train_data->field_version()) {
     s.DropQueued();
     s.Upload(spec, scores);
-    if (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kBagging) {
-      s.UploadStreams(sampler, iter);
-    }
     s.next_tree_counter = s.main()->tree_counter();
   } else if (s.queued_shrinkage != shrinkage) {
     s.DropQueued();
@@ -9130,6 +9147,9 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
     s.Submit(spec, sample, iter + static_cast<int>(s.next_submit - first_round), shrinkage);
   };
   if (s.next_collect == s.next_submit) {
+    if (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kBagging) {
+      s.UploadStreams(sampler, iter);  // no round reads them now, and the host may have drawn since the last upload
+    }
     submit();
   }
   const auto queue_ahead = [&]() {
@@ -9159,15 +9179,23 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
     s.DropQueued();
     return false;
   }
-  round.cbs.clear();
-  trees->clear();
   double sum_abs = 0.0;
   for (const auto& io : round.io) {
     sum_abs += reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
   }
   *num_sampled = static_cast<data_size_t>(
       reinterpret_cast<const metal::MetalRoundTreeStats*>(round.io[0].stats.contents)->num_rows);
-  *mean_abs_gradient = sum_abs / (static_cast<double>(*num_sampled) * static_cast<double>(s.num_class));
+  // GOSS weighs the rows that it drew up, so that their sum stands for all rows.
+  const data_size_t rows_in_sum =
+      (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kGOSS) ? s.num_data : *num_sampled;
+  try {
+    check_gradients(sum_abs / (static_cast<double>(rows_in_sum) * static_cast<double>(s.num_class)));
+  } catch (...) {
+    s.DropQueued();
+    throw;
+  }
+  round.cbs.clear();
+  trees->clear();
   for (auto& io : round.io) {
     trees->push_back(s.BuildTree(&io));
   }

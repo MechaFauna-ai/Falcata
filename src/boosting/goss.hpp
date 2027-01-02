@@ -219,6 +219,10 @@ class GOSSStrategy : public SampleStrategy {
     return true;
   }
 
+  void OnDeviceSample(int /*iter*/, data_size_t /*count*/) override {
+    bag_data_cnt_ = num_data_;  // the host's last sample is not in use any more
+  }
+
   bool SupportsCUDABagging() const override {
     #ifdef SCORE_T_USE_DOUBLE
     return false;

@@ -90,6 +90,8 @@ class ColSampler {
     random_ = rng;
   }
 
+  uint64_t tree_index() const { return tree_index_; }
+
   void ResetTreeIndex() {
     tree_index_ = ~uint64_t{0};
     ClearLevelSamples();

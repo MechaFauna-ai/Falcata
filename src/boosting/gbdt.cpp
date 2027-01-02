@@ -4832,7 +4832,8 @@ const char* GBDT::MetalRoundsBlocker(ObjectiveFunction::DeviceGradientSpec* spec
   if (!data_sample_strategy_->GetDeviceSampleSpec(iter_, sample)) {
     return (config_->data_sample_strategy == std::string("mvs")) ? "data_sample_strategy=mvs" : "";
   }
-  if (metal_round_trainer_ == nullptr &&
+  // A trainer that exists may have been made for rounds without sampling, which ask for less.
+  if ((metal_round_trainer_ == nullptr || sample->kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows) &&
       !MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_, *sample)) {
     return "the tree growth settings or the kind or size of the data";
   }
@@ -4848,18 +4849,19 @@ bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& s
     Log::Debug("Boosting rounds run on the GPU: scores and gradients stay in GPU memory.");
   }
   std::vector<std::unique_ptr<Tree>> trees;
-  double mean_abs_gradient = 0.0;
   data_size_t num_sampled = num_data_;
+  const auto check_gradients = [this](double mean_abs_gradient) {
+    if (DivergenceCheckDue()) {
+      CheckMeanGradientForDivergence(mean_abs_gradient);
+    }
+  };
   if (!metal_round_trainer_->TrainRound(spec, *data_sample_strategy_, sample, iter_, TreeShrinkage(),
                                         std::max(1, config_->num_iterations - iter_), train_score_updater_.get(),
-                                        &trees, &mean_abs_gradient, &num_sampled)) {
+                                        check_gradients, &trees, &num_sampled)) {
     return false;
   }
   if (sample.kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows) {
     data_sample_strategy_->OnDeviceSample(iter_, num_sampled);
-  }
-  if (DivergenceCheckDue()) {
-    CheckMeanGradientForDivergence(mean_abs_gradient);
   }
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     std::unique_ptr<Tree>& tree = trees[static_cast<size_t>(cur_tree_id)];
@@ -5851,6 +5853,11 @@ void GBDT::PredictInteractionsInRange(const double* features, double* output, co
 void GBDT::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
   // Discard any speculatively pre-grown rounds built under the previous feature mask.
   InvalidateGradientBatch();
+#ifdef USE_METAL
+  if (metal_round_trainer_ != nullptr) {
+    metal_round_trainer_->DropQueued();
+  }
+#endif  // USE_METAL
   allowed_raw_mask_ = allowed_raw_mask;
   if (tree_learner_ != nullptr) {
     tree_learner_->SetAllowedFeatures(allowed_raw_mask);

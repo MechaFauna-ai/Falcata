@@ -55,6 +55,7 @@ class BaggingSampleStrategy : public SampleStrategy {
     }
     host_row_mult_.assign(row_mult, row_mult + num_data_);
     row_mult_active_ = true;
+    bag_on_device_ = false;
     row_mult_has_gt1_ = has_gt1;
     row_mult_using_effective_buf_ = false;
     effective_first_active_ = first_active;
@@ -548,6 +549,7 @@ class BaggingSampleStrategy : public SampleStrategy {
       }
       const bool was_use_subset = is_use_subset_;
       config_ = config;
+      bag_on_device_ = false;  // the next Bagging draws another one
       need_release_bag_ = false;  // the re-bagging below hands the learner its new bag
       if (balance_bagging_cond) {
         bag_data_cnt_ = static_cast<data_size_t>(num_pos_data * config_->pos_bagging_fraction)
@@ -617,6 +619,7 @@ class BaggingSampleStrategy : public SampleStrategy {
       // keep pointing at the current config: GBDT::ResetConfig frees the previous one, and the next reset that
       // enables bagging compares against config_ above (heap-use-after-free)
       config_ = config;
+      bag_on_device_ = false;
       if (row_mult_active_) {
         need_release_bag_ = false;
         need_re_bagging_ = true;
