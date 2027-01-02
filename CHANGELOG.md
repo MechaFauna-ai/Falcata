@@ -10,6 +10,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Faster: `RandomSurvivalForest` on CUDA with tied event times (`criterion="logrank"` or `"breslow"`), such as times in
   months. 80,000 rows with 50 features and 50 event times train in 0.18 s instead of 1.08 s. The trees are the same
   (#1626).
+- Fixed: `RandomSurvivalForest` on CUDA gives bit-identical forests and feature importances for the same `random_state`.
+  Importances used to differ in the last digits between runs, and rarely a tree did (#1634).
 
 ## [1.5.0] - 2027-01-01
 

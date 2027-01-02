@@ -349,6 +349,44 @@ TEST(CUDASurvivalForest, FewToManyEventTimesParity) {
   }
 }
 
+TEST(CUDASurvivalForest, SameSeedGivesTheSameForest) {
+  // Histogram sums must not depend on the order of atomic additions. Importances are sums of raw split scores, so they
+  // show a difference in the last bit.
+  const int32_t nrow = 6000;
+  const int32_t ncol = 6;
+  std::mt19937 gen(5);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::uniform_real_distribution<double> unif(0.1, 2.0);
+  std::vector<float> X(static_cast<size_t>(nrow) * ncol);
+  for (float& x : X) x = norm(gen);
+  std::vector<double> time(nrow);
+  std::vector<double> weight(nrow);
+  std::vector<uint8_t> event(nrow);
+  for (int32_t i = 0; i < nrow; ++i) {
+    time[i] = std::ceil(20.0 * unif(gen) * std::exp(-0.5 * X[static_cast<size_t>(i) * ncol]));
+    event[i] = unif(gen) < 1.5 ? 1u : 0u;
+    weight[i] = unif(gen);
+  }
+  for (int32_t criterion = 0; criterion < 5; ++criterion) {
+    for (const double* w : {static_cast<const double*>(nullptr), static_cast<const double*>(weight.data())}) {
+      Falcata::SurvivalForestConfig cfg;
+      cfg.num_trees = 10;
+      cfg.max_depth = 8;
+      cfg.min_samples_leaf = 5;
+      cfg.criterion = criterion;
+      cfg.use_cuda = 1;
+      std::unique_ptr<Falcata::SurvivalForestModel> first;
+      std::unique_ptr<Falcata::SurvivalForestModel> again;
+      Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), w, cfg, &first);
+      for (int repeat = 0; repeat < 3; ++repeat) {
+        Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), w, cfg, &again);
+        EXPECT_EQ(first->node_threshold, again->node_threshold) << "criterion " << criterion;
+        EXPECT_EQ(first->feature_importances, again->feature_importances) << "criterion " << criterion;
+      }
+    }
+  }
+}
+
 TEST(CUDASurvivalForest, HugeMaxLeavesSmallDatasetNoOOM) {
   // Regression test: max_leaves=1<<20 on small data with max_depth=1 and ncol=1024 must bound
   // preallocation by reachable active nodes rather than attempting a ~28 GiB allocation.
