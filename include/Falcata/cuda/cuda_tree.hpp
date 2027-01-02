@@ -504,6 +504,10 @@ class CUDATree : public Tree {
 
   double* cuda_leaf_weight_ref() { return cuda_leaf_weight_.RawData(); }
 
+  /*! \brief for each leaf, the inner feature its parent node splits on (-1 for the root): from the device while the
+   *  tree is built there, else from the host */
+  std::vector<int> LeafParentFeatures(cudaStream_t stream) const;
+
   int* cuda_leaf_parent_ref() { return cuda_leaf_parent_.RawData(); }
 
   int* cuda_leaf_depth_ref() { return cuda_leaf_depth_.RawData(); }

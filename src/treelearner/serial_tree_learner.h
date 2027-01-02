@@ -673,6 +673,8 @@ class SerialTreeLearner: public TreeLearner {
                                      const Config* prev_config_override = nullptr);
   virtual void OnRareBinaryStepLimitConfigChanged(const Config* old_config);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact);
+  /*! \brief per level of the last symmetric tree: the L2 term its split added to lambda_l2 (cat_l2 or 0) */
+  std::vector<double> oblivious_level_cat_l2_;
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;
   Tree* TrainVectorLeaf(const score_t* gradients, const score_t* hessians);

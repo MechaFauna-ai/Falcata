@@ -10,6 +10,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Faster: `RandomSurvivalForest` on CUDA with tied event times (`criterion="logrank"` or `"breslow"`), such as times in
   months. 80,000 rows with 50 features and 50 event times train in 0.18 s instead of 1.08 s. The trees are the same
   (#1626).
+- Fixed: `quant_train_renew_leaf` left `cat_l2` out of the leaves below categorical splits. 1.5.0 switches it on by itself
+  for `quant_mode=fixedpoint` on rare-class binary data, where models with categorical features got worse than in 1.4.0
+  (log loss 0.172 instead of 0.163 on the Amazon employee access data) (#1642).
 
 ## [1.5.0] - 2027-01-01
 

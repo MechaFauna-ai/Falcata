@@ -37,6 +37,7 @@
 
 #include "../../boosting/score_updater.hpp"
 #include "../../metal/metal_context.hpp"
+#include "../categorical_leaf_l2.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../piecewise_linear_tree.hpp"
 #include "metal_advanced_modes.hpp"
@@ -5795,11 +5796,14 @@ void MetalTreeLearner::RenewQuantizedLeafOutputsMetal(Tree* tree) const {
       tree->SetLeafOutput(leaf_id, 0.0);
       continue;
     }
+    // the same L2 as in the split that made the leaf
+    const double cat_l2 =
+        CategoricalSplitL2(train_data_, config_, tree->split_feature_inner(tree->leaf_parent(leaf_id)));
     double output = FeatureHistogram::CalculateSplittedLeafOutput<true, true, false>(
         sum_g[static_cast<size_t>(leaf_id)],
         sum_h[static_cast<size_t>(leaf_id)],
         config_->lambda_l1,
-        config_->lambda_l2,
+        config_->lambda_l2 + cat_l2,
         config_->max_delta_step,
         0.0,
         cnt,

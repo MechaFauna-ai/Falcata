@@ -3006,6 +3006,7 @@ void CUDAObliviousTreeTrainer::Train(
   tree->SetLeafOutput(0, h_leaf_out[0]);
 
   std::vector<CUDATreeHostSplit> host_splits;
+  double last_split_cat_l2 = 0.0;  // what the last level's split added to lambda_l2
   host_splits.reserve(static_cast<size_t>(max_leaves - 1));
   // Mapping from current level's bit-order leaf b in [0, 2^d) to Tree leaf ID.
   std::vector<int32_t> bit_to_tree_leaf = {0};
@@ -3608,6 +3609,7 @@ void CUDAObliviousTreeTrainer::Train(
     std::vector<double> next_out(static_cast<size_t>(next_num_leaves), 0.0);
     std::vector<double> next_gain(static_cast<size_t>(next_num_leaves), 0.0);
 
+    last_split_cat_l2 = (best_is_cat && best_use_cat_l2) ? config->cat_l2 : 0.0;
     const size_t level_split_start = host_splits.size();
     double sum_raw_level_gain = 0.0;
     for (int u = 0; u < num_level_leaves; ++u) {
@@ -3682,8 +3684,8 @@ void CUDAObliviousTreeTrainer::Train(
   }  // h_leaf_c[0] >= 2 * min_data_in_leaf
 
   // Optional exact leaf renewal (quant_train_renew_leaf=true): recompute non-empty final leaves
-  // from full-precision gradients/hessians using plain lambda_l2 and no path_smooth (matching
-  // leaf-wise RenewLeafOutputKernel and CPU RenewIntGradTreeOutput), while preserving inherited
+  // from full-precision gradients/hessians using lambda_l2, the cat_l2 of the last split and no path_smooth (matching
+  // leaf-wise RenewLeafOutputKernel and CPU RenewQuantizedLeafOutputsCPU), while preserving inherited
   // outputs on empty symmetric leaves. Under deterministic=true, use the zero-FP-atomic
   // 1-block-per-leaf reduction for bit-exact repeatability.
   if (use_quant && quant->renew_leaf) {
@@ -3769,12 +3771,12 @@ void CUDAObliviousTreeTrainer::Train(
         if (exact_c[static_cast<size_t>(left_b)] > 0) {
           s.left_value = ObliviousLeafOutputDevice(
               exact_g[static_cast<size_t>(left_b)], exact_h[static_cast<size_t>(left_b)],
-              exact_c[static_cast<size_t>(left_b)], 0.0, l1, l2, max_delta, 0.0);
+              exact_c[static_cast<size_t>(left_b)], 0.0, l1, l2 + last_split_cat_l2, max_delta, 0.0);
         }
         if (exact_c[static_cast<size_t>(right_b)] > 0) {
           s.right_value = ObliviousLeafOutputDevice(
               exact_g[static_cast<size_t>(right_b)], exact_h[static_cast<size_t>(right_b)],
-              exact_c[static_cast<size_t>(right_b)], 0.0, l1, l2, max_delta, 0.0);
+              exact_c[static_cast<size_t>(right_b)], 0.0, l1, l2 + last_split_cat_l2, max_delta, 0.0);
         }
       }
     }
