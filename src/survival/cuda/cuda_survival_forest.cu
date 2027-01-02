@@ -413,7 +413,7 @@ __global__ void PrecomputeLogRankNodeStatsKernel(
 //     histogram in parallel, then one prefix scan per group, O(n/256 + groups)
 //   - otherwise: a division-free, branch-uniform sweep over all rows, O(n)
 // Both visit the same groups in the same order. At-risk counts are integers without weights, so V(b) is then
-// bit-identical.
+// bit-identical. With weights it can differ in the last digit, as U(b) and S(b) already do between runs.
 template <bool kUnweighted>
 __global__ void ScoreExactLogRankKernel(
     const uint8_t* __restrict__ binned_cols,
@@ -1981,9 +1981,11 @@ void FitSurvivalForestCUDA(const SurvivalBinnedData& binned,
       static_cast<size_t>(max_active_per_tree) * static_cast<size_t>(mtry) *
       (sizeof(DeviceSplitCand) + sizeof(int32_t));
   const size_t node_double_arrays = is_linear_node ? 4u : 2u;
+  const size_t node_int_arrays = is_linear_node ? 0u : 1u;
   const size_t node_bytes_per_tree =
       static_cast<size_t>(max_active_per_tree) *
-      (2u * sizeof(int64_t) + node_double_arrays * sizeof(double) + sizeof(DeviceSplitCand) +
+      (2u * sizeof(int64_t) + node_double_arrays * sizeof(double) + node_int_arrays * sizeof(int32_t) +
+       sizeof(DeviceSplitCand) +
        sizeof(DeviceSplitJob) + sizeof(DeviceSplitChildStats));
   const size_t bytes_per_tree =
       std::max<size_t>(1, row_bytes_per_tree + cand_bytes_per_tree + node_bytes_per_tree);
