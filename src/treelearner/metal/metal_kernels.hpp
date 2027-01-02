@@ -7608,14 +7608,21 @@ inline float round_scale(float sum_abs, float max_abs, uint n, float budget, thr
   return scale;
 }
 
+// Sum of |gradient| of every stride-th of all gradients, as GBDT::CheckGradientNormForDivergence takes it on the host.
 kernel void round_sum_gradients(
-    device const MetalRoundBlockStats* blocks [[buffer(0)]],
+    device const float2* grad [[buffer(0)]],
     device float* sum_abs [[buffer(1)]],
-    constant MetalRoundParams& p [[buffer(2)]])
+    constant uint2& stride_and_count [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]])
 {
-  dd sum = {0.0f, 0.0f};
-  for (uint b = 0u; b < p.num_blocks; ++b) sum = dd_add(sum, dd_make(blocks[b].sum_abs_g));
-  *sum_abs = sum.hi;
+  threadgroup float tg_sums[256];
+  float sum = 0.0f;
+  for (uint i = tid; i < stride_and_count.y; i += 256u) sum += abs(grad[(ulong)i * stride_and_count.x].x);
+  tg_sums[tid] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0u) return;
+  for (uint i = 1u; i < 256u; ++i) sum += tg_sums[i];
+  *sum_abs = sum;
 }
 
 kernel void round_begin_tree(

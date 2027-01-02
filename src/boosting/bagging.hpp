@@ -450,6 +450,7 @@ class BaggingSampleStrategy : public SampleStrategy {
         });
       }
       Log::Debug("Re-bagging, using %d data to train", bag_data_cnt_);
+      KeepDrawLabels();
       // set bagging data to tree learner
       if (!is_use_subset_) {
         #ifdef USE_CUDA
@@ -664,6 +665,7 @@ class BaggingSampleStrategy : public SampleStrategy {
   void OnDeviceSample(int iter, data_size_t count) override {
     if (iter % config_->bagging_freq == 0) {
       SkipDraws(1);
+      KeepDrawLabels();
     }
     bag_data_cnt_ = count;
     bag_on_device_ = true;
@@ -724,6 +726,10 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
  protected:
+  const label_t* ReplacedDrawLabels() const override {
+    return (!draw_labels_.empty() && draw_labels_version_ != train_data_->field_version()) ? draw_labels_.data() : nullptr;
+  }
+
   void EnsureHostBag() override {
     if (!bag_on_device_) {
       return;
@@ -733,12 +739,28 @@ class BaggingSampleStrategy : public SampleStrategy {
     bag_data_cnt_ = bagging_runner_.Run<true>(
         num_data_,
         [this](int, data_size_t start, data_size_t cnt, data_size_t* left, data_size_t*) {
-          return balanced_bagging_ ? BalancedBaggingHelper(start, cnt, left) : BaggingHelper(start, cnt, left);
+          if (!balanced_bagging_) return BaggingHelper(start, cnt, left);
+          const label_t* labels = ReplacedDrawLabels();
+          return BaggingPartition<true>(start, cnt, left, (labels != nullptr) ? labels : train_data_->metadata().label());
         },
         bag_data_indices_.data());
   }
 
  private:
+  /*!
+   * \brief Keep the labels that a balanced bag for several iterations was drawn by: a device draws its rows again from
+   *        the random streams, and the labels may be set anew before the next draw
+   */
+  void KeepDrawLabels() {
+    if (!balanced_bagging_ || config_->bagging_freq <= 1 || config_->device_type != std::string("metal")) {
+      draw_labels_.clear();
+    } else if (draw_labels_.empty() || draw_labels_version_ != train_data_->field_version()) {
+      const label_t* labels = train_data_->metadata().label();
+      draw_labels_.assign(labels, labels + num_data_);
+      draw_labels_version_ = train_data_->field_version();
+    }
+  }
+
   /*! \brief Advance the random streams as times bags of all rows would (-1: take the last one back) */
   void SkipDraws(int times) {
     const auto whole = Random::Jump(static_cast<uint32_t>(bagging_rand_block_ * times));
@@ -805,11 +827,10 @@ class BaggingSampleStrategy : public SampleStrategy {
   #endif  // USE_CUDA
 
   template <bool BALANCED>
-  data_size_t BaggingPartition(data_size_t start, data_size_t cnt, data_size_t* buffer) {
+  data_size_t BaggingPartition(data_size_t start, data_size_t cnt, data_size_t* buffer, const label_t* labels) {
     if (cnt <= 0) {
       return 0;
     }
-    const auto* labels = BALANCED ? train_data_->metadata().label() : nullptr;
     data_size_t cur_left_cnt = 0;
     data_size_t cur_right_pos = cnt;
     for (data_size_t i = 0; i < cnt; ++i) {
@@ -827,11 +848,11 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
   data_size_t BaggingHelper(data_size_t start, data_size_t cnt, data_size_t* buffer) {
-    return BaggingPartition<false>(start, cnt, buffer);
+    return BaggingPartition<false>(start, cnt, buffer, nullptr);
   }
 
   data_size_t BalancedBaggingHelper(data_size_t start, data_size_t cnt, data_size_t* buffer) {
-    return BaggingPartition<true>(start, cnt, buffer);
+    return BaggingPartition<true>(start, cnt, buffer, train_data_->metadata().label());
   }
 
   /*! \brief whether need restart bagging in continued training */
@@ -852,6 +873,10 @@ class BaggingSampleStrategy : public SampleStrategy {
   data_size_t num_sampled_queries_;
   /*! \brief query boundaries of the whole training dataset */
   const data_size_t* query_boundaries_;
+
+  /*! \brief See KeepDrawLabels */
+  std::vector<label_t> draw_labels_;
+  uint64_t draw_labels_version_ = 0;
 };
 
 }  // namespace Falcata

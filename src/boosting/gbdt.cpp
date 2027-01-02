@@ -501,7 +501,16 @@ namespace {
 constexpr int kDivergenceCheckEvery = 32;
 constexpr int kDivergenceWarmupIters = 64;
 constexpr size_t kDivergenceSampleCap = 1 << 16;
+#ifdef USE_METAL
+// Iterations on the host and on the GPU share the floor that they compare with, so they must look at the same gradients.
+static_assert(MetalRoundTrainer::kGradientSampleCap == kDivergenceSampleCap, "other gradients are sampled on the GPU");
+#endif  // USE_METAL
 constexpr double kDivergenceFactor = 50.0;
+
+// Whether the gradients of iteration iter are checked, which serve that many iterations
+bool ChecksGradientsAt(int iter, int served) {
+  return iter >= kDivergenceWarmupIters && (iter + served) / kDivergenceCheckEvery != iter / kDivergenceCheckEvery;
+}
 
 // A leaf output is -sum_grad / (sum_hess + lambda): finite for every objective
 // on finite gradients. A non-finite one means the boosting loop has diverged,
@@ -588,9 +597,7 @@ void GBDT::CheckTreeOutputsAreFinite(const Tree* tree, int iter, int tree_id) {
 
 bool GBDT::DivergenceCheckDue() const {
   // whether the iterations these gradients serve (trees_per_gradient of them) include a check iteration
-  const int served = config_->trees_per_gradient;
-  return iter_ >= kDivergenceWarmupIters &&
-         (iter_ + served) / kDivergenceCheckEvery != iter_ / kDivergenceCheckEvery;
+  return ChecksGradientsAt(iter_, config_->trees_per_gradient);
 }
 
 void GBDT::CheckGradientNormForDivergence(const score_t* gradients) {
@@ -4826,6 +4833,7 @@ const char* GBDT::MetalRoundsBlocker(ObjectiveFunction::DeviceGradientSpec* spec
   if (std::find(class_need_train_.begin(), class_need_train_.end(), false) != class_need_train_.end()) {
     return "a class that needs no training";
   }
+  SyncObjectiveRowMult();  // another booster on the same objective may have left its class weights there
   if (!objective_function_->GetDeviceGradientSpec(spec)) return "the objective or one of its options";
   // The first iteration always runs on the host: it owns the initial scores and the constant trees.
   if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) return "";
@@ -4850,14 +4858,11 @@ bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& s
   }
   std::vector<std::unique_ptr<Tree>> trees;
   data_size_t num_sampled = num_data_;
-  const auto check_gradients = [this](double mean_abs_gradient) {
-    if (DivergenceCheckDue()) {
-      CheckMeanGradientForDivergence(mean_abs_gradient);
-    }
-  };
+  const auto checks_at = [](int iter) { return ChecksGradientsAt(iter, 1); };
+  const auto check_gradients = [this](double mean_abs_gradient) { CheckMeanGradientForDivergence(mean_abs_gradient); };
   if (!metal_round_trainer_->TrainRound(spec, *data_sample_strategy_, sample, iter_, TreeShrinkage(),
                                         std::max(1, config_->num_iterations - iter_), train_score_updater_.get(),
-                                        check_gradients, &trees, &num_sampled)) {
+                                        checks_at, check_gradients, &trees, &num_sampled)) {
     return false;
   }
   if (sample.kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows) {

@@ -293,10 +293,12 @@ def first_real_difference(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[str]
 
 def one_data_seed(case: Dict[str, Any], data_seed: int) -> Tuple[List[str], List[str]]:
     """Failures that count at once, and those that luck can explain."""
+    import falcata as flc
+
     data = make_data(case, data_seed)
     try:
         cpu = train(case, data, "cpu")
-    except Exception as exc:
+    except flc.basic.FalcataError as exc:
         raise Unsupported(str(exc)) from exc
     hard, soft = [], []
     gpu = train(case, data, "metal")
@@ -305,6 +307,8 @@ def one_data_seed(case: Dict[str, Any], data_seed: int) -> Tuple[List[str], List
     host = train(case, data, "metal", host_gradients=True)
     if not np.isfinite(gpu["raw"]).all():
         hard.append("predictions are not finite")
+    if not np.isfinite(list(gpu["evals"].values())).all():
+        hard.append(f"metrics are not finite: {gpu['evals']}")
     if gpu["text"] != again["text"]:
         hard.append("two runs differ")
     for name, rows in (("training", slice(None)), ("v0", slice(0, max(1, case["n"] // 3)))):
@@ -351,7 +355,8 @@ def check_case(case: Dict[str, Any]) -> List[str]:
         return [f"SKIP {str(exc)[:150]}"]
     if hard or not soft:
         return hard + soft
-    repeats = [one_data_seed(case, s) for s in (1, 2)]
+    # Other draws of features and rows, too: with the same ones, luck repeats itself.
+    repeats = [one_data_seed({**case, "params": {**case["params"], "seed": 7 + s}}, s) for s in (1, 2)]
     if any(h for h, _ in repeats):
         return soft + [x for h, _ in repeats for x in h]
     return soft if all(s for _, s in repeats) else []
@@ -413,6 +418,9 @@ def main() -> int:
         cases += finished
         seed += finished
         print(f"{cases} cases, {skipped} refused by training, {failures} failures", flush=True)
+    if cases == skipped:
+        print("no case was trained")
+        return 1
     return 1 if failures else 0
 
 

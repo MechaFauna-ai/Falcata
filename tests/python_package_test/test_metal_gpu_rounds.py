@@ -597,3 +597,53 @@ def test_members_that_sample_nodes_do_not_share_cut_columns() -> None:
         return result["boosters"][-1].predict(X)
 
     np.testing.assert_allclose(last_member([{}, by_node]), last_member([by_node]), atol=1e-6)
+
+
+@pytest.mark.parametrize("then_host", [False, True])
+def test_a_balanced_bag_outlives_new_labels(monkeypatch: pytest.MonkeyPatch, then_host: bool) -> None:
+    """Labels that change between two draws do not change the bag, on the GPU or when the host draws it again."""
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((20000, 6))
+    y = (X[:, 0] > 0).astype(np.float64)
+    params = _params("binary", bagging_freq=5, pos_bagging_fraction=0.2, neg_bagging_fraction=0.9)
+
+    def run() -> flc.Booster:
+        train_set = flc.Dataset(X, y)
+        booster = flc.Booster(params, train_set)
+        for i in range(14):
+            if i == 7:
+                train_set.set_label(1 - y)
+            if then_host and i == 8:
+                monkeypatch.setenv("FALCATA_METAL_GPU_ROUNDS", "0")
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert _root_counts(gpu) == _root_counts(host)
+
+
+def test_bags_after_a_rollback_to_the_initial_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression")
+    first = flc.train(_params("regression"), flc.Dataset(X, y), num_boost_round=3)
+    params = _params("regression", bagging_fraction=0.5, bagging_freq=5)
+
+    def run() -> flc.Booster:
+        booster = flc.train(params, flc.Dataset(X, y), num_boost_round=1, init_model=first, keep_training_booster=True)
+        booster.rollback_one_iter()
+        for _ in range(12):
+            booster.update()
+        return booster
+
+    gpu, host = _gpu_and_host(monkeypatch, run)
+    assert _root_counts(gpu) == _root_counts(host)
+
+
+def test_divergence_check_samples_the_same_gradients_on_both_paths() -> None:
+    """Row 1 is between the rows that the host looks at; iterations with it in the bag run on the host."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((131072, 3))
+    y = np.where(X[:, 0] > 0, 1.0, -1.0)
+    y[1] = 1e13
+    params = _params("regression", boost_from_average=False, learning_rate=1e-16, bagging_fraction=0.5, bagging_freq=1)
+    booster = flc.train({**params, "bagging_seed": 3}, flc.Dataset(X, y), num_boost_round=200)
+    assert booster.num_trees() == 200

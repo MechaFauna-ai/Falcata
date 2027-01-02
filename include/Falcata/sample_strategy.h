@@ -70,6 +70,9 @@ class SampleStrategy {
   /*! \brief A device trained iteration iter on rows that it drew itself, count of them: take over its state */
   virtual void OnDeviceSample(int /*iter*/, data_size_t /*count*/) {}
 
+  /*! \brief The labels that the current bag was drawn by if they have been set anew since, else nullptr */
+  virtual const label_t* ReplacedDrawLabels() const { return nullptr; }
+
   const std::vector<Random>& bagging_rands() const { return bagging_rands_; }
 
   int bagging_rand_block() const { return bagging_rand_block_; }

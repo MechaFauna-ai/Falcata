@@ -8498,7 +8498,6 @@ struct MetalRoundTreeIO {
   id<MTLBuffer> params = nil;
   id<MTLBuffer> stats = nil;
   id<MTLBuffer> blocks = nil;
-  id<MTLBuffer> sum_abs_all = nil;  // sum of |gradient| over all rows, before sampling
 };
 
 struct MetalRoundTrainer::Impl {
@@ -8534,7 +8533,7 @@ struct MetalRoundTrainer::Impl {
     std::vector<id<MTLCommandBuffer>> cbs;
     std::unique_ptr<ColSampler> sampler_before;   // set when trees sample their features
     uint64_t tree_index_before = 0;
-    bool has_bag = false;
+    id<MTLBuffer> sum_abs = nil;  // see round_sum_gradients
   };
 
   const Config* config;
@@ -8558,6 +8557,8 @@ struct MetalRoundTrainer::Impl {
   id<MTLBuffer> bag_count = nil;
   id<MTLBuffer> bag_streams = nil;
   id<MTLBuffer> bag_steps = nil;
+  id<MTLBuffer> bag_labels = nil;
+  bool bag_has_labels = false;  // the bag that was current at streams_iter was drawn by other labels: bag_labels
   id<MTLBuffer> goss_keys = nil;
   id<MTLBuffer> goss_hist = nil;
   id<MTLBuffer> goss_state = nil;
@@ -8578,6 +8579,8 @@ struct MetalRoundTrainer::Impl {
 
   MetalTreeLearner* main() const { return slots[0]; }
   size_t total_scores() const { return static_cast<size_t>(num_data) * static_cast<size_t>(num_class); }
+  size_t gradient_stride() const { return std::max<size_t>(1, total_scores() / kGradientSampleCap); }
+  size_t num_gradients_sampled() const { return (total_scores() + gradient_stride() - 1) / gradient_stride(); }
 
   /*! \brief Exchange a set with the learner's buffers of the same names. */
   static void Swap(MetalTreeLearner* learner, MetalRoundTreeIO* io) {
@@ -8598,7 +8601,9 @@ struct MetalRoundTrainer::Impl {
   void AllocateIO(MetalRoundTreeIO* io) {
     const auto& m = *main()->metal_;
     const auto like = [&](id<MTLBuffer> buffer) {
-      return [dev newBufferWithLength:std::max<NSUInteger>(16, buffer.length) options:MTLResourceStorageModeShared];
+      id<MTLBuffer> copy = nil;
+      EnsureSharedBuffer(dev, copy, buffer.length);
+      return copy;
     };
     io->dev_leaf_state = like(m.dev_leaf_state);
     io->dev_tree_ctrl = like(m.dev_tree_ctrl);
@@ -8614,7 +8619,6 @@ struct MetalRoundTrainer::Impl {
     EnsureSharedBuffer(dev, io->params, sizeof(metal::MetalRoundTreeParams));
     EnsureSharedBuffer(dev, io->stats, sizeof(metal::MetalRoundTreeStats));
     EnsureSharedBuffer(dev, io->blocks, num_blocks * sizeof(metal::MetalRoundBlockStats));
-    EnsureSharedBuffer(dev, io->sum_abs_all, sizeof(float));
   }
 
   void Allocate() {
@@ -8629,6 +8633,7 @@ struct MetalRoundTrainer::Impl {
     for (Round& round : rounds) {
       round.io.resize(static_cast<size_t>(num_class));
       round.tree_counter.resize(static_cast<size_t>(num_class));
+      EnsureSharedBuffer(dev, round.sum_abs, sizeof(float));
       for (auto& io : round.io) {
         AllocateIO(&io);
       }
@@ -8703,6 +8708,13 @@ struct MetalRoundTrainer::Impl {
         steps[2 * i + 1] = jump.second;
       }
     }
+    const label_t* labels = sampler.ReplacedDrawLabels();
+    bag_has_labels = labels != nullptr;
+    if (bag_has_labels) {
+      const size_t bytes = static_cast<size_t>(num_data) * sizeof(float);
+      EnsureSharedBuffer(dev, bag_labels, bytes);
+      std::memcpy(bag_labels.contents, labels, bytes);
+    }
     streams_iter = iter;
   }
 
@@ -8724,7 +8736,7 @@ struct MetalRoundTrainer::Impl {
       p.negative_below = static_cast<uint32_t>(std::ceil(std::min(1.0, sample.negative_fraction) * 32768.0));
       p.by_label = sample.by_label ? 1u : 0u;
       // A bag stays for freq rounds. Bags since the streams were uploaded; 0: the one that was current then.
-      const int bags = iter / sample.freq - (streams_iter - 1) / sample.freq;
+      const int bags = iter / sample.freq - (streams_iter > 0 ? (streams_iter - 1) / sample.freq : -1);
       constexpr data_size_t kStreamRows = 1024;
       p.last_stream = static_cast<uint32_t>((num_data - 1) / kStreamRows);
       const uint32_t last_rows = static_cast<uint32_t>(num_data) - p.last_stream * kStreamRows;
@@ -8734,7 +8746,7 @@ struct MetalRoundTrainer::Impl {
       [enc setComputePipelineState:m.pso_round_sample_bagging];
       [enc setBuffer:bag_streams offset:0 atIndex:0];
       [enc setBuffer:bag_steps offset:0 atIndex:1];
-      [enc setBuffer:label offset:0 atIndex:2];
+      [enc setBuffer:(bags == 0 && bag_has_labels) ? bag_labels : label offset:0 atIndex:2];
       [enc setBuffer:bag_mask offset:0 atIndex:3];
       [enc setBuffer:bag_offsets offset:0 atIndex:4];
       [enc setBytes:&p length:sizeof(p) atIndex:5];
@@ -8822,7 +8834,7 @@ struct MetalRoundTrainer::Impl {
   }
 
   void Submit(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy::DeviceSampleSpec& sample,
-              int iter, double shrinkage) {
+              int iter, double shrinkage, bool sums_gradients) {
     using SampleKind = SampleStrategy::DeviceSampleSpec::Kind;
     const bool has_bag =
         sample.kind == SampleKind::kBagging || (sample.kind == SampleKind::kGOSS && iter >= sample.first_iter);
@@ -8837,7 +8849,6 @@ struct MetalRoundTrainer::Impl {
     const uint64_t r = next_submit++;
     Round& round = rounds[r % rounds.size()];
     round.cbs.clear();
-    round.has_bag = has_bag;
     id<MTLBuffer> score_in = score[r % kScoreBuffers];
     id<MTLBuffer> score_out = score[(r + 1) % kScoreBuffers];
     id<MTLBuffer> weight_or_label = (spec.weights != nullptr) ? weight : label;
@@ -8917,17 +8928,20 @@ struct MetalRoundTrainer::Impl {
           }
           barrier();
         };
-        if (softmax) {
+        if (softmax && !has_bag) {
           encode_stats(false);
         }
-        if (has_bag) {
+        if (sums_gradients) {
+          const uint32_t stride_and_count[2] = {static_cast<uint32_t>(gradient_stride()),
+                                                static_cast<uint32_t>(num_gradients_sampled())};
           [enc setComputePipelineState:m.pso_round_sum_gradients];
-          for (int k = 0; k < num_class; ++k) {
-            [enc setBuffer:round.io[k].blocks offset:0 atIndex:0];
-            [enc setBuffer:round.io[k].sum_abs_all offset:0 atIndex:1];
-            [enc setBytes:&base length:sizeof(base) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-          }
+          [enc setBuffer:grad offset:0 atIndex:0];
+          [enc setBuffer:round.sum_abs offset:0 atIndex:1];
+          [enc setBytes:stride_and_count length:sizeof(stride_and_count) atIndex:2];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+        }
+        if (has_bag) {
+          barrier();  // GOSS changes the gradients
           EncodeSample(enc, sample, iter, barrier);
           encode_stats(true);
         }
@@ -9193,14 +9207,20 @@ bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class,
     return false;
   }
   // Scores and gradients: 8 bytes per row and class, in every score buffer and once for the gradients
-  const size_t bytes = static_cast<size_t>(metal->num_data_) * static_cast<size_t>(num_class) * 8ULL *
-                       (Impl::kScoreBuffers + 1);
+  size_t bytes = static_cast<size_t>(metal->num_data_) * static_cast<size_t>(num_class) * 8ULL *
+                 (Impl::kScoreBuffers + 1);
+  // Records of the trees, for every class of every round in flight (AllocateIO)
+  const size_t leaves = static_cast<size_t>(metal->config_->num_leaves) *
+                        (metal->GrowsBestFirstByLevels() ? static_cast<size_t>(kBestFirstGrowth) : 1ULL);
+  bytes += leaves * (sizeof(metal::MetalDevLeafState) + sizeof(metal::MetalDevSplitRecord) + 9ULL * sizeof(uint32_t)) *
+           static_cast<size_t>(num_class) * kRoundsInFlight;
   return bytes < metal::MetalContext::Instance().RecommendedMaxWorkingSetSize() / 4;
 }
 
 bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
                                    const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage,
                                    int rounds_left, ScoreUpdater* scores,
+                                   const std::function<bool(int)>& checks_at,
                                    const std::function<void(double)>& check_gradients,
                                    std::vector<std::unique_ptr<Tree>>* trees, data_size_t* num_sampled) {
   Impl& s = *impl_;
@@ -9214,7 +9234,8 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
   }
   const uint64_t first_round = s.next_collect;
   const auto submit = [&]() {
-    s.Submit(spec, sample, iter + static_cast<int>(s.next_submit - first_round), shrinkage);
+    const int at = iter + static_cast<int>(s.next_submit - first_round);
+    s.Submit(spec, sample, at, shrinkage, checks_at(at));
   };
   if (s.next_collect == s.next_submit) {
     s.next_tree_counter = s.main()->tree_counter();  // the host may have grown trees that found no split
@@ -9259,17 +9280,16 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
   }
   *num_sampled = static_cast<data_size_t>(
       reinterpret_cast<const metal::MetalRoundTreeStats*>(round.io[0].stats.contents)->num_rows);
-  // Over all rows, as on the host: whether an outlier is in the bag says nothing about divergence.
-  double sum_abs = 0.0;
-  for (const auto& io : round.io) {
-    sum_abs += round.has_bag ? *reinterpret_cast<const float*>(io.sum_abs_all.contents)
-                             : reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
-  }
-  try {
-    check_gradients(sum_abs / (static_cast<double>(s.num_data) * static_cast<double>(s.num_class)));
-  } catch (...) {
-    s.DropQueued();
-    throw;
+  // Of all rows, as on the host: whether an outlier is in the bag says nothing about divergence.
+  if (checks_at(iter)) {
+    const double mean_abs_gradient = static_cast<double>(*reinterpret_cast<const float*>(round.sum_abs.contents)) /
+                                     static_cast<double>(s.num_gradients_sampled());
+    try {
+      check_gradients(mean_abs_gradient);
+    } catch (...) {
+      s.DropQueued();
+      throw;
+    }
   }
   round.cbs.clear();
   trees->clear();

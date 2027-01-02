@@ -486,6 +486,8 @@ class MetalMulticlassTrainer {
 class MetalRoundTrainer {
  public:
   static constexpr int kRoundsInFlight = 2;
+  /*! \brief The mean |gradient| for the divergence check is that of at least this many gradients, or of all */
+  static constexpr size_t kGradientSampleCap = 1 << 16;
 
   MetalRoundTrainer(const Config* config, const Dataset* train_data, bool is_constant_hessian,
                     int num_class, TreeLearner* main_learner);
@@ -502,14 +504,16 @@ class MetalRoundTrainer {
    * \param iter Number of this round
    * \param rounds_left Rounds that the training may still need, this one included: limits queueing ahead
    * \param scores The training scores. On success they stay on the GPU until they are read
-   * \param check_gradients Called with the mean magnitude of the gradients before anything changes; may throw
+   * \param checks_at Whether the gradients of an iteration are checked
+   * \param check_gradients Called in these iterations with the mean magnitude, before anything changes; may throw
    * \param trees Output: one tree per class, before shrinkage
    * \param num_sampled Output: rows that the trees were fitted to
    * \return false if this round needs the host path; scores and learner are as before the call
    */
   bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
                   const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage, int rounds_left,
-                  ScoreUpdater* scores, const std::function<void(double)>& check_gradients,
+                  ScoreUpdater* scores, const std::function<bool(int)>& checks_at,
+                  const std::function<void(double)>& check_gradients,
                   std::vector<std::unique_ptr<Tree>>* trees, data_size_t* num_sampled);
 
   /*! \brief Take over a new configuration that the main learner already has. false: make a new trainer. */
