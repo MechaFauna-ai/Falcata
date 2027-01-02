@@ -2013,6 +2013,165 @@ inline void eval_numerical_split_sg_i32(
   }
 }
 
+// eval_numerical_split_sg_i32 for the common case: no monotone constraints, extra trees or path
+// smoothing. Same results, much less work per bin: every partial sum of an int32 histogram fits in an
+// int (the quantization bounds sum_i |q_i|), and the exact row count is only computed for the winner
+// and for bins that are close to min_data_in_leaf.
+inline uint exact_scan_count(int q_hess, dd cnt_factor) {
+  return round_dd_nonneg(dd_mul(dd_from_long((long)q_hess), cnt_factor));
+}
+
+inline void eval_numerical_split_fast_sg_i32(
+    thread int* g,
+    thread int* h,
+    MetalFeatMeta fm,
+    MetalSplitLeafDesc ld,
+    constant MetalSplitDispatchParams& p,
+    uint lane,
+    device MetalSplitOut* out_ptr)
+{
+  const uint nb = fm.num_bin;
+  const uint mode = fm.missing_mode;
+  int lg = 0, lh = 0;
+  for (uint k = 0u; k < 8u; ++k) {
+    const bool used = lane * 8u + k < nb;
+    g[k] = used ? g[k] : 0;
+    h[k] = used ? h[k] : 0;
+    lg += g[k];
+    lh += h[k];
+  }
+  int run_g = simd_prefix_exclusive_sum(lg);
+  int run_h = simd_prefix_exclusive_sum(lh);
+  const int tot_g = simd_shuffle(run_g + lg, 31u);
+  const int tot_h = simd_shuffle(run_h + lh, 31u);
+
+  int sp_g = 0, sp_h = 0;
+  if (mode <= 1u) {
+    const uint special_bin = (mode == 0u) ? fm.default_bin : (nb - 1u);
+    const ushort sp_lane = (ushort)(special_bin >> 3);
+    const uint sp_k = special_bin & 7u;
+    sp_g = simd_shuffle(lane == sp_lane ? g[sp_k] : 0, sp_lane);
+    sp_h = simd_shuffle(lane == sp_lane ? h[sp_k] : 0, sp_lane);
+  }
+
+  const float inv_g = p.inv_scale_g_hi;
+  const float inv_h = p.inv_scale_h_hi;
+  const float l2 = p.lambda_l2;
+  const bool l2_only = (p.lambda_l1 <= 0.0f && p.max_delta_step <= 0.0f);
+  const float n_f = (float)ld.num_data;
+  const float cnt_f = (tot_h > 0) ? n_f / (float)tot_h : 0.0f;
+  const float min_cnt = (float)p.min_data_in_leaf + 2.0f;
+
+  // (gain, key): the key orders ties as numerical_split_tie_better does.
+  float best_gain = -INFINITY;
+  uint best_key = 0u;
+  int best_lg = 0;
+  int best_lh = 0;
+  const uint num_dirs = (mode <= 1u) ? 2u : 1u;
+
+  for (uint k = 0u; k < 8u; ++k) {
+    run_g += g[k];
+    run_h += h[k];
+    const uint bin = lane * 8u + k;
+    if (bin + 1u >= nb) break;
+    for (uint dir = 0u; dir < num_dirs; ++dir) {
+      const bool def_left = (mode <= 1u) ? (dir == 0u) : (mode == 2u);
+      int cg = run_g;
+      int ch = run_h;
+      if (mode == 0u) {
+        if (def_left) {
+          if (bin + 1u == fm.default_bin) continue;
+          if (bin < fm.default_bin) {
+            cg += sp_g;
+            ch += sp_h;
+          }
+        } else {
+          if (bin == fm.default_bin) continue;
+          if (bin > fm.default_bin) {
+            cg -= sp_g;
+            ch -= sp_h;
+          }
+        }
+      } else if (mode == 1u && def_left) {
+        if (bin + 2u >= nb) continue;
+        cg += sp_g;
+        ch += sp_h;
+      }
+      const int dh = tot_h - ch;
+      const float lh_f = (float)ch * inv_h + 1e-15f;
+      const float rh_f = (float)dh * inv_h + 1e-15f;
+      if (lh_f < p.min_sum_hessian || rh_f < p.min_sum_hessian) continue;
+      const bool from_right = def_left || mode == 3u;
+      const float scan_cnt = (float)(from_right ? dh : ch) * cnt_f;
+      const float slack = min_cnt + scan_cnt * 1e-5f;
+      if (!(scan_cnt > slack && n_f - scan_cnt > slack)) {
+        const dd factor = (tot_h > 0) ? dd_div(dd_from_long((long)ld.num_data), dd_from_long((long)tot_h))
+                                      : dd{0.0f, 0.0f};
+        const uint scan = exact_scan_count(from_right ? dh : ch, factor);
+        const uint other = (ld.num_data > scan) ? (ld.num_data - scan) : 0u;
+        if (scan < p.min_data_in_leaf || other < p.min_data_in_leaf) continue;
+      }
+      const float lg_f = (float)cg * inv_g;
+      const float rg_f = (float)(tot_g - cg) * inv_g;
+      float gain;
+      if (l2_only) {
+        gain = (lg_f * lg_f) / max(lh_f + l2, 1e-15f) + (rg_f * rg_f) / max(rh_f + l2, 1e-15f);
+      } else {
+        gain = f32_leaf_gain(lg_f, lh_f, p.lambda_l1, l2, p.max_delta_step, 0.0f, 0u, 0.0f) +
+               f32_leaf_gain(rg_f, rh_f, p.lambda_l1, l2, p.max_delta_step, 0.0f, 0u, 0.0f);
+      }
+      const uint dl = def_left ? 1u : 0u;
+      const uint key = (1u << 30) | (dl << 16) | (from_right ? bin : (0xFFFFu - bin));
+      if (gain > best_gain || (gain == best_gain && key > best_key)) {
+        best_gain = gain;
+        best_key = key;
+        best_lg = cg;
+        best_lh = ch;
+      }
+    }
+  }
+
+  const float top_gain = simd_max(best_gain);
+  const uint top_key = simd_max(best_gain == top_gain ? best_key : 0u);
+  if (top_key == 0u) {
+    if (lane == 0u) *out_ptr = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, (long)tot_g, (long)tot_h};
+    return;
+  }
+  // Keys are unique per bin and direction, so exactly one lane holds the winner.
+  if (best_gain != top_gain || best_key != top_key) return;
+
+  const uint best_dl = (top_key >> 16) & 1u;
+  const bool from_right = (best_dl != 0u) || mode == 3u;
+  const uint best_bin = from_right ? (top_key & 0xFFFFu) : (0xFFFFu - (top_key & 0xFFFFu));
+  const dd factor = dd_div(dd_from_long((long)ld.num_data), dd_from_long((long)tot_h));
+  const uint scan = exact_scan_count(from_right ? tot_h - best_lh : best_lh, factor);
+  const uint other = (ld.num_data > scan) ? (ld.num_data - scan) : 0u;
+  const uint best_lcnt = from_right ? other : scan;
+
+  const dd inv_g_d = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+  const dd inv_h_d = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+  const dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
+  const dd tot_g_d = dd_mul(dd_from_long((long)tot_g), inv_g_d);
+  const dd tot_h_d = dd_add(dd_mul(dd_from_long((long)tot_h), inv_h_d), {0.0f, 2e-15f});
+  const dd shift = dd_add(
+      dd_leaf_gain(tot_g_d, tot_h_d, p.lambda_l1, l2, p.max_delta_step, 0.0f, ld.num_data, parent_out),
+      dd_make(p.min_gain_to_split));
+  const dd lg_d = dd_mul(dd_from_long((long)best_lg), inv_g_d);
+  const dd lh_d = dd_add(dd_mul(dd_from_long((long)best_lh), inv_h_d), {0.0f, 1e-15f});
+  const dd rg_d = dd_mul(dd_from_long((long)(tot_g - best_lg)), inv_g_d);
+  const dd rh_d = dd_add(dd_mul(dd_from_long((long)(tot_h - best_lh)), inv_h_d), {0.0f, 1e-15f});
+  const dd raw = dd_add(
+      dd_leaf_gain(lg_d, lh_d, p.lambda_l1, l2, p.max_delta_step, 0.0f, best_lcnt, parent_out),
+      dd_leaf_gain(rg_d, rh_d, p.lambda_l1, l2, p.max_delta_step, 0.0f, ld.num_data - best_lcnt, parent_out));
+  const dd pen = dd_mul(dd_sub(raw, shift), dd_make(fm.penalty));
+  const uint bf = best_bin | (best_dl << 16) | (1u << 17);
+  *out_ptr = {pen.hi, pen.lo, bf, best_lcnt, (long)best_lg, (long)best_lh, (long)tot_g, (long)tot_h};
+}
+
+inline bool fast_split_eval(constant MetalSplitDispatchParams& p) {
+  return p.use_monotone == 0u && p.use_extra_trees == 0u && p.path_smooth <= 1e-15f;
+}
+
 kernel void split_find_numerical_simdgroup_i32(
     device const int* hist_g [[buffer(0)]],
     device const int* hist_h [[buffer(1)]],
@@ -2055,7 +2214,11 @@ kernel void split_find_numerical_simdgroup_i32(
 
   int g[8] = {gv0.x, gv0.y, gv0.z, gv0.w, gv1.x, gv1.y, gv1.z, gv1.w};
   int h[8] = {hv0.x, hv0.y, hv0.z, hv0.w, hv1.x, hv1.y, hv1.z, hv1.w};
-  eval_numerical_split_sg_i32(g, h, fm, ld, p, lane, &out_splits[lf]);
+  if (fast_split_eval(p)) {
+    eval_numerical_split_fast_sg_i32(g, h, fm, ld, p, lane, &out_splits[lf]);
+  } else {
+    eval_numerical_split_sg_i32(g, h, fm, ld, p, lane, &out_splits[lf]);
+  }
 }
 
 kernel void hist_sub_and_split_pair_i32(
@@ -2134,21 +2297,28 @@ kernel void hist_sub_and_split_pair_i32(
     }
   }
 
+  const bool fast = fast_split_eval(p);
   if ((sp.eval_mask & 1u) != 0u) {
     int g[8] = {sg0.x, sg0.y, sg0.z, sg0.w, sg1.x, sg1.y, sg1.z, sg1.w};
     int h[8] = {sh0.x, sh0.y, sh0.z, sh0.w, sh1.x, sh1.y, sh1.z, sh1.w};
     MetalSplitLeafDesc ld_s = leaves[sp.eval_idx_small];
-    eval_numerical_split_sg_i32(
-        g, h, fm, ld_s, p, lane,
-        &out_splits[(ulong)sp.eval_idx_small * p.num_active + act_idx]);
+    device MetalSplitOut* out_small = &out_splits[(ulong)sp.eval_idx_small * p.num_active + act_idx];
+    if (fast) {
+      eval_numerical_split_fast_sg_i32(g, h, fm, ld_s, p, lane, out_small);
+    } else {
+      eval_numerical_split_sg_i32(g, h, fm, ld_s, p, lane, out_small);
+    }
   }
   if ((sp.eval_mask & 2u) != 0u) {
     int g[8] = {lg0.x, lg0.y, lg0.z, lg0.w, lg1.x, lg1.y, lg1.z, lg1.w};
     int h[8] = {lh0.x, lh0.y, lh0.z, lh0.w, lh1.x, lh1.y, lh1.z, lh1.w};
     MetalSplitLeafDesc ld_l = leaves[sp.eval_idx_large];
-    eval_numerical_split_sg_i32(
-        g, h, fm, ld_l, p, lane,
-        &out_splits[(ulong)sp.eval_idx_large * p.num_active + act_idx]);
+    device MetalSplitOut* out_large = &out_splits[(ulong)sp.eval_idx_large * p.num_active + act_idx];
+    if (fast) {
+      eval_numerical_split_fast_sg_i32(g, h, fm, ld_l, p, lane, out_large);
+    } else {
+      eval_numerical_split_sg_i32(g, h, fm, ld_l, p, lane, out_large);
+    }
   }
 }
 

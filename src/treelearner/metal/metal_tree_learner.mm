@@ -37,6 +37,7 @@
 
 #include "../../boosting/score_updater.hpp"
 #include "../../metal/metal_context.hpp"
+#include "../../metal/metal_kernel_profile.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../piecewise_linear_tree.hpp"
 #include "metal_advanced_modes.hpp"
@@ -418,6 +419,7 @@ struct LazyMetalPSO {
       auto& ctx = metal::MetalContext::Instance();
       cached = (__bridge id<MTLComputePipelineState>)ctx.GetOrCreatePipeline(
           kMetalTreeLibKey, metal::GetTreeLearnerMetalSource(), fn_name);
+      metal::KernelProfileName(cached, fn_name);
     }
     return cached;
   }
@@ -2643,7 +2645,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = metal::NewComputeEncoder(cb, MTLDispatchTypeSerial);
     ScopedComputeEncoder enc_guard(enc);
 
     // 0. Optional per-tree compact striped-tile gather (reads ONLY active col_bins!)
@@ -3365,7 +3367,7 @@ void* MetalTreeLearner::EncodeCompleteDeviceTreeCB(
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->slot_queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = metal::NewComputeEncoder(cb, MTLDispatchTypeSerial);
     ScopedComputeEncoder enc_guard(enc);
 
     // 0. Per-tree compact striped-tile gather (if active)
@@ -3811,7 +3813,7 @@ void* MetalTreeLearner::EncodeSelectiveDeviceTreeCB(
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->slot_queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = metal::NewComputeEncoder(cb, MTLDispatchTypeSerial);
     ScopedComputeEncoder enc_guard(enc);
 
     // 0. Per-tree compact striped-tile gather (only when a tiled-bin kernel will read it)
