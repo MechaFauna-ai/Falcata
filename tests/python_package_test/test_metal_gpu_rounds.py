@@ -123,9 +123,7 @@ def test_rollback_discards_queued_rounds(objective: str) -> None:
     for _ in range(6):
         booster.update()
     assert booster.current_iteration() == 15
-    np.testing.assert_allclose(
-        booster.eval_train()[0][2], _loss(objective, y, booster.predict(X)), rtol=1e-6
-    )
+    np.testing.assert_allclose(booster.eval_train()[0][2], _loss(objective, y, booster.predict(X)), rtol=1e-6)
 
 
 @pytest.mark.parametrize("objective", OBJECTIVES)
@@ -138,9 +136,7 @@ def test_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch, objective: str)
     host = _without_rounds(monkeypatch, *args, **kwargs)
     shrinkage = [t["shrinkage"] for t in gpu.dump_model()["tree_info"]]
     assert shrinkage == [t["shrinkage"] for t in host.dump_model()["tree_info"]]
-    np.testing.assert_allclose(
-        _loss(objective, y, gpu.predict(X)), _loss(objective, y, host.predict(X)), rtol=2e-3
-    )
+    np.testing.assert_allclose(_loss(objective, y, gpu.predict(X)), _loss(objective, y, host.predict(X)), rtol=2e-3)
 
 
 def test_new_tree_shape_while_rounds_are_queued() -> None:

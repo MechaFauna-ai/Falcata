@@ -4799,7 +4799,7 @@ bool GBDT::MetalRoundsUsable(ObjectiveFunction::DeviceGradientSpec* spec) const 
       data_sample_strategy_->HasRowMult()) {
     return false;
   }
-  if (!std::all_of(class_need_train_.begin(), class_need_train_.end(), [](bool need) { return need; })) {
+  if (std::find(class_need_train_.begin(), class_need_train_.end(), false) != class_need_train_.end()) {
     return false;
   }
   return objective_function_->GetDeviceGradientSpec(spec) &&
