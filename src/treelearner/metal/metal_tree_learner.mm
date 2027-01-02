@@ -506,6 +506,12 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_round_gradients_softmax{"round_gradients_softmax"};
   LazyMetalPSO pso_round_gradient_stats{"round_gradient_stats"};
   LazyMetalPSO pso_round_begin_tree{"round_begin_tree"};
+  LazyMetalPSO pso_round_sample_bagging{"round_sample_bagging"};
+  LazyMetalPSO pso_round_goss_histogram{"round_goss_histogram"};
+  LazyMetalPSO pso_round_goss_select{"round_goss_select"};
+  LazyMetalPSO pso_round_sample_goss{"round_sample_goss"};
+  LazyMetalPSO pso_round_sample_offsets{"round_sample_offsets"};
+  LazyMetalPSO pso_round_sample_list{"round_sample_list"};
   LazyMetalPSO pso_round_quantize{"round_quantize"};
   LazyMetalPSO pso_round_plan_scores{"round_plan_scores"};
   LazyMetalPSO pso_round_add_scores{"round_add_scores"};
@@ -931,7 +937,7 @@ bool MetalTreeLearner::RoundsSupported() const {
   return GrowsConcurrently() && config_->quant_mode == std::string("none") &&
          !config_->use_quantized_grad && config_->path_smooth <= kEpsilon && config_->num_leaves > 1 &&
          config_->post_prune_gamma <= 0.0 && num_data_ >= 2 * std::max(1, config_->min_data_in_leaf) &&
-         full_train_data_ == train_data_ && used_data_indices_ == nullptr;
+         full_train_data_ == train_data_;
 }
 
 bool MetalTreeLearner::ForestConcurrentSupported() const {
@@ -6115,7 +6121,8 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
   }
 
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats->size());
-  const data_size_t n_used_root = (used_data_indices_ == nullptr) ? num_data_ : used_data_count_;
+  const data_size_t n_used_root =
+      (expected_device_bag_ > 0) ? expected_device_bag_ : (used_data_indices_ == nullptr) ? num_data_ : used_data_count_;
   const bool is_quant_mode = (config_->quant_mode == "stochastic" || config_->quant_mode == "fixedpoint");
   const int qbins_root = std::max(2, config_->num_grad_quant_bins);
   constexpr uint64_t kMaxI32SumRoot = (1ULL << 31) - 4194304ULL;
@@ -6150,7 +6157,10 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
   metal_->indices_ptr = metal_->indices_a_ptr;
   std::fill(leaf_begin_.begin(), leaf_begin_.end(), 0);
   std::fill(leaf_count_.begin(), leaf_count_.end(), 0);
-  if (used_data_indices_ == nullptr) {
+  if (expected_device_bag_ > 0) {
+    leaf_count_[0] = expected_device_bag_;
+    root_implicit_iota_ = false;
+  } else if (used_data_indices_ == nullptr) {
     leaf_count_[0] = num_data_;
     root_implicit_iota_ = true;
     if (has_sparse_cols_ && num_data_ > 0) {
@@ -8474,6 +8484,17 @@ struct MetalRoundTrainer::Impl {
   id<MTLBuffer> grad = nil;
   id<MTLBuffer> label = nil;
   id<MTLBuffer> weight = nil;
+  // Row sampling
+  id<MTLBuffer> bag_mask = nil;
+  id<MTLBuffer> bag_offsets = nil;
+  id<MTLBuffer> bag_rows = nil;
+  id<MTLBuffer> bag_count = nil;
+  id<MTLBuffer> bag_streams = nil;
+  id<MTLBuffer> bag_steps = nil;
+  id<MTLBuffer> goss_keys = nil;
+  id<MTLBuffer> goss_hist = nil;
+  id<MTLBuffer> goss_state = nil;
+  int streams_iter = 0;  // bag_streams is as before this round
   std::array<Round, kRoundsInFlight> rounds;
   // Rounds [next_collect, next_submit) are queued. Round r reads score[r % kScoreBuffers] and writes the next.
   uint64_t next_collect = 0;
@@ -8595,6 +8616,119 @@ struct MetalRoundTrainer::Impl {
     calm_rounds = 0;
   }
 
+  /*! \brief The streams that the host's bags come from, as they are before round iter. */
+  void UploadStreams(const SampleStrategy& sampler, int iter) {
+    const std::vector<Random>& streams = sampler.bagging_rands();
+    EnsureSharedBuffer(dev, bag_streams, std::max<size_t>(1, streams.size()) * sizeof(uint32_t));
+    auto* out = reinterpret_cast<uint32_t*>(bag_streams.contents);
+    for (size_t b = 0; b < streams.size(); ++b) {
+      out[b] = streams[b].state();
+    }
+    if (bag_steps == nil) {
+      EnsureSharedBuffer(dev, bag_steps, static_cast<size_t>(sampler.bagging_rand_block()) * 2 * sizeof(uint32_t));
+      auto* steps = reinterpret_cast<uint32_t*>(bag_steps.contents);
+      for (int i = 0; i < sampler.bagging_rand_block(); ++i) {
+        const auto jump = Random::Jump(static_cast<uint32_t>(i + 1));
+        steps[2 * i] = jump.first;
+        steps[2 * i + 1] = jump.second;
+      }
+    }
+    streams_iter = iter;
+  }
+
+  /*! \brief Draw the rows of round iter; they end up in bag_rows, and their number in bag_count. */
+  template <typename Barrier>
+  void EncodeSample(id<MTLComputeCommandEncoder> enc, const SampleStrategy::DeviceSampleSpec& sample, int iter,
+                    const Barrier& barrier) {
+    using Kind = SampleStrategy::DeviceSampleSpec::Kind;
+    const auto& m = *main()->metal_;
+    const MTLSize group = MTLSizeMake(256, 1, 1);
+    const MTLSize blocks = MTLSizeMake(num_blocks, 1, 1);
+    metal::MetalRoundSampleParams p{};
+    p.num_data = static_cast<uint32_t>(num_data);
+    p.num_class = static_cast<uint32_t>(num_class);
+    p.num_blocks = num_blocks;
+    if (sample.kind == Kind::kBagging) {
+      // Draws are multiples of 2^-15, so that "below the fraction" is a comparison of integers.
+      p.positive_below = static_cast<uint32_t>(std::ceil(std::min(1.0, sample.positive_fraction) * 32768.0));
+      p.negative_below = static_cast<uint32_t>(std::ceil(std::min(1.0, sample.negative_fraction) * 32768.0));
+      p.by_label = sample.by_label ? 1u : 0u;
+      // A bag stays for freq rounds. Bags since the streams were uploaded; 0: the one that was current then.
+      const int bags = iter / sample.freq - (streams_iter - 1) / sample.freq;
+      constexpr data_size_t kStreamRows = 1024;
+      p.last_stream = static_cast<uint32_t>((num_data - 1) / kStreamRows);
+      const uint32_t last_rows = static_cast<uint32_t>(num_data) - p.last_stream * kStreamRows;
+      const uint32_t skip = static_cast<uint32_t>(bags - 1);
+      std::tie(p.jump_factor, p.jump_summand) = Random::Jump(skip * kStreamRows);
+      std::tie(p.last_factor, p.last_summand) = Random::Jump(skip * last_rows);
+      [enc setComputePipelineState:m.pso_round_sample_bagging];
+      [enc setBuffer:bag_streams offset:0 atIndex:0];
+      [enc setBuffer:bag_steps offset:0 atIndex:1];
+      [enc setBuffer:label offset:0 atIndex:2];
+      [enc setBuffer:bag_mask offset:0 atIndex:3];
+      [enc setBuffer:bag_offsets offset:0 atIndex:4];
+      [enc setBytes:&p length:sizeof(p) atIndex:5];
+      [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+    } else {
+      p.top_k = static_cast<uint32_t>(sample.top_k);
+      p.other_k = static_cast<uint32_t>(sample.other_k);
+      p.seed = DitherHash(static_cast<uint32_t>(iter) * 0x9E3779B9u ^ static_cast<uint32_t>(sample.seed));
+      for (uint32_t pass = 0u; pass < 3u; ++pass) {
+        [enc setComputePipelineState:m.pso_round_goss_histogram];
+        [enc setBuffer:grad offset:0 atIndex:0];
+        [enc setBuffer:goss_keys offset:0 atIndex:1];
+        [enc setBuffer:goss_state offset:0 atIndex:2];
+        [enc setBuffer:goss_hist offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc setBytes:&pass length:sizeof(pass) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((static_cast<NSUInteger>(num_data) + 16383) / 16384, 1, 1)
+            threadsPerThreadgroup:group];
+        barrier();
+        [enc setComputePipelineState:m.pso_round_goss_select];
+        [enc setBuffer:goss_state offset:0 atIndex:0];
+        [enc setBuffer:goss_hist offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc setBytes:&pass length:sizeof(pass) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+        barrier();
+      }
+      [enc setComputePipelineState:m.pso_round_sample_goss];
+      [enc setBuffer:grad offset:0 atIndex:0];
+      [enc setBuffer:goss_keys offset:0 atIndex:1];
+      [enc setBuffer:goss_state offset:0 atIndex:2];
+      [enc setBuffer:bag_mask offset:0 atIndex:3];
+      [enc setBuffer:bag_offsets offset:0 atIndex:4];
+      [enc setBytes:&p length:sizeof(p) atIndex:5];
+      [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+    }
+    barrier();
+    [enc setComputePipelineState:m.pso_round_sample_offsets];
+    [enc setBuffer:bag_offsets offset:0 atIndex:0];
+    [enc setBuffer:bag_count offset:0 atIndex:1];
+    [enc setBytes:&p length:sizeof(p) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    barrier();
+    [enc setComputePipelineState:m.pso_round_sample_list];
+    [enc setBuffer:bag_mask offset:0 atIndex:0];
+    [enc setBuffer:bag_offsets offset:0 atIndex:1];
+    [enc setBuffer:bag_rows offset:0 atIndex:2];
+    [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+    barrier();
+  }
+
+  void AllocateSampling(const SampleStrategy::DeviceSampleSpec& sample) {
+    EnsurePrivateBuffer(dev, bag_rows, static_cast<size_t>(num_data) * sizeof(uint32_t));
+    EnsurePrivateBuffer(dev, bag_mask, static_cast<size_t>(num_blocks) * kBlockRows / 8);
+    EnsurePrivateBuffer(dev, bag_offsets, static_cast<size_t>(num_blocks) * sizeof(uint32_t));
+    EnsurePrivateBuffer(dev, bag_count, sizeof(uint32_t));
+    if (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kGOSS && goss_hist == nil) {
+      EnsurePrivateBuffer(dev, goss_keys, static_cast<size_t>(num_data) * sizeof(uint32_t));
+      EnsurePrivateBuffer(dev, goss_state, 4 * sizeof(uint32_t));
+      EnsureSharedBuffer(dev, goss_hist, 2048 * sizeof(uint32_t));
+      std::memset(goss_hist.contents, 0, 2048 * sizeof(uint32_t));
+    }
+  }
+
   void Upload(const ObjectiveFunction::DeviceGradientSpec& spec, ScoreUpdater* scores) {
     const double* host = scores->score();
     float* out = reinterpret_cast<float*>(score[next_collect % kScoreBuffers].contents);
@@ -8617,7 +8751,19 @@ struct MetalRoundTrainer::Impl {
     }
   }
 
-  void Submit(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage) {
+  void Submit(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy::DeviceSampleSpec& sample,
+              int iter, double shrinkage) {
+    using SampleKind = SampleStrategy::DeviceSampleSpec::Kind;
+    const bool has_bag =
+        sample.kind == SampleKind::kBagging || (sample.kind == SampleKind::kGOSS && iter >= sample.first_iter);
+    data_size_t expected_rows = 0;
+    if (has_bag) {
+      AllocateSampling(sample);
+      expected_rows = (sample.kind == SampleKind::kGOSS)
+                          ? sample.top_k + sample.other_k
+                          : static_cast<data_size_t>(num_data * std::max(sample.positive_fraction, sample.negative_fraction));
+      expected_rows = std::max<data_size_t>(1, std::min(num_data, expected_rows));
+    }
     const uint64_t r = next_submit++;
     Round& round = rounds[r % rounds.size()];
     round.cbs.clear();
@@ -8634,6 +8780,10 @@ struct MetalRoundTrainer::Impl {
     base.has_weight = (spec.weights != nullptr) ? 1u : 0u;
     base.const_hess = is_constant_hessian ? 1u : 0u;
     base.num_blocks = num_blocks;
+    base.has_bag = has_bag ? 1u : 0u;
+    // Kernels read these only for drawn rows, but every argument needs a buffer.
+    id<MTLBuffer> rows_or_any = has_bag ? bag_rows : label;
+    id<MTLBuffer> count_or_any = has_bag ? bag_count : label;
     base.sigmoid = static_cast<float>(spec.sigmoid);
     base.negative_weight = static_cast<float>(spec.negative_weight);
     base.positive_weight = static_cast<float>(spec.positive_weight);
@@ -8666,16 +8816,6 @@ struct MetalRoundTrainer::Impl {
         if (softmax) {
           [enc setBytes:&base length:sizeof(base) atIndex:4];
           [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(num_data), 1, 1) threadsPerThreadgroup:group];
-          barrier();
-          [enc setComputePipelineState:m.pso_round_gradient_stats];
-          for (int k = 0; k < num_class; ++k) {
-            metal::MetalRoundParams p = base;
-            p.class_id = static_cast<uint32_t>(k);
-            [enc setBuffer:grad offset:0 atIndex:0];
-            [enc setBuffer:round.io[k].blocks offset:0 atIndex:1];
-            [enc setBytes:&p length:sizeof(p) atIndex:2];
-            [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
-          }
         } else {
           for (int k = 0; k < num_class; ++k) {
             metal::MetalRoundParams p = base;
@@ -8690,6 +8830,23 @@ struct MetalRoundTrainer::Impl {
           }
         }
         barrier();
+        if (has_bag) {
+          EncodeSample(enc, sample, iter, barrier);
+        }
+        if (softmax || has_bag) {
+          [enc setComputePipelineState:m.pso_round_gradient_stats];
+          for (int k = 0; k < num_class; ++k) {
+            metal::MetalRoundParams p = base;
+            p.class_id = static_cast<uint32_t>(k);
+            [enc setBuffer:grad offset:0 atIndex:0];
+            [enc setBuffer:round.io[k].blocks offset:0 atIndex:1];
+            [enc setBytes:&p length:sizeof(p) atIndex:2];
+            [enc setBuffer:rows_or_any offset:0 atIndex:3];
+            [enc setBuffer:count_or_any offset:0 atIndex:4];
+            [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+          }
+          barrier();
+        }
       }
 
       const int num_slots = static_cast<int>(slots.size());
@@ -8725,7 +8882,9 @@ struct MetalRoundTrainer::Impl {
           sampler->ResetByTree();
           std::vector<uint32_t> active, cat_active;
           std::vector<int> wide;
+          learner->expected_device_bag_ = expected_rows;
           learner->PrepareTreeFeatureAndRootState(sampler->is_feature_used_bytree(), &active, &cat_active, &wide);
+          learner->expected_device_bag_ = 0;
           learner->use_packed16_ = false;
           learner->inv_scale_g_ = 1.0;
           learner->inv_scale_h_ = 1.0;
@@ -8746,6 +8905,8 @@ struct MetalRoundTrainer::Impl {
           [enc setBuffer:learner->metal_->split_leaves offset:0 atIndex:3];
           [enc setBuffer:learner->metal_->dev_leaf_state offset:0 atIndex:4];
           [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:5];
+          [enc setBuffer:count_or_any offset:0 atIndex:6];
+          [enc setBuffer:learner->metal_->hist_leaves offset:0 atIndex:7];
           [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
         }
         barrier();
@@ -8756,13 +8917,15 @@ struct MetalRoundTrainer::Impl {
           [enc setBuffer:round.io[first + i].stats offset:0 atIndex:2];
           [enc setBuffer:round.io[first + i].blocks offset:0 atIndex:3];
           [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:4];
+          [enc setBuffer:rows_or_any offset:0 atIndex:5];
+          [enc setBuffer:slots[i]->metal_->indices_a offset:0 atIndex:6];
           [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
         }
         barrier();
 
         MetalTreeLearner::EncodeDeviceTrees(enc, lane_ptrs, complete, true);
 
-        if (main()->has_col_bins_ && num_data >= kMinRowsToAddByRow) {
+        if (has_bag || (main()->has_col_bins_ && num_data >= kMinRowsToAddByRow)) {
           [enc setComputePipelineState:m.pso_round_build_nodes];
           for (int i = 0; i < count; ++i) {
             const auto& b = *slots[i]->metal_;
@@ -8834,13 +8997,13 @@ struct MetalRoundTrainer::Impl {
   bool EnoughLevels(const MetalRoundTreeIO& io) const {
     const auto& st = *reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents);
     const auto* blocks = reinterpret_cast<const metal::MetalRoundBlockStats*>(io.blocks.contents);
-    const double n = static_cast<double>(num_data);
+    const double n = static_cast<double>(st.num_rows);
     const auto enough = [&](double sum_abs, double max_abs, double scale, bool dithered, double small_sum,
                             double small_cnt) {
       if (!std::isfinite(sum_abs) || !std::isfinite(max_abs)) return false;
       if (sum_abs <= 0.0 || !dithered) return true;
       double levels = scale * sum_abs / n;
-      if (num_data > 1 && max_abs > 16.0 * sum_abs / n) {
+      if (st.num_rows > 1u && max_abs > 16.0 * sum_abs / n) {
         levels = std::min(levels, scale * ((small_cnt >= 0.01 * n && small_cnt > 0.0)
                                                ? small_sum / small_cnt
                                                : std::max(0.0, sum_abs - max_abs) / (n - 1.0)));
@@ -8864,7 +9027,7 @@ struct MetalRoundTrainer::Impl {
     MetalTreeLearner* learner = main();
     const auto& st = *reinterpret_cast<const metal::MetalRoundTreeStats*>(io->stats.contents);
     learner->constraints_->Reset();
-    learner->leaf_count_[0] = num_data;
+    learner->leaf_count_[0] = static_cast<data_size_t>(st.num_rows);
     learner->leaf_states_[0] = {};
     learner->leaf_states_[0].sum_grad = static_cast<double>(st.sum_g_hi) + static_cast<double>(st.sum_g_lo);
     learner->leaf_states_[0].sum_hess = static_cast<double>(st.sum_h_hi) + static_cast<double>(st.sum_h_lo);
@@ -8913,7 +9076,7 @@ void MetalRoundTrainer::DropQueued() {
 bool MetalRoundTrainer::ResetConfig(const Config* config) {
   Impl& s = *impl_;
   s.DropQueued();
-  if (!Supports(s.main(), s.num_class)) {
+  if (!Supports(s.main(), s.num_class, {})) {
     return false;
   }
   s.config = config;
@@ -8925,12 +9088,18 @@ bool MetalRoundTrainer::ResetConfig(const Config* config) {
     round.io.clear();
   }
   s.Allocate();
+  s.uploaded = false;  // a new bagging seed starts new streams
   return true;
 }
 
-bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class) {
+bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class,
+                                 const SampleStrategy::DeviceSampleSpec& sample) {
   auto* metal = dynamic_cast<MetalTreeLearner*>(learner);
   if (metal == nullptr || !metal->RoundsSupported()) {
+    return false;
+  }
+  // Rows that were not drawn get their scores from a walk down the tree, which reads the columns.
+  if (sample.kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows && !metal->has_col_bins_) {
     return false;
   }
   // Scores and gradients: 8 bytes per row and class, in every score buffer and once for the gradients
@@ -8939,25 +9108,34 @@ bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class) {
   return bytes < metal::MetalContext::Instance().RecommendedMaxWorkingSetSize() / 4;
 }
 
-bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage,
+bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
+                                   const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage,
                                    int rounds_left, ScoreUpdater* scores,
-                                   std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient) {
+                                   std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient,
+                                   data_size_t* num_sampled) {
   Impl& s = *impl_;
   if (s.score_owner != scores || s.score_version != scores->host_version() || !s.uploaded ||
       s.field_version != s.train_data->field_version()) {
     s.DropQueued();
     s.Upload(spec, scores);
+    if (sample.kind == SampleStrategy::DeviceSampleSpec::Kind::kBagging) {
+      s.UploadStreams(sampler, iter);
+    }
     s.next_tree_counter = s.main()->tree_counter();
   } else if (s.queued_shrinkage != shrinkage) {
     s.DropQueued();
   }
+  const uint64_t first_round = s.next_collect;
+  const auto submit = [&]() {
+    s.Submit(spec, sample, iter + static_cast<int>(s.next_submit - first_round), shrinkage);
+  };
   if (s.next_collect == s.next_submit) {
-    s.Submit(spec, shrinkage);
+    submit();
   }
   const auto queue_ahead = [&]() {
     const int ahead = (s.calm_rounds >= Impl::kCalmRounds) ? kRoundsInFlight : 0;
     while (s.next_submit - s.next_collect < static_cast<uint64_t>(std::min(ahead, rounds_left))) {
-      s.Submit(spec, shrinkage);
+      submit();
     }
   };
   queue_ahead();
@@ -8987,7 +9165,9 @@ bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& 
   for (const auto& io : round.io) {
     sum_abs += reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
   }
-  *mean_abs_gradient = sum_abs / static_cast<double>(s.total_scores());
+  *num_sampled = static_cast<data_size_t>(
+      reinterpret_cast<const metal::MetalRoundTreeStats*>(round.io[0].stats.contents)->num_rows);
+  *mean_abs_gradient = sum_abs / (static_cast<double>(*num_sampled) * static_cast<double>(s.num_class));
   for (auto& io : round.io) {
     trees->push_back(s.BuildTree(&io));
   }

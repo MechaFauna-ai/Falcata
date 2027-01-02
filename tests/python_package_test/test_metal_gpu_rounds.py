@@ -133,6 +133,96 @@ def test_other_objectives_match_host_gradients(
     np.testing.assert_allclose(losses[0], losses[1], rtol=2e-3)
 
 
+BAGS = [
+    {"bagging_fraction": 0.632, "bagging_freq": 1},
+    {"bagging_fraction": 0.5, "bagging_freq": 3, "bagging_seed": 11},
+    {"bagging_fraction": 0.8, "bagging_freq": 2, "feature_fraction": 0.6, "max_depth": -1, "num_leaves": 40},
+]
+
+
+def _assert_rounds(capfd: pytest.CaptureFixture) -> None:
+    captured = capfd.readouterr()
+    assert (captured.out + captured.err).count("Boosting rounds run on the GPU") == 1
+
+
+@pytest.mark.parametrize("n", [1024, 9000, 20481])
+@pytest.mark.parametrize("bag", BAGS)
+def test_bagging_draws_the_rows_of_the_host(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture, bag: Dict[str, Any], n: int
+) -> None:
+    X, y = _data("regression", n=n)
+    params = _params("regression", verbosity=2, **bag)
+    gpu = flc.train(params, flc.Dataset(X, y), num_boost_round=ROUNDS)
+    host = _without_rounds(monkeypatch, params, flc.Dataset(X, y), num_boost_round=ROUNDS)
+    _assert_rounds(capfd)
+    counts = [[t["tree_structure"].get("internal_count") for t in b.dump_model()["tree_info"]] for b in (gpu, host)]
+    assert counts[0] == counts[1]
+    np.testing.assert_allclose(gpu.predict(X), host.predict(X), rtol=0, atol=1e-12)
+
+
+def test_balanced_bagging_draws_the_rows_of_the_host(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture
+) -> None:
+    X, y = _data("binary")
+    bag = {"pos_bagging_fraction": 0.9, "neg_bagging_fraction": 0.3, "bagging_freq": 2}
+    params = _params("binary", verbosity=2, **bag)
+    gpu = flc.train(params, flc.Dataset(X, y), num_boost_round=ROUNDS)
+    host = _without_rounds(monkeypatch, params, flc.Dataset(X, y), num_boost_round=ROUNDS)
+    _assert_rounds(capfd)
+    counts = [[t["tree_structure"]["internal_count"] for t in b.dump_model()["tree_info"]] for b in (gpu, host)]
+    assert counts[0] == counts[1]
+    np.testing.assert_allclose(_loss("binary", y, gpu.predict(X)), _loss("binary", y, host.predict(X)), rtol=2e-3)
+
+
+def test_bagging_survives_leaving_the_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rounds on the host in the middle of a bag's life, a rollback and a new learning rate."""
+    X, y = _data("regression")
+    boosters = []
+    for host_only in (False, True):
+        booster = flc.Booster(_params("regression", bagging_fraction=0.6, bagging_freq=4), flc.Dataset(X, y))
+        for i in range(30):
+            with monkeypatch.context() as m:
+                if host_only or 9 <= i < 12 or i == 22:
+                    m.setenv("FALCATA_METAL_GPU_ROUNDS", "0")
+                booster.update()
+            if i == 14:
+                booster.rollback_one_iter()
+                booster.rollback_one_iter()
+            if i == 18:
+                booster.reset_parameter({"learning_rate": 0.05})
+            if i == 25:
+                booster.reset_parameter({"bagging_fraction": 0.7})
+        boosters.append(booster)
+    np.testing.assert_allclose(boosters[0].predict(X), boosters[1].predict(X), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_goss_rounds(monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture, objective: str) -> None:
+    X, y = _data(objective, n=30000)
+    Xv, yv = _data(objective, n=10000, seed=5)
+    params = _params(objective, verbosity=2, data_sample_strategy="goss", top_rate=0.2, other_rate=0.1)
+    gpu = flc.train(params, flc.Dataset(X, y), num_boost_round=40)
+    again = flc.train({**params, "num_threads": 3, "verbosity": -1}, flc.Dataset(X, y), num_boost_round=40)
+    host = _without_rounds(monkeypatch, params, flc.Dataset(X, y), num_boost_round=40)
+    _assert_rounds(capfd)
+    np.testing.assert_array_equal(gpu.predict(Xv), again.predict(Xv))
+    used = [t["tree_structure"]["internal_count"] / len(y) for t in gpu.dump_model()["tree_info"]]
+    per_round = len(used) // 40
+    assert min(used[: 10 * per_round]) == 1.0  # the first 1 / learning_rate rounds use every row
+    np.testing.assert_allclose(used[10 * per_round :], 0.3, atol=0.01)
+    # The two draw different rows
+    np.testing.assert_allclose(_loss(objective, yv, gpu.predict(Xv)), _loss(objective, yv, host.predict(Xv)), rtol=0.05)
+
+
+@pytest.mark.parametrize("sampling", [BAGS[0], {"data_sample_strategy": "goss"}])
+def test_training_scores_with_sampling_match_the_model(sampling: Dict[str, Any]) -> None:
+    X, y = _data("multiclass")
+    booster = flc.Booster(_params("multiclass", **sampling), flc.Dataset(X, y))
+    for _ in range(ROUNDS):
+        booster.update()
+    np.testing.assert_allclose(booster.eval_train()[0][2], _loss("multiclass", y, booster.predict(X)), rtol=1e-6)
+
+
 @pytest.mark.parametrize("objective", OBJECTIVES)
 def test_training_scores_match_the_model(objective: str) -> None:
     """The scores that stay on the GPU are what the trees predict, whenever they are read."""
@@ -181,6 +271,42 @@ def test_learning_rate_schedule(monkeypatch: pytest.MonkeyPatch, objective: str)
     shrinkage = [t["shrinkage"] for t in gpu.dump_model()["tree_info"]]
     assert shrinkage == [t["shrinkage"] for t in host.dump_model()["tree_info"]]
     np.testing.assert_allclose(_loss(objective, y, gpu.predict(X)), _loss(objective, y, host.predict(X)), rtol=2e-3)
+
+
+def test_custom_objective_while_rounds_are_queued(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, y = _data("regression")
+    boosters = []
+    for env in ("1", "0"):
+        monkeypatch.setenv("FALCATA_METAL_GPU_ROUNDS", env)
+        booster = flc.Booster(_params("regression", feature_fraction=0.7), flc.Dataset(X, y))
+        for i in range(20):
+            if i >= 8:  # a Booster that was given a custom objective keeps to it
+                booster.update(fobj=lambda score, data: (0.5 * (score - data.get_label()), np.ones(len(score))))
+            else:
+                booster.update()
+        boosters.append(booster)
+    np.testing.assert_allclose(boosters[0].predict(X), boosters[1].predict(X), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "extra, reason",
+    [
+        ({"objective": "l1"}, "fits its leaf values again"),
+        ({"boosting": "dart"}, "the boosting type"),
+        ({"feature_fraction_bylevel": 0.5}, "the tree growth settings"),
+        ({"bagging_fraction": 0.5, "bagging_freq": 1}, None),
+        ({"boosting": "rf", "bagging_fraction": 0.5, "bagging_freq": 1}, None),
+    ],
+)
+def test_one_warning_when_gradients_stay_on_the_host(
+    capfd: pytest.CaptureFixture, extra: Dict[str, Any], reason: Any
+) -> None:
+    X, y = _data("regression")
+    flc.train({**_params("regression"), "verbosity": 0, **extra}, flc.Dataset(X, y), num_boost_round=5)
+    captured = capfd.readouterr()
+    lines = [x for x in (captured.out + captured.err).splitlines() if "computed on the CPU between trees" in x]
+    assert len(lines) == (reason is not None)
+    assert reason is None or reason in lines[0]
 
 
 def test_new_tree_shape_while_rounds_are_queued() -> None:

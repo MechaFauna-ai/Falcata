@@ -7,6 +7,7 @@
 
 #include <Falcata/dataset.h>
 #include <Falcata/objective_function.h>
+#include <Falcata/sample_strategy.h>
 #include <Falcata/tree.h>
 
 #include <algorithm>
@@ -252,6 +253,8 @@ class MetalTreeLearner : public SerialTreeLearner {
   uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
+  /*! \brief GPU rounds that draw rows: about how many. The GPU fills in the rows and their number. 0: no such round */
+  data_size_t expected_device_bag_ = 0;
   /*! \brief Most features have a bin with at least half of the rows, so the kernel that skips it is the fastest */
   bool skips_common_bins_ = false;
   std::vector<uint8_t> sparse_flip_mask_;
@@ -489,19 +492,25 @@ class MetalRoundTrainer {
   ~MetalRoundTrainer();
 
   /*! \brief Whether the learner's configuration can grow its trees inside GPU rounds. */
-  static bool Supports(TreeLearner* learner, int num_class);
+  static bool Supports(TreeLearner* learner, int num_class, const SampleStrategy::DeviceSampleSpec& sample);
 
   /*!
    * \brief Train one tree per class and add them, times shrinkage, to the scores.
    * \param spec The objective's gradient formula
+   * \param sampler Holds the random streams that the rows are drawn from
+   * \param sample How rows are drawn
+   * \param iter Number of this round
    * \param rounds_left Rounds that the training may still need, this one included: limits queueing ahead
    * \param scores The training scores. On success they stay on the GPU until they are read
    * \param trees Output: one tree per class, before shrinkage
    * \param mean_abs_gradient Output: mean magnitude of the gradients that the trees were fitted to
+   * \param num_sampled Output: rows that the trees were fitted to
    * \return false if this round needs the host path; scores and learner are as before the call
    */
-  bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage, int rounds_left,
-                  ScoreUpdater* scores, std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient);
+  bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
+                  const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage, int rounds_left,
+                  ScoreUpdater* scores, std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient,
+                  data_size_t* num_sampled);
 
   /*! \brief Take over a new configuration that the main learner already has. false: make a new trainer. */
   bool ResetConfig(const Config* config);

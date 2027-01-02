@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -195,6 +196,26 @@ class GOSSStrategy : public SampleStrategy {
   }
 
   bool IsHessianChange() const override {
+    return true;
+  }
+
+  /*! \brief As on CUDA: the threshold is that of all rows, where the host takes one per thread's share of them. The
+   *         device keeps nothing between rounds, so that there is no state to take over. */
+  bool GetDeviceSampleSpec(int /*iter*/, DeviceSampleSpec* out) const override {
+    if (is_use_subset_) {
+      return false;
+    }
+    *out = DeviceSampleSpec();
+    const double first_iter = std::floor(1.0 / config_->learning_rate);
+    out->top_k = std::max<data_size_t>(1, static_cast<data_size_t>(num_data_ * config_->top_rate));
+    out->other_k = static_cast<data_size_t>(num_data_ * config_->other_rate);
+    if (first_iter > static_cast<double>(std::numeric_limits<int>::max()) || out->top_k >= num_data_ ||
+        out->other_k >= num_data_ - out->top_k) {
+      return false;
+    }
+    out->kind = DeviceSampleSpec::Kind::kGOSS;
+    out->first_iter = static_cast<int>(first_iter);
+    out->seed = config_->bagging_seed;
     return true;
   }
 

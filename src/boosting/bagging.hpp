@@ -272,6 +272,15 @@ class BaggingSampleStrategy : public SampleStrategy {
     }
     // if need bagging
     const bool bagging_enabled = (config_->bagging_fraction < 1.0 || balanced_bagging_) && config_->bagging_freq > 0;
+    if (bag_on_device_) {
+      if (!need_re_bagging_ && !(bagging_enabled && iter % config_->bagging_freq == 0)) {
+        EnsureHostBag();
+        if (tree_learner != nullptr) {
+          tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+        }
+      }
+      bag_on_device_ = false;
+    }
     if ((bagging_enabled && iter % config_->bagging_freq == 0) ||
       need_re_bagging_) {
       need_re_bagging_ = false;
@@ -633,6 +642,30 @@ class BaggingSampleStrategy : public SampleStrategy {
 
   bool HasDrawnBag() const override { return !need_re_bagging_; }
 
+  bool GetDeviceSampleSpec(int /*iter*/, DeviceSampleSpec* out) const override {
+    if (row_mult_active_ || config_->bagging_by_query || is_use_subset_ || need_re_bagging_ || need_release_bag_) {
+      return false;
+    }
+    *out = DeviceSampleSpec();
+    if ((config_->bagging_fraction >= 1.0 && !balanced_bagging_) || config_->bagging_freq <= 0) {
+      return bag_data_cnt_ == num_data_;
+    }
+    out->kind = DeviceSampleSpec::Kind::kBagging;
+    out->by_label = balanced_bagging_;
+    out->positive_fraction = balanced_bagging_ ? config_->pos_bagging_fraction : config_->bagging_fraction;
+    out->negative_fraction = balanced_bagging_ ? config_->neg_bagging_fraction : config_->bagging_fraction;
+    out->freq = config_->bagging_freq;
+    return true;
+  }
+
+  void OnDeviceSample(int iter, data_size_t count) override {
+    if (iter % config_->bagging_freq == 0) {
+      SkipDraws(1);
+    }
+    bag_data_cnt_ = count;
+    bag_on_device_ = true;
+  }
+
   bool IsHessianChange() const override {
     return false;
   }
@@ -646,7 +679,7 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
   bool SnapshotBaggingState(BaggingStateSnapshot* out) const override {
-    if (out == nullptr || is_use_subset_ || row_mult_active_ ||
+    if (out == nullptr || bag_on_device_ || is_use_subset_ || row_mult_active_ ||
         (config_ != nullptr && config_->bagging_by_query)) {
       return false;
     }
@@ -664,7 +697,7 @@ class BaggingSampleStrategy : public SampleStrategy {
                            data_size_t* out_bag_cnt,
                            bool* out_need_re_bagging,
                            bool* out_need_release_bag) const override {
-    if (is_use_subset_ || row_mult_active_ ||
+    if (bag_on_device_ || is_use_subset_ || row_mult_active_ ||
         (config_ != nullptr && config_->bagging_by_query)) {
       return false;
     }
@@ -677,6 +710,7 @@ class BaggingSampleStrategy : public SampleStrategy {
   }
 
   void RestoreBaggingState(const BaggingStateSnapshot& snap, TreeLearner* tree_learner) override {
+    bag_on_device_ = false;
     bagging_rands_ = snap.bagging_rands;
     bagging_rands_seed_ = snap.bagging_rands_seed;
     bag_data_indices_ = snap.bag_data_indices;
@@ -686,7 +720,33 @@ class BaggingSampleStrategy : public SampleStrategy {
     SyncLearnerBag(tree_learner);
   }
 
+ protected:
+  void EnsureHostBag() override {
+    if (!bag_on_device_) {
+      return;
+    }
+    bag_on_device_ = false;
+    SkipDraws(-1);
+    bag_data_cnt_ = bagging_runner_.Run<true>(
+        num_data_,
+        [this](int, data_size_t start, data_size_t cnt, data_size_t* left, data_size_t*) {
+          return balanced_bagging_ ? BalancedBaggingHelper(start, cnt, left) : BaggingHelper(start, cnt, left);
+        },
+        bag_data_indices_.data());
+  }
+
  private:
+  /*! \brief Advance the random streams as times bags of all rows would (-1: take the last one back) */
+  void SkipDraws(int times) {
+    const auto whole = Random::Jump(static_cast<uint32_t>(bagging_rand_block_ * times));
+    const size_t used = static_cast<size_t>((num_data_ + bagging_rand_block_ - 1) / bagging_rand_block_);
+    for (size_t b = 0; b + 1 < used; ++b) {
+      bagging_rands_[b].Skip(whole);
+    }
+    const data_size_t last = num_data_ - static_cast<data_size_t>(used - 1) * bagging_rand_block_;
+    bagging_rands_[used - 1].Skip(Random::Jump(static_cast<uint32_t>(last * times)));
+  }
+
   #ifdef USE_CUDA
   // Exact host mirror of BagKeep (Philox4x32-10) in src/boosting/cuda/cuda_bagging.cu so CUDA
   // host fallbacks (e.g. rf_device_objective:off, custom CPU objectives, NCCL host-partitioned

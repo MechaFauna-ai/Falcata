@@ -724,6 +724,15 @@ GBDT::~GBDT() {
 #endif  // USE_METAL
 }
 
+#ifdef USE_METAL
+void GBDT::StopMetalRounds() {
+  if (metal_round_trainer_ != nullptr) {
+    metal_round_trainer_->DropQueued();  // gives the learner back as the last finished round left it
+    metal_round_trainer_.reset();
+  }
+}
+#endif  // USE_METAL
+
 void GBDT::Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
                 const std::vector<const Metric*>& training_metrics) {
 #ifdef USE_CUDA
@@ -1568,6 +1577,9 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   }
   const bool new_const_hess = GetIsConstHessian(objective_function_);
   if (new_const_hess != is_constant_hessian_) {
+#ifdef USE_METAL
+    StopMetalRounds();
+#endif  // USE_METAL
     is_constant_hessian_ = new_const_hess;
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
     for (auto& view_learner : feature_view_learners_) {
@@ -1577,7 +1589,6 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     }
 #ifdef USE_METAL
     metal_multiclass_trainer_.reset();
-    metal_round_trainer_.reset();
 #endif
   } else if (config_ != nullptr && config_->use_quantized_grad) {
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
@@ -2644,7 +2655,7 @@ void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
-  metal_round_trainer_.reset();
+  StopMetalRounds();
 #endif  // USE_METAL
   if (cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr) {
     Log::Fatal("Refitting models with an embedded CatCTR, feature, or oblique pool is not supported directly; "
@@ -3675,9 +3686,20 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
 #ifdef USE_METAL
   if (!custom_objective) {
     ObjectiveFunction::DeviceGradientSpec spec;
-    if (MetalRoundsUsable(&spec) && TrainOneIterMetalRound(spec)) {
+    SampleStrategy::DeviceSampleSpec sample;
+    const char* blocker = MetalRoundsBlocker(&spec, &sample);
+    if (blocker == nullptr && TrainOneIterMetalRound(spec, sample)) {
       return false;
     }
+    if (blocker != nullptr && blocker[0] != '\0' && !warned_metal_host_gradients_) {
+      warned_metal_host_gradients_ = true;
+      Log::Warning("device_type=metal: gradients and scores are computed on the CPU between trees because of %s. "
+                   "Trees still grow on the GPU where they can.", blocker);
+    }
+  }
+  if (metal_round_trainer_ != nullptr) {
+    // This iteration runs on the host: rounds queued ahead still use the learner's buffers, and count as never drawn.
+    metal_round_trainer_->DropQueued();
   }
 #endif  // USE_METAL
   std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
@@ -4771,43 +4793,54 @@ bool GBDT::TryTrainManyItersDecoupled(int, bool, int*, bool*) {
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
-bool GBDT::MetalRoundsUsable(ObjectiveFunction::DeviceGradientSpec* spec) const {
+const char* GBDT::MetalRoundsBlocker(ObjectiveFunction::DeviceGradientSpec* spec,
+                                     SampleStrategy::DeviceSampleSpec* sample) const {
   // For comparing with, and testing, the path that computes gradients on the host
   const char* rounds_env = std::getenv("FALCATA_METAL_GPU_ROUNDS");
-  if (rounds_env != nullptr && std::string(rounds_env) == "0") {
-    return false;
+  if ((rounds_env != nullptr && std::string(rounds_env) == "0") || config_->device_type != std::string("metal") ||
+      train_data_ == nullptr || objective_function_ == nullptr || data_sample_strategy_ == nullptr ||
+      train_data_->num_features() <= 0) {
+    return "";
   }
-  // The first iteration always runs on the host: it owns the initial scores and the constant trees.
-  if (config_->device_type != std::string("metal") || config_->boosting != std::string("gbdt") ||
-      config_->data_sample_strategy != std::string("bagging") || train_data_ == nullptr ||
-      models_.size() < static_cast<size_t>(num_tree_per_iteration_) || leaf_value_dim_ != 1 ||
-      objective_function_ == nullptr || objective_function_->IsRenewTreeOutput() ||
-      Network::num_machines() > 1 || !feature_view_datasets_.empty() || train_data_->num_features() <= 0) {
-    return false;
+  if (config_->boosting != std::string("gbdt")) {
+    // rf fits every tree to the same gradients, and so needs none of this
+    return (config_->boosting == std::string("rf")) ? "" : "the boosting type";
   }
-  if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
-      !forced_splits_json_.is_null() || config_->nesterov || config_->langevin ||
-      config_->trees_per_gradient > 1 || gradient_batch_left_ > 1 || config_->model_shrink_rate > 0.0 ||
-      config_->pgbm_leaf_variance || oob_early_stopping_.enabled() || IsFeatureNeutralActive() ||
-      config_->feature_neutral_lambda > 0.0 || !next_iter_shared_feature_samples_.empty() ||
-      CostEfficientGradientBoosting::IsEnable(config_.get())) {
-    return false;
-  }
-  if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
-      data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
-      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange() ||
-      data_sample_strategy_->HasRowMult()) {
-    return false;
-  }
+  if (leaf_value_dim_ != 1) return "the tree mode";
+  if (objective_function_->IsRenewTreeOutput()) return "an objective that fits its leaf values again after each tree";
+  if (Network::num_machines() > 1) return "distributed training";
+  if (!feature_view_datasets_.empty()) return "rotating feature views";
+  if (linear_tree_ || config_->linear_tree) return "linear_tree";
+  if (!config_->forcedsplits_filename.empty() || !forced_splits_json_.is_null()) return "forced splits";
+  if (config_->nesterov) return "nesterov";
+  if (config_->langevin) return "langevin";
+  if (config_->trees_per_gradient > 1 || gradient_batch_left_ > 1) return "trees_per_gradient";
+  if (config_->model_shrink_rate > 0.0) return "model_shrink_rate";
+  if (config_->pgbm_leaf_variance) return "pgbm_leaf_variance";
+  if (oob_early_stopping_.enabled()) return "out-of-bag early stopping";
+  if (IsFeatureNeutralActive() || config_->feature_neutral_lambda > 0.0) return "feature neutralization";
+  if (!next_iter_shared_feature_samples_.empty()) return "shared feature samples";
+  if (CostEfficientGradientBoosting::IsEnable(config_.get())) return "cegb penalties";
+  if (data_sample_strategy_->HasRowMult()) return "row multiplicities";
+  if (config_->bagging_by_query && config_->bagging_freq > 0) return "bagging_by_query";
   if (std::find(class_need_train_.begin(), class_need_train_.end(), false) != class_need_train_.end()) {
-    return false;
+    return "a class that needs no training";
   }
-  return objective_function_->GetDeviceGradientSpec(spec) &&
-         (metal_round_trainer_ != nullptr ||
-          MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_));
+  if (!objective_function_->GetDeviceGradientSpec(spec)) return "the objective or one of its options";
+  // The first iteration always runs on the host: it owns the initial scores and the constant trees.
+  if (models_.size() < static_cast<size_t>(num_tree_per_iteration_)) return "";
+  if (!data_sample_strategy_->GetDeviceSampleSpec(iter_, sample)) {
+    return (config_->data_sample_strategy == std::string("mvs")) ? "data_sample_strategy=mvs" : "";
+  }
+  if (metal_round_trainer_ == nullptr &&
+      !MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_, *sample)) {
+    return "the tree growth settings or the kind or size of the data";
+  }
+  return nullptr;
 }
 
-bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& spec) {
+bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& spec,
+                                  const SampleStrategy::DeviceSampleSpec& sample) {
   if (metal_round_trainer_ == nullptr) {
     metal_multiclass_trainer_.reset();
     metal_round_trainer_.reset(new MetalRoundTrainer(
@@ -4816,9 +4849,14 @@ bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& s
   }
   std::vector<std::unique_ptr<Tree>> trees;
   double mean_abs_gradient = 0.0;
-  if (!metal_round_trainer_->TrainRound(spec, TreeShrinkage(), std::max(1, config_->num_iterations - iter_),
-                                        train_score_updater_.get(), &trees, &mean_abs_gradient)) {
+  data_size_t num_sampled = num_data_;
+  if (!metal_round_trainer_->TrainRound(spec, *data_sample_strategy_, sample, iter_, TreeShrinkage(),
+                                        std::max(1, config_->num_iterations - iter_), train_score_updater_.get(),
+                                        &trees, &mean_abs_gradient, &num_sampled)) {
     return false;
+  }
+  if (sample.kind != SampleStrategy::DeviceSampleSpec::Kind::kAllRows) {
+    data_sample_strategy_->OnDeviceSample(iter_, num_sampled);
   }
   if (DivergenceCheckDue()) {
     CheckMeanGradientForDivergence(mean_abs_gradient);
@@ -5995,7 +6033,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
-  metal_round_trainer_.reset();
+  StopMetalRounds();
 #endif  // USE_METAL
   InvalidateGradientBatch();
   if (cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr) {

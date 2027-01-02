@@ -293,6 +293,25 @@ struct MetalRoundParams {
   float rate_lo;
   float sum_budget;       // bound of sum |q| that keeps int32 histograms from overflowing
   float param;            // ObjectiveFunction::DeviceGradientSpec::param
+  uint32_t has_bag;       // rows are drawn: their list and number are in buffers
+};
+
+/*! \brief GPU rounds: how the rows of a round are drawn (SampleStrategy::DeviceSampleSpec). */
+struct MetalRoundSampleParams {
+  uint32_t num_data;
+  uint32_t num_class;
+  uint32_t num_blocks;
+  uint32_t positive_below;  // bagging: a 15-bit draw below this keeps the row
+  uint32_t negative_below;
+  uint32_t by_label;
+  uint32_t jump_factor;     // from the stream's state to where this bag starts: whole streams and the last one
+  uint32_t jump_summand;
+  uint32_t last_factor;
+  uint32_t last_summand;
+  uint32_t last_stream;
+  uint32_t top_k;           // GOSS
+  uint32_t other_k;
+  uint32_t seed;
 };
 
 /*! \brief GPU rounds: gradient sums of a block of rows. */
@@ -325,6 +344,7 @@ struct MetalRoundTreeStats {
   float scale_h;
   uint32_t dither_g;
   uint32_t dither_h;
+  uint32_t num_rows;  // rows that the tree is fitted to
 };
 
 struct MetalDevPartTask {
@@ -7127,6 +7147,24 @@ struct MetalRoundParams {
   float rate_lo;
   float sum_budget;
   float param;
+  uint has_bag;
+};
+
+struct MetalRoundSampleParams {
+  uint num_data;
+  uint num_class;
+  uint num_blocks;
+  uint positive_below;
+  uint negative_below;
+  uint by_label;
+  uint jump_factor;
+  uint jump_summand;
+  uint last_factor;
+  uint last_summand;
+  uint last_stream;
+  uint top_k;
+  uint other_k;
+  uint seed;
 };
 
 struct MetalRoundBlockStats {
@@ -7157,6 +7195,7 @@ struct MetalRoundTreeStats {
   float scale_h;
   uint dither_g;
   uint dither_h;
+  uint num_rows;
 };
 
 constant uint kRoundBlockRows = 4096u;
@@ -7286,6 +7325,214 @@ kernel void round_gradients_pointwise(
   round_store_block(s, tid, tg_sums, &blocks[tgid]);
 }
 
+inline uint round_dither_hash(uint x) {
+  x = (x ^ (x >> 16)) * 0x7FEB352Du;
+  x = (x ^ (x >> 15)) * 0x846CA68Bu;
+  return x ^ (x >> 16);
+}
+
+// Rows that a round is fitted to: a bit per row and a count per block of kRoundBlockRows rows, then
+// round_sample_offsets and round_sample_list make the ordered list of them.
+constant uint kRoundMaskWords = kRoundBlockRows / 32u;
+
+inline void round_store_mask(threadgroup uint* tg_mask, device uint* mask, device uint* block_count, uint tid) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0u) return;
+  uint count = 0u;
+  for (uint w = 0u; w < kRoundMaskWords; ++w) {
+    mask[w] = tg_mask[w];
+    count += popcount(tg_mask[w]);
+  }
+  *block_count = count;
+}
+
+// The rows that BaggingSampleStrategy draws on the host: a linear congruential stream per 1024 rows, one 15-bit draw
+// per row. steps[i] advances a stream by i + 1 draws.
+kernel void round_sample_bagging(
+    device const uint* streams [[buffer(0)]],
+    device const uint2* steps [[buffer(1)]],
+    device const float* label [[buffer(2)]],
+    device uint* mask [[buffer(3)]],
+    device uint* block_counts [[buffer(4)]],
+    constant MetalRoundSampleParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup uint tg_mask[kRoundMaskWords];
+  const uint begin = tgid * kRoundBlockRows;
+  for (uint at = tid; at < kRoundBlockRows; at += 256u) {
+    const uint row = begin + at;
+    bool keep = false;
+    if (row < p.num_data) {
+      const uint stream = row >> 10;
+      const bool last = stream == p.last_stream;
+      uint x = streams[stream] * (last ? p.last_factor : p.jump_factor) + (last ? p.last_summand : p.jump_summand);
+      const uint2 step = steps[row & 1023u];
+      x = x * step.x + step.y;
+      const bool negative = p.by_label != 0u && !(label[row] > 0.0f);
+      keep = ((x >> 16) & 0x7FFFu) < (negative ? p.negative_below : p.positive_below);
+    }
+    const uint bits = (uint)static_cast<simd_vote::vote_t>(simd_ballot(keep));
+    if ((tid & 31u) == 0u) tg_mask[at >> 5] = bits;
+  }
+  round_store_mask(tg_mask, mask + (ulong)tgid * kRoundMaskWords, &block_counts[tgid], tid);
+}
+
+// GOSS as CUDAGOSSSample does it: the top_k-th largest sum of |g * h| comes from three passes over its bits
+// (11, 10 and 10 of them), then other_k of the smaller rows are drawn and weighted up.
+struct RoundGossState {
+  uint key;       // the threshold as far as it is known
+  uint target;    // rank of the threshold inside its bin
+  uint above;     // rows above the bin
+  uint in_bin;
+};
+
+constant uint kGossChunkRows = 16384u;
+
+inline uint round_goss_key(device const float2* grad, uint row, constant MetalRoundSampleParams& p) {
+  float sum = 0.0f;
+  for (uint k = 0u; k < p.num_class; ++k) {
+    const float2 v = grad[(ulong)k * p.num_data + row];
+    sum += abs(v.x * v.y);
+  }
+  return (sum > 0.0f) ? as_type<uint>(sum) : 0u;
+}
+
+kernel void round_goss_histogram(
+    device const float2* grad [[buffer(0)]],
+    device uint* keys [[buffer(1)]],
+    device const RoundGossState* state [[buffer(2)]],
+    device atomic_uint* hist [[buffer(3)]],
+    constant MetalRoundSampleParams& p [[buffer(4)]],
+    constant uint& pass [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup atomic_uint tg_hist[2048];
+  const uint bins = (pass == 0u) ? 2048u : 1024u;
+  const uint shift = 20u - 10u * pass;
+  for (uint b = tid; b < bins; b += 256u) atomic_store_explicit(&tg_hist[b], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint begin = tgid * kGossChunkRows;
+  const uint end = min(begin + kGossChunkRows, p.num_data);
+  for (uint row = begin + tid; row < end; row += 256u) {
+    uint key;
+    if (pass == 0u) {
+      key = round_goss_key(grad, row, p);
+      keys[row] = key;
+    } else {
+      key = keys[row];
+      if ((key >> (shift + 10u)) != (state->key >> (shift + 10u))) continue;
+    }
+    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint b = tid; b < bins; b += 256u) {
+    const uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+    if (c != 0u) atomic_fetch_add_explicit(&hist[b], c, memory_order_relaxed);
+  }
+}
+
+kernel void round_goss_select(
+    device RoundGossState* state [[buffer(0)]],
+    device uint* hist [[buffer(1)]],
+    constant MetalRoundSampleParams& p [[buffer(2)]],
+    constant uint& pass [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  if (tid == 0u) {
+    const uint shift = 20u - 10u * pass;
+    RoundGossState s = (pass == 0u) ? RoundGossState{0u, p.top_k, 0u, 0u} : RoundGossState(*state);
+    for (uint b = (pass == 0u) ? 2048u : 1024u; b-- > 0u;) {
+      const uint c = hist[b];
+      if (c >= s.target) {
+        s.key |= b << shift;
+        s.in_bin = c;
+        break;
+      }
+      s.target -= c;
+      s.above += c;
+    }
+    *state = s;
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+  for (uint b = tid; b < 2048u; b += 256u) hist[b] = 0u;
+}
+
+kernel void round_sample_goss(
+    device float2* grad [[buffer(0)]],
+    device const uint* keys [[buffer(1)]],
+    device const RoundGossState* state [[buffer(2)]],
+    device uint* mask [[buffer(3)]],
+    device uint* block_counts [[buffer(4)]],
+    constant MetalRoundSampleParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup uint tg_mask[kRoundMaskWords];
+  const uint large = state->above + state->in_bin;
+  const uint small = (p.num_data > large) ? p.num_data - large : 0u;
+  const bool all = p.other_k >= small;
+  const float multiply = (all || p.other_k == 0u) ? 1.0f : (float)small / (float)p.other_k;
+  const uint below = (all || p.other_k == 0u) ? 0u : (uint)((float)p.other_k / (float)small * 0x1p32f);
+  const uint begin = tgid * kRoundBlockRows;
+  for (uint at = tid; at < kRoundBlockRows; at += 256u) {
+    const uint row = begin + at;
+    bool keep = false;
+    if (row < p.num_data) {
+      keep = keys[row] >= state->key || all;
+      if (!keep && round_dither_hash(round_dither_hash(row ^ p.seed) + p.seed) < below) {
+        keep = true;
+        for (uint k = 0u; k < p.num_class; ++k) grad[(ulong)k * p.num_data + row] *= multiply;
+      }
+    }
+    const uint bits = (uint)static_cast<simd_vote::vote_t>(simd_ballot(keep));
+    if ((tid & 31u) == 0u) tg_mask[at >> 5] = bits;
+  }
+  round_store_mask(tg_mask, mask + (ulong)tgid * kRoundMaskWords, &block_counts[tgid], tid);
+}
+
+// Turns the counts into the places where the blocks' rows start.
+kernel void round_sample_offsets(
+    device uint* block_counts [[buffer(0)]],
+    device uint* bag_count [[buffer(1)]],
+    constant MetalRoundSampleParams& p [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  if (tid != 0u) return;
+  uint sum = 0u;
+  for (uint b = 0u; b < p.num_blocks; ++b) {
+    const uint c = block_counts[b];
+    block_counts[b] = sum;
+    sum += c;
+  }
+  *bag_count = sum;
+}
+
+kernel void round_sample_list(
+    device const uint* mask [[buffer(0)]],
+    device const uint* block_offsets [[buffer(1)]],
+    device uint* bag_rows [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup uint tg_before[kRoundMaskWords];
+  device const uint* words = mask + (ulong)tgid * kRoundMaskWords;
+  if (tid == 0u) {
+    uint sum = block_offsets[tgid];
+    for (uint w = 0u; w < kRoundMaskWords; ++w) {
+      tg_before[w] = sum;
+      sum += popcount(words[w]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint at = tid; at < kRoundBlockRows; at += 256u) {
+    const uint word = words[at >> 5];
+    const uint bit = 1u << (at & 31u);
+    if ((word & bit) != 0u) bag_rows[tg_before[at >> 5] + popcount(word & (bit - 1u))] = tgid * kRoundBlockRows + at;
+  }
+}
+
 kernel void round_gradients_softmax(
     device const float2* score [[buffer(0)]],
     device const float* label [[buffer(1)]],
@@ -7323,6 +7570,8 @@ kernel void round_gradient_stats(
     device const float2* grad [[buffer(0)]],
     device MetalRoundBlockStats* blocks [[buffer(1)]],
     constant MetalRoundParams& p [[buffer(2)]],
+    device const uint* bag_rows [[buffer(3)]],
+    device const uint* bag_count [[buffer(4)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
@@ -7330,9 +7579,9 @@ kernel void round_gradient_stats(
   RoundSums s = round_sums_zero();
   device const float2* plane = grad + (ulong)p.class_id * p.num_data;
   const uint begin = tgid * kRoundBlockRows;
-  const uint end = min(begin + kRoundBlockRows, p.num_data);
+  const uint end = min(begin + kRoundBlockRows, (p.has_bag != 0u) ? *bag_count : p.num_data);
   for (uint i = begin + tid; i < end; i += 256u) {
-    round_add(s, plane[i]);
+    round_add(s, plane[(p.has_bag != 0u) ? bag_rows[i] : i]);
   }
   round_store_block(s, tid, tg_sums, &blocks[tgid]);
 }
@@ -7355,6 +7604,8 @@ kernel void round_begin_tree(
     device MetalSplitLeafDesc* split_leaves [[buffer(3)]],
     device MetalDevLeafState* leaf_state [[buffer(4)]],
     constant MetalRoundParams& p [[buffer(5)]],
+    device const uint* bag_count [[buffer(6)]],
+    device MetalHistLeafDesc* hist_leaves [[buffer(7)]],
     uint tid [[thread_position_in_threadgroup]])
 {
   threadgroup dd tg_g[256];
@@ -7382,14 +7633,16 @@ kernel void round_begin_tree(
     m.xy += tg_m[i].xy;
     m.zw = max(m.zw, tg_m[i].zw);
   }
+  const uint n = (p.has_bag != 0u) ? *bag_count : p.num_data;
+  const float budget = (p.has_bag != 0u) ? max(1.0f, (float)(0x7F000000u - n)) : p.sum_budget;
   uint dither_g, dither_h;
-  const float scale_g = round_scale(m.x, m.z, p.num_data, p.sum_budget, dither_g);
-  float scale_h = round_scale(m.y, m.w, p.num_data, p.sum_budget, dither_h);
+  const float scale_g = round_scale(m.x, m.z, n, budget, dither_g);
+  float scale_h = round_scale(m.y, m.w, n, budget, dither_h);
   if (p.const_hess != 0u) {
     scale_h = 1.0f;
     dither_h = 0u;
   }
-  *stats = {sg.hi, sg.lo, sh.hi, sh.lo, m.x, m.y, m.z, m.w, scale_g, scale_h, dither_g, dither_h};
+  *stats = {sg.hi, sg.lo, sh.hi, sh.lo, m.x, m.y, m.z, m.w, scale_g, scale_h, dither_g, dither_h, n};
   const dd inv_g = dd_div(dd_make(1.0f), dd_make(scale_g));
   const dd inv_h = dd_div(dd_make(1.0f), dd_make(scale_h));
   params->cfg.inv_scale_g_hi = inv_g.hi;
@@ -7401,7 +7654,10 @@ kernel void round_begin_tree(
   params->sp.inv_scale_h_hi = inv_h.hi;
   params->sp.inv_scale_h_lo = inv_h.lo;
   const dd root_out = dd_leaf_output(sg, sh, params->cfg.lambda_l1, params->cfg.lambda_l2,
-                                     params->cfg.max_delta_step, 0.0f, p.num_data, {0.0f, 0.0f});
+                                     params->cfg.max_delta_step, 0.0f, n, {0.0f, 0.0f});
+  split_leaves[0].num_data = n;
+  hist_leaves[0].count = n;
+  leaf_state[0].count = n;
   split_leaves[0].tot_g_hi = sg.hi;
   split_leaves[0].tot_g_lo = sg.lo;
   split_leaves[0].tot_h_hi = sh.hi;
@@ -7416,18 +7672,14 @@ kernel void round_begin_tree(
   leaf_state[0].parent_out_lo = root_out.lo;
 }
 
-inline uint round_dither_hash(uint x) {
-  x = (x ^ (x >> 16)) * 0x7FEB352Du;
-  x = (x ^ (x >> 15)) * 0x846CA68Bu;
-  return x ^ (x >> 16);
-}
-
 kernel void round_quantize(
     device const float2* grad [[buffer(0)]],
     device int2* gh [[buffer(1)]],
     device const MetalRoundTreeStats* stats [[buffer(2)]],
     device MetalRoundBlockStats* blocks [[buffer(3)]],
     constant MetalRoundParams& p [[buffer(4)]],
+    device const uint* bag_rows [[buffer(5)]],
+    device int* indices [[buffer(6)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]])
 {
@@ -7439,15 +7691,17 @@ kernel void round_quantize(
   const float2 small = 0.01f * float2(st.max_abs_g, st.max_abs_h);
   device const float2* plane = grad + (ulong)p.class_id * p.num_data;
   const uint begin = tgid * kRoundBlockRows;
-  const uint end = min(begin + kRoundBlockRows, p.num_data);
+  const uint end = min(begin + kRoundBlockRows, (p.has_bag != 0u) ? st.num_rows : p.num_data);
   float2 sums = float2(0.0f);
   uint2 cnts = uint2(0u);
   for (uint i = begin + tid; i < end; i += 256u) {
-    const float2 v = plane[i];
+    const uint row = (p.has_bag != 0u) ? bag_rows[i] : i;
+    if (p.has_bag != 0u) indices[i] = (int)row;
+    const float2 v = plane[row];
     const float2 x = v * scale;
     int2 q;
     if (any(dither)) {
-      const uint u = round_dither_hash(i ^ p.dither_seed);
+      const uint u = round_dither_hash(row ^ p.dither_seed);
       const float2 r = float2((float)(u >> 16), (float)(u & 0xFFFFu)) * 0x1p-16f;
       q = int2(select(rint(x), floor(x + r), dither));
       const bool2 is_small = (v != 0.0f) && (abs(v) < small);
