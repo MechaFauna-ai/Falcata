@@ -6,8 +6,11 @@
 #define FALCATA_SRC_TREELEARNER_METAL_METAL_TREE_LEARNER_HPP_
 
 #include <Falcata/dataset.h>
+#include <Falcata/objective_function.h>
+#include <Falcata/sample_strategy.h>
 #include <Falcata/tree.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +18,10 @@
 #include <vector>
 
 #include "../serial_tree_learner.h"
+
+#if defined(USE_METAL) && defined(__OBJC__)
+#import <Metal/Metal.h>
+#endif
 
 namespace Falcata {
 
@@ -29,6 +36,24 @@ namespace metal {
 class MetalAdvancedModes;
 class MetalLeafOps;
 }  // namespace metal
+
+/*!
+ * \brief A numerical feature with more than 256 bins as several columns of at most 256, one per range of thresholds
+ * (MetalTreeLearner::SplitsWideFeatures). A column holds clamp(bin - first, 0, cnt): "bin <= first + t" is the same
+ * as "value <= t" for every t < cnt, so each column is an ordinary feature that offers its share of the thresholds.
+ * Missing values keep a last bin of their own.
+ */
+struct WideColumn {
+  uint32_t first = 0u;  // the column's first threshold
+  uint32_t cnt = 0u;    // its thresholds
+  uint32_t nan_bin = 0u;  // the feature's bin for missing values; 0: none
+
+  uint32_t num_bin() const { return cnt + (nan_bin > 0u ? 2u : 1u); }
+  uint32_t threshold(uint32_t t) const {
+    // All values to the left and only missing ones to the right
+    return (nan_bin > 0u && t >= cnt) ? nan_bin - 1u : first + t;
+  }
+};
 
 /*!
  * \brief Apple Silicon Metal GPU-accelerated tree learner.
@@ -128,6 +153,37 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief True if Complete or Selective DeviceTree path is usable for concurrent RF execution. */
   bool ForestConcurrentSupported() const;
 
+  /*! \brief Whether one kernel may do histogram, subtraction and split search of a level (hist_and_split_pair_i32) */
+  bool FusesSplit(uint32_t num_active) const;
+
+  /*! \brief Whether leaf-wise trees grow on the GPU one level at a time (dev_select_best_first) */
+  bool GrowsBestFirstByLevels() const;
+  /*! \brief Whether trees grow on the GPU one level at a time, complete or best first */
+  bool GrowsByLevels() const;
+  /*! \brief Leaves that one level may search, which is what histogram buffers hold */
+  int MaxLevelLeaves(bool best_first) const;
+  /*! \brief Depth that no tree exceeds */
+  uint32_t MaxLevels() const;
+  /*! \brief Set how many levels the next best-first tree gets; false if the last one needs more */
+  bool UpdateBestFirstLevels();
+
+  /*! \brief Whether features with more than 256 bins can become several GPU columns (WideColumn) */
+  bool SplitsWideFeatures() const;
+  void StopSplittingWideFeatures();
+  bool IsWideColumn(uint32_t gpu_feat) const;
+  void ExtractGpuColumn(uint32_t gpu_feat, uint8_t* out) const;
+  /*! \brief Whether trees of several classes can grow at once, for trainers that do not need Train() as fallback */
+  bool GrowsConcurrently() const;
+
+  /*! \brief Whether the root histogram comes from the tiled kernel of the other levels, not from the one by column */
+  bool TilesRoot(uint32_t num_active) const;
+
+  /*! \brief Whether nodes search random features that the GPU can draw (feature_fraction_bynode and nothing else) */
+  bool SamplesFeaturesByNode() const;
+
+  /*! \brief True if MetalRoundTrainer can grow this learner's trees. */
+  bool RoundsSupported() const;
+
   uint64_t tree_counter() const { return tree_counter_; }
   void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
   void AdvanceMissingPolicyTreeCounter(uint64_t delta) { missing_policy_tree_counter_ += delta; }
@@ -159,7 +215,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   bool IsCUDATreeLearner() const override { return true; }
 
  private:
+  friend class MetalRoundTrainer;
   struct MetalBuffers;
+  struct DeviceTreeLane;
   std::unique_ptr<MetalBuffers> metal_;
   std::unique_ptr<metal::MetalAdvancedModes> adv_;
   std::unique_ptr<metal::MetalLeafOps> leaf_ops_;
@@ -181,6 +239,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   int allocated_num_leaves_ = 0;
   bool last_config_oblivious_ = false;
   int allocated_hist_leaves_ = 0;
+  uint32_t best_first_levels_ = 0u;  // 0: no tree grown yet
+  int best_first_calm_trees_ = 0;
+  std::shared_ptr<DeviceTreeLane> unfinished_lane_;  // best-first tree in the queue, in case it needs more levels
   bool allocated_hist_i32_ = true;
   uint32_t gpu_num_features_ = 0;
   uint32_t num_dense_gpu_features_ = 0;
@@ -192,6 +253,10 @@ class MetalTreeLearner : public SerialTreeLearner {
   uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
+  /*! \brief GPU rounds that draw rows: about how many. The GPU fills in the rows and their number. 0: no such round */
+  data_size_t expected_device_bag_ = 0;
+  /*! \brief Most features have a bin with at least half of the rows, so the kernel that skips it is the fastest */
+  bool skips_common_bins_ = false;
   std::vector<uint8_t> sparse_flip_mask_;
   std::vector<uint32_t> sparse_col_nnz_;
 
@@ -204,6 +269,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   // Mapping between Dataset inner features [0..num_features_-1] and GPU features [0..gpu_num_features_-1]
   std::vector<int32_t> feat_to_gpu_;
   std::vector<int32_t> gpu_to_feat_;
+  bool splits_wide_features_ = false;
+  bool wide_columns_allowed_ = true;
+  std::vector<WideColumn> wide_columns_;  // per GPU feature, if splits_wide_features_
   std::vector<int32_t> wide_feats_;
   std::vector<std::vector<uint32_t>> wide_cols_;
 
@@ -302,10 +370,32 @@ class MetalTreeLearner : public SerialTreeLearner {
                                       std::vector<uint32_t>* cat_act_indices,
                                       std::vector<int>* active_wide_feats);
   std::unique_ptr<Tree> CreateInitializedRootTree();
-  void* EncodeCompleteDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
-                                   const std::vector<uint32_t>& cat_act_indices);
-  void* EncodeSelectiveDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
-                                    const std::vector<uint32_t>& cat_act_indices);
+  void* CommitDeviceTree(DeviceTreeLane* lane, bool complete);
+  void* EncodeDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
+                           const std::vector<uint32_t>& cat_act_indices, bool complete);
+#ifdef __OBJC__
+  // Encoders of a whole tree, one pipeline stage at a time, so that the trees of several classes can
+  // share a concurrent encoder. A stage that has nothing to do returns false.
+  void SetupDeviceTreeLane(const std::vector<uint32_t>& active_gpu_feats,
+                           const std::vector<uint32_t>& cat_act_indices, DeviceTreeLane* lane);
+  void EncodeCompactGather(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
+  void EncodeReducePartials(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                            NSUInteger level_offset, NSInteger indirect_offset);
+  bool EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                uint32_t d, int stage);
+  /*! \brief Draw the features of the nodes about to be searched; indirect_offset < 0: of the root */
+  bool EncodeSampleNodeFeatures(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                NSInteger indirect_offset);
+  bool SelectiveNeedsCompactGather(const DeviceTreeLane& lane) const;
+  bool EncodeSelectiveRootStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane, int stage);
+  bool EncodeSelectiveStepStage(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane,
+                                uint32_t s, int stage);
+  bool EncodeClearLevels(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
+  bool EncodeFinishBestFirst(id<MTLComputeCommandEncoder> enc, const DeviceTreeLane& lane);
+  void EncodeSyncTerminal(id<MTLComputeCommandEncoder> enc);
+  static void EncodeDeviceTrees(id<MTLComputeCommandEncoder> enc, const std::vector<DeviceTreeLane*>& lanes,
+                                bool complete, bool concurrent);
+#endif  // __OBJC__
   void WaitAndReleaseDeviceTreeCB(void* retained_cb);
   void CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_cur_depth);
   void RunCompleteDeviceTree(Tree* tree_ptr,
@@ -384,6 +474,57 @@ class MetalMulticlassTrainer {
   bool is_constant_hessian_;
   std::vector<MetalTreeLearner*> slots_;
   std::vector<std::unique_ptr<TreeLearner>> owned_;
+};
+
+/*!
+ * \brief Gradient boosting rounds that stay on the GPU.
+ *
+ * Scores, gradients, quantization, tree growth and score updates of a round are one command buffer (or a
+ * few), and up to kRoundsInFlight rounds are queued ahead. The host only turns finished split records into
+ * Tree objects. Row-sized data returns to the host when somebody reads the scores.
+ */
+class MetalRoundTrainer {
+ public:
+  static constexpr int kRoundsInFlight = 2;
+  /*! \brief The mean |gradient| for the divergence check is that of at least this many gradients, or of all */
+  static constexpr size_t kGradientSampleCap = 1 << 16;
+
+  MetalRoundTrainer(const Config* config, const Dataset* train_data, bool is_constant_hessian,
+                    int num_class, TreeLearner* main_learner);
+  ~MetalRoundTrainer();
+
+  /*! \brief Whether the learner's configuration can grow its trees inside GPU rounds. */
+  static bool Supports(TreeLearner* learner, int num_class, const SampleStrategy::DeviceSampleSpec& sample);
+
+  /*!
+   * \brief Train one tree per class and add them, times shrinkage, to the scores.
+   * \param spec The objective's gradient formula
+   * \param sampler Holds the random streams that the rows are drawn from
+   * \param sample How rows are drawn
+   * \param iter Number of this round
+   * \param rounds_left Rounds that the training may still need, this one included: limits queueing ahead
+   * \param scores The training scores. On success they stay on the GPU until they are read
+   * \param checks_at Whether the gradients of an iteration are checked
+   * \param check_gradients Called in these iterations with the mean magnitude, before anything changes; may throw
+   * \param trees Output: one tree per class, before shrinkage
+   * \param num_sampled Output: rows that the trees were fitted to
+   * \return false if this round needs the host path; scores and learner are as before the call
+   */
+  bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, const SampleStrategy& sampler,
+                  const SampleStrategy::DeviceSampleSpec& sample, int iter, double shrinkage, int rounds_left,
+                  ScoreUpdater* scores, const std::function<bool(int)>& checks_at,
+                  const std::function<void(double)>& check_gradients,
+                  std::vector<std::unique_ptr<Tree>>* trees, data_size_t* num_sampled);
+
+  /*! \brief Take over a new configuration that the main learner already has. false: make a new trainer. */
+  bool ResetConfig(const Config* config);
+
+  /*! \brief Drop the rounds that are queued ahead. Call before changing the learner that they use. */
+  void DropQueued();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 /*!

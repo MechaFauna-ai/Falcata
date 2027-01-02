@@ -48,6 +48,35 @@ class SampleStrategy {
 
   virtual void Bagging(int iter, TreeLearner* tree_learner, score_t* gradients, score_t* hessians) = 0;
 
+  /*! \brief How a device backend draws the rows of a boosting round without the host */
+  struct DeviceSampleSpec {
+    enum class Kind { kAllRows, kBagging, kGOSS };
+    Kind kind = Kind::kAllRows;
+    /*! \brief kBagging: a row stays if its draw is below the fraction, here of rows with label > 0 and of the others */
+    double positive_fraction = 1.0;
+    double negative_fraction = 1.0;
+    bool by_label = false;
+    int freq = 1;
+    /*! \brief kGOSS: rows with the largest gradients that stay, and how many of the others are drawn */
+    data_size_t top_k = 0;
+    data_size_t other_k = 0;
+    int first_iter = 0;
+    int seed = 0;
+  };
+
+  /*! \brief Describe the sampling from iteration iter on. false: only the host can draw these rows, or must do so now */
+  virtual bool GetDeviceSampleSpec(int /*iter*/, DeviceSampleSpec* /*out*/) const { return false; }
+
+  /*! \brief A device trained iteration iter on rows that it drew itself, count of them: take over its state */
+  virtual void OnDeviceSample(int /*iter*/, data_size_t /*count*/) {}
+
+  /*! \brief The labels that the current bag was drawn by if they have been set anew since, else nullptr */
+  virtual const label_t* ReplacedDrawLabels() const { return nullptr; }
+
+  const std::vector<Random>& bagging_rands() const { return bagging_rands_; }
+
+  int bagging_rand_block() const { return bagging_rand_block_; }
+
   virtual void SetDisableSubsetBagging(bool disable) {
     disable_subset_bagging_ = disable;
     if (disable && is_use_subset_) {
@@ -104,6 +133,7 @@ class SampleStrategy {
       tree_learner->SetBaggingData(nullptr, nullptr, num_data_);  // the next Bagging call hands over its bag
       return;
     }
+    EnsureHostBag();
     if (!is_use_subset_) {
       const data_size_t* ptr = (!bag_data_indices_.empty() && bag_data_cnt_ < num_data_)
                                    ? bag_data_indices_.data()
@@ -121,7 +151,10 @@ class SampleStrategy {
 
   data_size_t bag_data_cnt() const { return bag_data_cnt_; }
 
-  std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices() { return bag_data_indices_; }
+  std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>>& bag_data_indices() {
+    EnsureHostBag();
+    return bag_data_indices_;
+  }
 
   #ifdef USE_CUDA
   CUDAVector<data_size_t>& cuda_bag_data_indices() { return cuda_bag_data_indices_; }
@@ -233,8 +266,13 @@ class SampleStrategy {
 
   const Config* config_;
   const Dataset* train_data_;
+  /*! \brief Draw the current bag again on the host, if a device drew it (bag_on_device_) */
+  virtual void EnsureHostBag() {}
+
   const ObjectiveFunction* objective_function_;
   std::vector<data_size_t, Common::AlignmentAllocator<data_size_t, kAlignedSize>> bag_data_indices_;
+  /*! \brief The current bag was drawn by a device: bag_data_indices_ holds an older one */
+  bool bag_on_device_ = false;
   data_size_t bag_data_cnt_;
   data_size_t num_data_;
   int num_tree_per_iteration_;

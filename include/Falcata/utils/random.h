@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -36,6 +37,26 @@ class Random {
   explicit Random(int seed) {
     x = seed;
   }
+  /*! \brief Current state: a device that draws the same numbers starts from it */
+  uint32_t state() const { return x; }
+  /*!
+  * \brief The factor and the summand that advance a state by n draws at once. The period is 2^32, so that
+  *        2^32 - n (that is, -n) goes back by n draws.
+  */
+  static std::pair<uint32_t, uint32_t> Jump(uint32_t n) {
+    uint32_t factor = 1u, summand = 0u, step_factor = 214013u, step_summand = 2531011u;
+    for (; n != 0u; n >>= 1) {
+      if ((n & 1u) != 0u) {
+        factor *= step_factor;
+        summand = summand * step_factor + step_summand;
+      }
+      step_summand *= step_factor + 1u;
+      step_factor *= step_factor;
+    }
+    return {factor, summand};
+  }
+  /*! \brief Advance by one Jump() */
+  void Skip(const std::pair<uint32_t, uint32_t>& jump) { x = x * jump.first + jump.second; }
   /*!
   * \brief Generate random integer from a 15-bit draw (RandInt16 returns [0, 32767]).
   *        The range upper_bound - lower_bound must be in [1, 32768].

@@ -13,6 +13,7 @@
 #include <Falcata/utils/log.h>
 
 #include <string>
+#include <utility>
 #include <functional>
 #include <vector>
 
@@ -67,6 +68,32 @@ class ObjectiveFunction {
   virtual void SetActiveTargets(const std::vector<bool>& /*active*/) const {}
 
   virtual bool IsConstantHessian() const { return false; }
+
+  /*! \brief A pointwise (or softmax) gradient formula that a device backend can evaluate without the host */
+  struct DeviceGradientSpec {
+    enum class Kind {
+      kL2, kLogistic, kSoftmax, kOneVsAll, kHuber, kFair, kPoisson, kGamma, kTweedie, kCrossEntropy
+    };
+    Kind kind = Kind::kL2;
+    const label_t* label = nullptr;
+    /*! \brief Row weights, or nullptr */
+    const label_t* weights = nullptr;
+    /*! \brief kLogistic: the sigmoid slope and the weights of the two classes (label > 0 is positive) */
+    double sigmoid = 1.0;
+    double negative_weight = 1.0;
+    double positive_weight = 1.0;
+    /*! \brief kSoftmax: the hessian factor */
+    double factor = 1.0;
+    /*! \brief kHuber: delta; kFair: c; kPoisson: exp(poisson_max_delta_step); kTweedie: the variance power */
+    double param = 0.0;
+    /*! \brief kOneVsAll: the negative and the positive weight of every class */
+    std::vector<std::pair<double, double>> class_weights;
+  };
+  /*!
+  * \brief Describe GetGradients for a device backend
+  * \return false when this objective, with its current settings, has no such description
+  */
+  virtual bool GetDeviceGradientSpec(DeviceGradientSpec* /*out*/) const { return false; }
 
   /*! \brief Zero the gradients of missing (NaN) labels again, after noise was added to every gradient. Takes device
    *         memory for a CUDA objective. Only the multi-target objectives have missing labels. */

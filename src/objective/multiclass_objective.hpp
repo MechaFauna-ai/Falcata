@@ -133,6 +133,18 @@ class MulticlassSoftmax: public ObjectiveFunction {
     return class_share_ && weights_ == nullptr;
   }
 
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (class_share_) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kSoftmax;
+    out->label = label_;
+    out->weights = weights_;
+    out->factor = factor_;
+    return true;
+  }
+
   void ConvertOutput(const double* input, double* output) const override {
     if (!class_share_) {
       Common::Softmax(input, output, num_class_);
@@ -547,6 +559,23 @@ class MulticlassOVA: public ObjectiveFunction {
     rm_is_full_dataset_ = false;
     last_rm_owner_ = owner;
     last_rm_version_ = version;
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    DeviceGradientSpec spec;
+    for (const auto& loss : binary_loss_) {
+      DeviceGradientSpec one;
+      if (!loss->GetLogisticSpec(&one)) {
+        return false;
+      }
+      spec.class_weights.emplace_back(one.negative_weight, one.positive_weight);
+      spec.sigmoid = one.sigmoid;
+      spec.weights = one.weights;
+    }
+    spec.kind = DeviceGradientSpec::Kind::kOneVsAll;
+    spec.label = label_;
+    *out = spec;
+    return !binary_loss_.empty();
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {

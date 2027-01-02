@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <typeinfo>
 #include <vector>
 
 namespace Falcata {
@@ -323,6 +324,26 @@ class BinaryLogloss: public ObjectiveFunction {
                                            const double w_pos, const double w_neg,
                                            const double sigmoid, const double gamma) {
     return SolveAsymmetricInitScore(sum_pos, sum_neg, w_pos, w_neg, sigmoid, gamma, 0.0, 0.0);
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    return is_pos_.target<DefaultLabelPredicate>() != nullptr && GetLogisticSpec(out);
+  }
+
+  /*! \brief GetDeviceGradientSpec for any rule of which rows are positive */
+  bool GetLogisticSpec(DeviceGradientSpec* out) const {
+    if (typeid(*this) != typeid(BinaryLogloss) || !need_train_ ||
+        focal_gamma_ > 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kLogistic;
+    out->label = label_;
+    out->weights = weights_;
+    out->sigmoid = sigmoid_;
+    out->negative_weight = label_weights_[0];
+    out->positive_weight = label_weights_[1];
+    return true;
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {

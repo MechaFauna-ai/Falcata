@@ -531,11 +531,13 @@ def test_metal_monotone_large_gradient_scale_and_l1_precision():
         ),
     ],
 )
-def test_metal_multiclass_concurrent_leafwise_extratrees_and_monotone(n_rows, n_feats, extra_params):
+def test_metal_multiclass_concurrent_leafwise_extratrees_and_monotone(monkeypatch, n_rows, n_feats, extra_params):
     """Verify concurrent MetalMulticlassTrainer matches sequential Metal bit-for-bit across
     selective leaf-wise (<=8192 and >8192), <16-feature multi-block hist, extra_trees,
     basic monotone constraints, and depth-10 complete trees (>256 partition tasks).
     """
+    # GPU rounds would replace MetalMulticlassTrainer; test_metal_gpu_rounds.py covers them.
+    monkeypatch.setenv("FALCATA_METAL_GPU_ROUNDS", "0")
     rng = np.random.default_rng(808)
     num_class = 5
     X = rng.standard_normal((n_rows, n_feats)).astype(np.float32)

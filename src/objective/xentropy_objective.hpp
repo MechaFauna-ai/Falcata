@@ -134,6 +134,14 @@ class CrossEntropy: public ObjectiveFunction {
     }
   }
 
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kCrossEntropy;
+    out->label = label_;
+    out->weights = weights_;
+    return true;
+  }
+
   bool GetPointwiseLoss(PointwiseLoss* out) const override {
     *out = PointwiseLoss();
     out->kind = PointwiseLoss::Kind::kCrossEntropy;

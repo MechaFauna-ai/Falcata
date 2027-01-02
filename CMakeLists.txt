@@ -1077,6 +1077,7 @@ endif()
 set(
     FLC_METAL_SOURCES
       src/metal/metal_context.mm
+      src/metal/metal_kernel_profile.mm
       src/treelearner/metal/metal_advanced_modes.mm
       src/treelearner/metal/metal_leaf_ops.mm
       src/treelearner/metal/metal_tree_learner.mm
