@@ -5,6 +5,12 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## [Unreleased]
+
+- Faster: `RandomSurvivalForest` on CUDA with tied event times (`criterion="logrank"` or `"breslow"`), such as times in
+  months. 80,000 rows with 50 features and 50 event times train in 0.18 s instead of 1.08 s. The trees are the same
+  (#1626).
+
 ## [1.5.0] - 2027-01-01
 
 - Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
