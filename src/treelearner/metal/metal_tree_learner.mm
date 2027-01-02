@@ -66,8 +66,8 @@ constexpr double kMinDitheredLevels = 4.0;
 // Histograms skip the rows in a feature's most common bin if at least this share of the rows is there.
 constexpr double kMinCommonBinShare = 0.5;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
-// The planning kernel holds one level's leaves, at most 1024, in threadgroup memory.
-constexpr int kMaxCompleteDeviceTreeDepth = 11;
+// The planning kernel holds one level's leaves, at most 2048 (kMaxLevelLeaves), in threadgroup memory.
+constexpr int kMaxCompleteDeviceTreeDepth = 12;
 
 // Quantization scales keep 12 significant bits. The GPU rounds sum |gradient| in single precision and the host
 // in double: without the last bits both pick the same scale, and so the same integers.

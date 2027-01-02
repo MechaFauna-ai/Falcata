@@ -3584,6 +3584,46 @@ inline bool dev_go_left(uint bin, uint threshold, uint num_bin, uint default_bin
 
 // 1 threadgroup of 256 threads per level: filters valid splits, enforces num_leaves cap,
 // builds partition tasks & 2048-row tiles, writes indirect args for part_count/part_scatter.
+// In-place exclusive prefix sum of v[0..n) by a threadgroup of 256 threads; returns the total to every thread.
+inline uint tg_exclusive_scan(threadgroup uint* v, uint n, threadgroup uint* sg_sums, uint tid, uint tg_size) {
+  const uint sg = tid >> 5;
+  const uint num_sg = tg_size >> 5;
+  uint run = 0u;
+  for (uint base = 0u; base < n; base += tg_size) {
+    const uint i = base + tid;
+    const uint x = (i < n) ? v[i] : 0u;
+    const uint before = simd_prefix_exclusive_sum(x);
+    const uint sum = simd_sum(x);
+    if ((tid & 31u) == 0u) sg_sums[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset = run;
+    for (uint j = 0u; j < num_sg; ++j) {
+      if (j < sg) offset += sg_sums[j];
+      run += sg_sums[j];
+    }
+    if (i < n) v[i] = offset + before;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  return run;
+}
+
+// Index of the last entry of the ascending v[0..n) that is <= x. Entries that own no range repeat the next offset,
+// so they are never the last one.
+inline uint tg_owner_of(threadgroup const uint* v, uint n, uint x) {
+  uint lo = 0u;
+  uint hi = n;
+  while (lo + 1u < hi) {
+    const uint mid = (lo + hi) >> 1;
+    if (v[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// One level has at most this many leaves (kMaxCompleteDeviceTreeDepth on the host): the arrays below are
+// threadgroup memory, which ends at 32 KB.
+constant uint kMaxLevelLeaves = 2048u;
+
 kernel void dev_part_plan_level(
     device const MetalBestLeafOut* best_out [[buffer(0)]],
     device const MetalFeatMeta* feat_meta [[buffer(1)]],
@@ -3598,104 +3638,81 @@ kernel void dev_part_plan_level(
     constant MetalDevTreeConfig& cfg [[buffer(10)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
-{
-  threadgroup uint tg_valid_k[1024];
-  threadgroup float tg_ghi[1024];
-  threadgroup float tg_glo[1024];
-  threadgroup uint tg_lid[1024];
-  threadgroup uint tg_keep[1024];
-  threadgroup uint tg_task_idx[1024];
-  threadgroup uint tg_tile_off[1024];
-  threadgroup uint tg_num_valid;
-  threadgroup uint tg_ntasks;
-  threadgroup uint tg_tot_tiles;
-  threadgroup uint tg_base_right;
+{  threadgroup float tg_ghi[kMaxLevelLeaves];
+  threadgroup float tg_glo[kMaxLevelLeaves];
+  threadgroup uint tg_scan[kMaxLevelLeaves];
+  threadgroup ushort tg_task_idx[kMaxLevelLeaves];  // 0xFFFF: this leaf does not split
+  threadgroup uint tg_sg[8];
 
-  uint Ke = lstate->K_eval;
-  uint rem_splits = (ctrl->max_leaves > ctrl->num_leaves)
-                        ? (ctrl->max_leaves - ctrl->num_leaves) : 0u;
+  const uint rem_splits = (ctrl->max_leaves > ctrl->num_leaves) ? (ctrl->max_leaves - ctrl->num_leaves) : 0u;
+  const uint base_right = ctrl->num_leaves;
+  const uint impl_iota0 = lstate->implicit_iota;
+  const uint Ke = (rem_splits > 0u) ? min(lstate->K_eval, kMaxLevelLeaves) : 0u;
 
-  if (tid == 0u) {
-    tg_num_valid = 0u;
-    tg_ntasks = 0u;
-    tg_tot_tiles = 0u;
-    tg_base_right = ctrl->num_leaves;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (tid == 0u && Ke > 0u && rem_splits > 0u) {
-    uint nv = 0u;
-    uint lim = min(Ke, 1024u);
-    for (uint k = 0u; k < lim; ++k) {
-      MetalBestLeafOut blo = best_out[k];
-      if ((blo.bin_and_flag & (1u << 17)) == 0u) continue;
-      if (isnan(blo.gain_hi) || blo.gain_hi < 0.0f ||
-          (blo.gain_hi == 0.0f && blo.gain_lo <= 0.0f)) continue;
-      uint lid = frontier_ids[k];
-      MetalDevLeafState st = leaf_state[lid];
-      if (st.depth >= cfg.max_depth || st.count < 2u * cfg.min_data_in_leaf) continue;
-      if (blo.left_count == 0u || blo.left_count >= st.count) continue;
-      tg_valid_k[nv] = k;
-      tg_ghi[nv] = blo.gain_hi;
-      tg_glo[nv] = blo.gain_lo;
-      tg_lid[nv] = lid;
-      tg_keep[nv] = 1u;
-      nv++;
+  // 1. Leaves that can split
+  for (uint k = tid; k < Ke; k += tg_size) {
+    const MetalBestLeafOut blo = best_out[k];
+    bool valid = (blo.bin_and_flag & (1u << 17)) != 0u && !isnan(blo.gain_hi) && blo.gain_hi >= 0.0f &&
+                 !(blo.gain_hi == 0.0f && blo.gain_lo <= 0.0f);
+    if (valid) {
+      const MetalDevLeafState st = leaf_state[frontier_ids[k]];
+      valid = st.depth < cfg.max_depth && st.count >= 2u * cfg.min_data_in_leaf &&
+              blo.left_count != 0u && blo.left_count < st.count;
     }
-    tg_num_valid = nv;
+    tg_ghi[k] = blo.gain_hi;
+    tg_glo[k] = blo.gain_lo;
+    tg_scan[k] = valid ? 1u : 0u;
+    tg_task_idx[k] = valid ? 0u : 0xFFFFu;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint ntasks = tg_exclusive_scan(tg_scan, Ke, tg_sg, tid, tg_size);
 
-  uint nv = tg_num_valid;
-  if (nv > rem_splits) {
-    for (uint i = tid; i < nv; i += tg_size) {
-      dd gi = {tg_ghi[i], tg_glo[i]};
-      uint li = tg_lid[i];
-      uint rank = 0u;
-      for (uint j = 0u; j < nv; ++j) {
-        dd gj = {tg_ghi[j], tg_glo[j]};
-        if (dd_gt(gj, gi) || (gj.hi == gi.hi && gj.lo == gi.lo && tg_lid[j] < li)) {
-          rank++;
+  // 2. More of them than the tree may still grow: the best ones
+  if (ntasks > rem_splits) {
+    for (uint k = tid; k < Ke; k += tg_size) {
+      uint keep = 0u;
+      if (tg_task_idx[k] != 0xFFFFu) {
+        const dd gk = {tg_ghi[k], tg_glo[k]};
+        const uint lid = frontier_ids[k];
+        uint rank = 0u;
+        for (uint j = 0u; j < Ke; ++j) {
+          if (tg_task_idx[j] == 0xFFFFu) continue;
+          const dd gj = {tg_ghi[j], tg_glo[j]};
+          if (dd_gt(gj, gk) || (gj.hi == gk.hi && gj.lo == gk.lo && frontier_ids[j] < lid)) ++rank;
         }
+        keep = (rank < rem_splits) ? 1u : 0u;
       }
-      tg_keep[i] = (rank < rem_splits) ? 1u : 0u;
+      tg_scan[k] = keep;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = tid; k < Ke; k += tg_size) {
+      if (tg_scan[k] == 0u) tg_task_idx[k] = 0xFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ntasks = tg_exclusive_scan(tg_scan, Ke, tg_sg, tid, tg_size);
   }
 
-  if (tid == 0u) {
-    uint nt = 0u;
-    uint tot_t = 0u;
-    for (uint i = 0u; i < nv; ++i) {
-      if (tg_keep[i] == 0u) continue;
-      uint lid = tg_lid[i];
-      uint cnt = leaf_state[lid].count;
-      uint ntiles = (cnt + kPartTileSize - 1u) / kPartTileSize;
-      tg_task_idx[i] = nt;
-      tg_tile_off[i] = tot_t;
-      nt++;
-      tot_t += ntiles;
+  // 3. Number the tasks and their tiles
+  for (uint k = tid; k < Ke; k += tg_size) {
+    uint tiles = 0u;
+    if (tg_task_idx[k] != 0xFFFFu) {
+      tg_task_idx[k] = (ushort)tg_scan[k];
+      tiles = (leaf_state[frontier_ids[k]].count + kPartTileSize - 1u) / kPartTileSize;
     }
-    tg_ntasks = nt;
-    tg_tot_tiles = tot_t;
-    lstate->num_part_tasks = nt;
-    lstate->total_tiles = tot_t;
-    cur_indirect[0] = {tot_t, 1u, 1u, 0u};  // kIndirectPartTiles
+    tg_scan[k] = tiles;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tot_tiles = tg_exclusive_scan(tg_scan, Ke, tg_sg, tid, tg_size);
+  if (tid == 0u) {
+    lstate->num_part_tasks = ntasks;
+    lstate->total_tiles = tot_tiles;
+    cur_indirect[0] = {tot_tiles, 1u, 1u, 0u};  // kIndirectPartTiles
+  }
 
-  uint ntasks = tg_ntasks;
-  uint tot_tiles = tg_tot_tiles;
-  if (tot_tiles == 0u) return;
-
-  uint base_right = tg_base_right;
-  uint impl_iota0 = lstate->implicit_iota;
-  for (uint i = tid; i < nv; i += tg_size) {
-    if (tg_keep[i] == 0u) continue;
-    uint task_i = tg_task_idx[i];
-    uint toff = tg_tile_off[i];
-    uint k = tg_valid_k[i];
-    uint lid = tg_lid[i];
+  for (uint k = tid; k < Ke; k += tg_size) {
+    if (tg_task_idx[k] == 0xFFFFu) continue;
+    const uint task_i = tg_task_idx[k];
+    const uint lid = frontier_ids[k];
     MetalBestLeafOut blo = best_out[k];
     MetalDevLeafState st = leaf_state[lid];
     MetalFeatMeta fm = feat_meta[blo.best_feat];
@@ -3713,7 +3730,7 @@ kernel void dev_part_plan_level(
     t.implicit_iota = (st.depth == 0u) ? impl_iota0 : 0u;
     t.begin = st.begin;
     t.count = st.count;
-    t.tile_offset = toff;
+    t.tile_offset = tg_scan[k];
     t.num_tiles = ntiles;
     t.left_count = 0u;
     t.left_g = blo.left_g;
@@ -3737,22 +3754,12 @@ kernel void dev_part_plan_level(
     t.pad_task2 = 0u;
     part_tasks[task_i] = t;
   }
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   for (uint ti = tid; ti < tot_tiles; ti += tg_size) {
-    // Binary search for owning task in [0..ntasks)
-    uint lo = 0u;
-    uint hi = ntasks;
-    while (lo + 1u < hi) {
-      uint mid = (lo + hi) >> 1;
-      if (part_tasks[mid].tile_offset <= ti) lo = mid;
-      else hi = mid;
-    }
-    MetalDevPartTask t = part_tasks[lo];
-    uint local_tile = ti - t.tile_offset;
-    uint ts = t.begin + local_tile * kPartTileSize;
-    uint te = min(t.begin + t.count, ts + kPartTileSize);
-    part_tiles[ti] = {lo, ts, te, 0u, 0u, 0u, 0u, 0u};
+    const uint k = tg_owner_of(tg_scan, Ke, ti);
+    const MetalDevLeafState st = leaf_state[frontier_ids[k]];
+    const uint ts = st.begin + (ti - tg_scan[k]) * kPartTileSize;
+    part_tiles[ti] = {tg_task_idx[k], ts, min(st.begin + st.count, ts + kPartTileSize), 0u, 0u, 0u, 0u, 0u};
   }
 }
 
@@ -3843,10 +3850,9 @@ kernel void dev_part_scan_and_advance(
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
-  threadgroup uint tg_sg_l[8];
-  threadgroup uint tg_sg_r[8];
-  threadgroup uint tg_blk_l;
-  threadgroup uint tg_blk_r;
+  threadgroup uint tg_right_id[kMaxLevelLeaves];
+  threadgroup uint tg_scan[kMaxLevelLeaves];
+  threadgroup uint tg_sg[8];
 
   uint ntasks = cur_lstate->num_part_tasks;
   if (ntasks == 0u) {
@@ -3859,102 +3865,57 @@ kernel void dev_part_scan_and_advance(
     return;
   }
 
-  // Phase 1: Parallel tile prefix sum for each partition task
-  for (uint s = 0u; s < ntasks; ++s) {
-    uint nt = part_tasks[s].num_tiles;
-    uint toff = part_tasks[s].tile_offset;
-    uint tbegin = part_tasks[s].begin;
-    if (nt == 1u) {
-      if (tid == 0u) {
-        uint lc = part_tiles[toff].left_cnt;
-        part_tiles[toff].left_out_base = tbegin;
-        part_tiles[toff].right_out_base = 0u;
-        part_tasks[s].left_count = lc;
-      }
-    } else {
-      uint run_l = 0u;
-      uint run_r = 0u;
-      for (uint base = 0u; base < nt; base += tg_size) {
-        uint ti = base + tid;
-        uint lc = (ti < nt) ? part_tiles[toff + ti].left_cnt : 0u;
-        uint rc = (ti < nt) ? part_tiles[toff + ti].right_cnt : 0u;
-
-        uint pex_l = simd_prefix_exclusive_sum(lc);
-        uint pex_r = simd_prefix_exclusive_sum(rc);
-        uint s_l = simd_sum(lc);
-        uint s_r = simd_sum(rc);
-        uint lane = tid & 31u;
-        uint sg = tid >> 5;
-        if (lane == 0u) {
-          tg_sg_l[sg] = s_l;
-          tg_sg_r[sg] = s_r;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-          uint al = 0u, ar = 0u;
-          uint nsg = tg_size >> 5;
-          for (uint j = 0u; j < nsg; ++j) {
-            uint vl = tg_sg_l[j];
-            uint vr = tg_sg_r[j];
-            tg_sg_l[j] = al;
-            tg_sg_r[j] = ar;
-            al += vl;
-            ar += vr;
-          }
-          tg_blk_l = al;
-          tg_blk_r = ar;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (ti < nt) {
-          part_tiles[toff + ti].left_out_base = tbegin + run_l + tg_sg_l[sg] + pex_l;
-          part_tiles[toff + ti].right_out_base = run_r + tg_sg_r[sg] + pex_r;
-        }
-        run_l += tg_blk_l;
-        run_r += tg_blk_r;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      if (tid == 0u) {
-        part_tasks[s].left_count = run_l;
-      }
+  // Phase 1: prefix sum of the left counts over the tiles of all tasks. A task's own prefix is the difference to
+  // its first tile; its rows that go right are the other rows before the tile.
+  const uint num_tiles = cur_lstate->total_tiles;
+  uint total_left = 0u;
+  for (uint base = 0u; base < num_tiles; base += tg_size) {
+    const uint ti = base + tid;
+    const uint lc = (ti < num_tiles) ? part_tiles[ti].left_cnt : 0u;
+    const uint before = simd_prefix_exclusive_sum(lc);
+    const uint sum = simd_sum(lc);
+    const uint sg = tid >> 5;
+    if ((tid & 31u) == 0u) tg_sg[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset = total_left;
+    for (uint j = 0u; j < (tg_size >> 5); ++j) {
+      if (j < sg) offset += tg_sg[j];
+      total_left += tg_sg[j];
     }
+    if (ti < num_tiles) part_tiles[ti].pad = offset + before;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  for (uint ti = tid; ti < num_tiles; ti += tg_size) {
+    const MetalDevPartTile tile = part_tiles[ti];
+    const uint begin = part_tasks[tile.task_idx].begin;
+    const uint left = tile.pad - part_tiles[part_tasks[tile.task_idx].tile_offset].pad;
+    part_tiles[ti].left_out_base = begin + left;
+    part_tiles[ti].right_out_base = (tile.tile_start - begin) - left;
+  }
 
-  // Phase 2A: Thread 0 assigns right_id & rec_idx (pure integer ops, zero dd_div)
-  threadgroup uint tg_right_id[1024];
-  threadgroup uint tg_rec_idx[1024];
-  uint dst_parity = (cur_depth + 1u) & 1u;
-
-  if (tid == 0u) {
-    uint any_valid_split = 0u;
-    for (uint s = 0u; s < ntasks; ++s) {
-      MetalDevPartTask t = part_tasks[s];
-      uint lc = t.left_count;
-      uint rc = t.count - lc;
-      uint lid = t.leaf_id;
-      if (lc == 0u || rc == 0u || ctrl->num_leaves >= ctrl->max_leaves) {
-        leaf_state[lid].buf_parity = dst_parity;
-        tg_right_id[s] = 0xFFFFFFFFu;
-        tg_rec_idx[s] = 0u;
-      } else {
-        uint actual_right = ctrl->num_leaves;
-        ctrl->num_leaves = actual_right + 1u;
-        part_tasks[s].right_id = actual_right;
-        uint rec_idx = ctrl->num_splits_recorded;
-        ctrl->num_splits_recorded = rec_idx + 1u;
-        tg_right_id[s] = actual_right;
-        tg_rec_idx[s] = rec_idx;
-        any_valid_split = 1u;
-      }
-    }
-    if (any_valid_split != 0u) {
-      ctrl->did_any_split = 1u;
-      ctrl->final_parity = dst_parity;
-    }
+  // Phase 2A: number the splits. The plan never has more tasks than the tree may still grow.
+  const uint dst_parity = (cur_depth + 1u) & 1u;
+  const uint first_right = ctrl->num_leaves;
+  const uint first_rec = ctrl->num_splits_recorded;
+  for (uint s = tid; s < ntasks; s += tg_size) {
+    const uint first_tile = part_tasks[s].tile_offset;
+    const uint next_tile = first_tile + part_tasks[s].num_tiles;
+    const uint lc = ((next_tile < num_tiles) ? part_tiles[next_tile].pad : total_left) - part_tiles[first_tile].pad;
+    part_tasks[s].left_count = lc;
+    const bool splits = lc != 0u && lc != part_tasks[s].count;
+    if (!splits) leaf_state[part_tasks[s].leaf_id].buf_parity = dst_parity;
+    tg_scan[s] = splits ? 1u : 0u;
+    tg_right_id[s] = splits ? 0u : 0xFFFFFFFFu;
   }
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const uint num_new = tg_exclusive_scan(tg_scan, ntasks, tg_sg, tid, tg_size);
+  if (tid == 0u && num_new > 0u) {
+    ctrl->num_leaves = first_right + num_new;
+    ctrl->num_splits_recorded = first_rec + num_new;
+    ctrl->did_any_split = 1u;
+    ctrl->final_parity = dst_parity;
+  }
 
   // Phase 2B: All 256 threads compute dd_leaf_output, monotone bounds, split_records,
   // and leaf_state in parallel (eliminating Thread-0 serial dd_div bottleneck at depth 8-10).
@@ -3962,9 +3923,11 @@ kernel void dev_part_scan_and_advance(
   dd inv_h = {cfg.inv_scale_h_hi, cfg.inv_scale_h_lo};
 
   for (uint s = tid; s < ntasks; s += tg_size) {
-    uint actual_right = tg_right_id[s];
-    if (actual_right == 0xFFFFFFFFu) continue;
-    uint rec_idx = tg_rec_idx[s];
+    if (tg_right_id[s] == 0xFFFFFFFFu) continue;
+    const uint actual_right = first_right + tg_scan[s];
+    const uint rec_idx = first_rec + tg_scan[s];
+    tg_right_id[s] = actual_right;
+    part_tasks[s].right_id = actual_right;
     MetalDevPartTask t = part_tasks[s];
     uint lc = t.left_count;
     uint rc = t.count - lc;
@@ -4035,92 +3998,79 @@ kernel void dev_part_scan_and_advance(
   }
   threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-  // Phase 2C: Thread 0 packs next-level histogram/split descriptors & indirect dispatch args
-  if (tid != 0u) return;
-
-  uint next_comp = 0u;
-  uint next_sub = 0u;
-  uint next_eval = 0u;
-  ulong next_comp_rows = 0ul;
-
-  if (cur_depth + 1u < cfg.max_depth) {
-    uint child_depth = cur_depth + 1u;
-    float child_mpen = (cfg.use_monotone != 0u) ? compute_mono_penalty(child_depth, cfg.monotone_penalty) : 1.0f;
-    for (uint s = 0u; s < ntasks; ++s) {
-      uint actual_right = tg_right_id[s];
-      if (actual_right == 0xFFFFFFFFu) continue;
-      MetalDevPartTask t = part_tasks[s];
-      uint lc = t.left_count;
-      uint rc = t.count - lc;
-      uint lid = t.leaf_id;
-      uint smaller_leaf = (lc < rc) ? lid : actual_right;
-      uint larger_leaf = (lc < rc) ? actual_right : lid;
-      uint small_cnt = min(lc, rc);
-      uint large_cnt = max(lc, rc);
-      uint small_slot = actual_right;
-      MetalDevLeafState sst = leaf_state[smaller_leaf];
-      MetalDevLeafState lst = leaf_state[larger_leaf];
-      uint parent_slot = lst.hist_slot;
-      bool small_ok = (small_cnt >= 2u * cfg.min_data_in_leaf);
-      bool large_ok = (large_cnt >= 2u * cfg.min_data_in_leaf);
-
-      if (small_ok && large_ok) {
-        next_hist_leaves[next_comp++] = {sst.begin, sst.count, sst.hist_slot, dst_parity};
-        next_comp_rows += sst.count;
-        next_sub_pairs[next_sub++] = {parent_slot, small_slot, next_eval, next_eval + 1u, 3u, 0u, 0u, 0u};
-        next_frontier[next_eval] = smaller_leaf;
-        next_split_leaves[next_eval] = {sst.hist_slot, sst.count, sst.sum_g_hi, sst.sum_g_lo,
-                                        sst.sum_h_hi, sst.sum_h_lo, sst.parent_out_hi, sst.parent_out_lo,
-                                        sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
-                                        child_mpen, smaller_leaf, 0u, 0u};
-        next_eval++;
-        next_frontier[next_eval] = larger_leaf;
-        next_split_leaves[next_eval] = {lst.hist_slot, lst.count, lst.sum_g_hi, lst.sum_g_lo,
-                                        lst.sum_h_hi, lst.sum_h_lo, lst.parent_out_hi, lst.parent_out_lo,
-                                        lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
-                                        child_mpen, larger_leaf, 0u, 0u};
-        next_eval++;
-      } else if (small_ok) {
-        next_hist_leaves[next_comp++] = {sst.begin, sst.count, sst.hist_slot, dst_parity};
-        next_comp_rows += sst.count;
-        next_sub_pairs[next_sub++] = {parent_slot, small_slot, next_eval, 0u, 1u, 0u, 0u, 0u};
-        next_frontier[next_eval] = smaller_leaf;
-        next_split_leaves[next_eval] = {sst.hist_slot, sst.count, sst.sum_g_hi, sst.sum_g_lo,
-                                        sst.sum_h_hi, sst.sum_h_lo, sst.parent_out_hi, sst.parent_out_lo,
-                                        sst.min_out_hi, sst.min_out_lo, sst.max_out_hi, sst.max_out_lo,
-                                        child_mpen, smaller_leaf, 0u, 0u};
-        next_eval++;
-      } else if (large_ok) {
-        next_hist_leaves[next_comp++] = {sst.begin, sst.count, sst.hist_slot, dst_parity};
-        next_comp_rows += sst.count;
-        next_sub_pairs[next_sub++] = {parent_slot, small_slot, 0u, next_eval, 2u, 0u, 0u, 0u};
-        next_frontier[next_eval] = larger_leaf;
-        next_split_leaves[next_eval] = {lst.hist_slot, lst.count, lst.sum_g_hi, lst.sum_g_lo,
-                                        lst.sum_h_hi, lst.sum_h_lo, lst.parent_out_hi, lst.parent_out_lo,
-                                        lst.min_out_hi, lst.min_out_lo, lst.max_out_hi, lst.max_out_lo,
-                                        child_mpen, larger_leaf, 0u, 0u};
-        next_eval++;
+  // Phase 2C: next level's histogram, subtraction and split descriptors. A pair of children needs one histogram
+  // and one subtraction if either child can split again, and one evaluation per child that can.
+  if (cur_depth + 1u >= cfg.max_depth) return;
+  const uint child_depth = cur_depth + 1u;
+  const float child_mpen = (cfg.use_monotone != 0u) ? compute_mono_penalty(child_depth, cfg.monotone_penalty) : 1.0f;
+  const uint min_count = 2u * cfg.min_data_in_leaf;
+  uint rows = 0u;
+  for (uint s = tid; s < ntasks; s += tg_size) {
+    uint needs = 0u;  // histograms | evaluations << 16
+    if (tg_right_id[s] != 0xFFFFFFFFu) {
+      const uint lc = part_tasks[s].left_count;
+      const uint rc = part_tasks[s].count - lc;
+      const uint evals = (lc >= min_count ? 1u : 0u) + (rc >= min_count ? 1u : 0u);
+      if (evals > 0u) {
+        needs = 1u | (evals << 16);
+        rows += min(lc, rc);
       }
     }
+    tg_scan[s] = needs;
   }
+  rows = simd_sum(rows);
+  if ((tid & 31u) == 0u) tg_sg[tid >> 5] = rows;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint next_comp_rows = 0u;
+  for (uint j = 0u; j < (tg_size >> 5); ++j) next_comp_rows += tg_sg[j];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint needs_total = tg_exclusive_scan(tg_scan, ntasks, tg_sg, tid, tg_size);
+  const uint next_comp = needs_total & 0xFFFFu;
+  const uint next_eval = needs_total >> 16;
 
-  if (cur_depth + 1u < cfg.max_depth) {
-    uint fgroups = (cfg.num_active + 7u) / 8u;
-    uint tasks = next_comp * fgroups;
-    uint B_next = 1u;
-    if (next_comp > 0u && tasks < 64u && next_comp_rows >= 32768ul) {
-      uint b_cap = min(16u, 32u / next_comp);
-      B_next = max(1u, min(b_cap, 160u / max(1u, tasks)));
+  for (uint s = tid; s < ntasks; s += tg_size) {
+    const uint actual_right = tg_right_id[s];
+    if (actual_right == 0xFFFFFFFFu) continue;
+    const uint lid = part_tasks[s].leaf_id;
+    const uint lc = part_tasks[s].left_count;
+    const uint rc = part_tasks[s].count - lc;
+    const uint ids[2] = {(lc < rc) ? lid : actual_right, (lc < rc) ? actual_right : lid};  // smaller, larger
+    const bool ok[2] = {min(lc, rc) >= min_count, max(lc, rc) >= min_count};
+    if (!ok[0] && !ok[1]) continue;
+    const uint comp = tg_scan[s] & 0xFFFFu;
+    const uint eval = tg_scan[s] >> 16;
+    const MetalDevLeafState st[2] = {leaf_state[ids[0]], leaf_state[ids[1]]};
+    next_hist_leaves[comp] = {st[0].begin, st[0].count, st[0].hist_slot, dst_parity};
+    next_sub_pairs[comp] = {st[1].hist_slot, actual_right, ok[0] ? eval : 0u, ok[1] ? eval + (ok[0] ? 1u : 0u) : 0u,
+                            (ok[0] ? 1u : 0u) | (ok[1] ? 2u : 0u), 0u, 0u, 0u};
+    uint at = eval;
+    for (uint c = 0u; c < 2u; ++c) {
+      if (!ok[c]) continue;
+      next_frontier[at] = ids[c];
+      next_split_leaves[at] = {st[c].hist_slot, st[c].count, st[c].sum_g_hi, st[c].sum_g_lo,
+                               st[c].sum_h_hi, st[c].sum_h_lo, st[c].parent_out_hi, st[c].parent_out_lo,
+                               st[c].min_out_hi, st[c].min_out_lo, st[c].max_out_hi, st[c].max_out_lo,
+                               child_mpen, ids[c], 0u, 0u};
+      ++at;
     }
-    *next_lstate = {next_comp, next_sub, next_eval, B_next, 0u, 0u, 0u, 0u};
-    next_indirect[0] = {0u, 1u, 1u, 0u};
-    next_indirect[1] = {next_comp * fgroups * B_next, 1u, 1u, 0u};
-    next_indirect[2] = {(B_next > 1u && next_comp > 0u) ? (next_comp * cfg.num_active) : 0u, 1u, 1u, 0u};
-    next_indirect[3] = {(next_sub > 0u) ? ((next_sub * cfg.num_active + 3u) / 4u) : 0u, 1u, 1u, 0u};
-    next_indirect[4] = {(next_eval > 0u) ? ((next_eval * cfg.num_active + 3u) / 4u) : 0u, 1u, 1u, 0u};
-    next_indirect[5] = {next_eval, 1u, 1u, 0u};
-    next_indirect[6] = {next_eval * cfg.num_active_cat, 1u, 1u, 0u};
   }
+  if (tid != 0u) return;
+
+  const uint fgroups = (cfg.num_active + 7u) / 8u;
+  const uint tasks = next_comp * fgroups;
+  uint B_next = 1u;
+  if (next_comp > 0u && tasks < 64u && next_comp_rows >= 32768u) {
+    const uint b_cap = min(16u, 32u / next_comp);
+    B_next = max(1u, min(b_cap, 160u / max(1u, tasks)));
+  }
+  *next_lstate = {next_comp, next_comp, next_eval, B_next, 0u, 0u, 0u, 0u};
+  next_indirect[0] = {0u, 1u, 1u, 0u};
+  next_indirect[1] = {next_comp * fgroups * B_next, 1u, 1u, 0u};
+  next_indirect[2] = {(B_next > 1u && next_comp > 0u) ? (next_comp * cfg.num_active) : 0u, 1u, 1u, 0u};
+  next_indirect[3] = {(next_comp > 0u) ? ((next_comp * cfg.num_active + 3u) / 4u) : 0u, 1u, 1u, 0u};
+  next_indirect[4] = {(next_eval > 0u) ? ((next_eval * cfg.num_active + 3u) / 4u) : 0u, 1u, 1u, 0u};
+  next_indirect[5] = {next_eval, 1u, 1u, 0u};
+  next_indirect[6] = {next_eval * cfg.num_active_cat, 1u, 1u, 0u};
 }
 
 kernel void dev_part_scatter_level(
@@ -6829,37 +6779,27 @@ kernel void round_quantize(
 
 // Cuts the rows of the finished leaves into tiles for round_add_scores.
 kernel void round_plan_scores(
-    device MetalDevLeafState* leaf_state [[buffer(0)]],
+    device const MetalDevLeafState* leaf_state [[buffer(0)]],
     device const MetalDevTreeCtrl* ctrl [[buffer(1)]],
     device MetalDevPartTile* tiles [[buffer(2)]],
     device MetalIndirectEntry* indirect [[buffer(3)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
-  threadgroup uint tg_total;
-  const uint num_leaves = ctrl->num_leaves;
-  if (tid == 0u) {
-    uint total = 0u;
-    for (uint l = 0u; l < num_leaves; ++l) {
-      leaf_state[l].pad0 = total;
-      total += (leaf_state[l].count + kPartTileSize - 1u) / kPartTileSize;
-    }
-    tg_total = total;
-    indirect[0] = {total, 1u, 1u, 0u};
+  threadgroup uint tg_first[2u * kMaxLevelLeaves];
+  threadgroup uint tg_sg[8];
+  const uint num_leaves = min(ctrl->num_leaves, 2u * kMaxLevelLeaves);
+  for (uint l = tid; l < num_leaves; l += tg_size) {
+    tg_first[l] = (leaf_state[l].count + kPartTileSize - 1u) / kPartTileSize;
   }
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-  const uint total = tg_total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint total = tg_exclusive_scan(tg_first, num_leaves, tg_sg, tid, tg_size);
+  if (tid == 0u) indirect[0] = {total, 1u, 1u, 0u};
   for (uint t = tid; t < total; t += tg_size) {
-    uint lo = 0u;
-    uint hi = num_leaves;
-    while (lo + 1u < hi) {
-      const uint mid = (lo + hi) >> 1;
-      if (leaf_state[mid].pad0 <= t) lo = mid;
-      else hi = mid;
-    }
-    const MetalDevLeafState st = leaf_state[lo];
-    const uint begin = st.begin + (t - st.pad0) * kPartTileSize;
-    tiles[t] = {lo, begin, min(begin + kPartTileSize, st.begin + st.count), 0u, 0u, 0u, 0u, 0u};
+    const uint l = tg_owner_of(tg_first, num_leaves, t);
+    const uint leaf_begin = leaf_state[l].begin;
+    const uint begin = leaf_begin + (t - tg_first[l]) * kPartTileSize;
+    tiles[t] = {l, begin, min(begin + kPartTileSize, leaf_begin + leaf_state[l].count), 0u, 0u, 0u, 0u, 0u};
   }
 }
 
