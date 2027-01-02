@@ -133,6 +133,18 @@ class MulticlassSoftmax: public ObjectiveFunction {
     return class_share_ && weights_ == nullptr;
   }
 
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (class_share_) {
+      return false;
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kSoftmax;
+    out->label = label_;
+    out->weights = weights_;
+    out->factor = factor_;
+    return true;
+  }
+
   void ConvertOutput(const double* input, double* output) const override {
     if (!class_share_) {
       Common::Softmax(input, output, num_class_);

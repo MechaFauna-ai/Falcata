@@ -585,13 +585,15 @@ void GBDT::CheckTreeOutputsAreFinite(const Tree* tree, int iter, int tree_id) {
   CheckLeafOutputsAreFinite(tree, iter, tree_id);
 }
 
-void GBDT::CheckGradientNormForDivergence(const score_t* gradients) {
-  if (gradients == nullptr || num_data_ <= 0 || num_tree_per_iteration_ <= 0) {
-    return;
-  }
+bool GBDT::DivergenceCheckDue() const {
   // whether the iterations these gradients serve (trees_per_gradient of them) include a check iteration
   const int served = config_->trees_per_gradient;
-  if (iter_ < kDivergenceWarmupIters || (iter_ + served) / kDivergenceCheckEvery == iter_ / kDivergenceCheckEvery) {
+  return iter_ >= kDivergenceWarmupIters &&
+         (iter_ + served) / kDivergenceCheckEvery != iter_ / kDivergenceCheckEvery;
+}
+
+void GBDT::CheckGradientNormForDivergence(const score_t* gradients) {
+  if (gradients == nullptr || num_data_ <= 0 || num_tree_per_iteration_ <= 0 || !DivergenceCheckDue()) {
     return;
   }
   const size_t total = static_cast<size_t>(num_data_) * NumOutputPerIteration();
@@ -662,7 +664,10 @@ void GBDT::CheckGradientNormForDivergence(const score_t* gradients) {
   if (sample_count == 0) {
     return;
   }
-  const double mean_abs = sample_sum / static_cast<double>(sample_count);
+  CheckMeanGradientForDivergence(sample_sum / static_cast<double>(sample_count));
+}
+
+void GBDT::CheckMeanGradientForDivergence(double mean_abs) {
   if (divergence_grad_floor_ <= 0.0) {
     divergence_grad_floor_ = mean_abs;
     return;
@@ -714,6 +719,7 @@ GBDT::~GBDT() {
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
+  metal_round_trainer_.reset();
 #endif  // USE_METAL
 }
 
@@ -724,6 +730,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
+  metal_round_trainer_.reset();
 #endif  // USE_METAL
   CHECK_NOTNULL(train_data);
   config->CheckMultiGPUBoostingSupport();
@@ -1569,6 +1576,7 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     }
 #ifdef USE_METAL
     metal_multiclass_trainer_.reset();
+    metal_round_trainer_.reset();
 #endif
   } else if (config_ != nullptr && config_->use_quantized_grad) {
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
@@ -2635,6 +2643,7 @@ void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
+  metal_round_trainer_.reset();
 #endif  // USE_METAL
   if (cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr) {
     Log::Fatal("Refitting models with an embedded CatCTR, feature, or oblique pool is not supported directly; "
@@ -3662,6 +3671,14 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       Log::Fatal("nesterov=true is not supported with rotating feature_views.");
     }
   }
+#ifdef USE_METAL
+  if (!custom_objective) {
+    ObjectiveFunction::DeviceGradientSpec spec;
+    if (MetalRoundsUsable(&spec) && TrainOneIterMetalRound(spec)) {
+      return false;
+    }
+  }
+#endif  // USE_METAL
   std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
   const double applied_shrink_factor = ApplyModelShrinkage();
   // boosting first
@@ -4753,6 +4770,74 @@ bool GBDT::TryTrainManyItersDecoupled(int, bool, int*, bool*) {
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
+bool GBDT::MetalRoundsUsable(ObjectiveFunction::DeviceGradientSpec* spec) const {
+  // The first iteration always runs on the host: it owns the initial scores and the constant trees.
+  if (config_->device_type != std::string("metal") || config_->boosting != std::string("gbdt") ||
+      config_->data_sample_strategy != std::string("bagging") || train_data_ == nullptr ||
+      models_.size() < static_cast<size_t>(num_tree_per_iteration_) || leaf_value_dim_ != 1 ||
+      objective_function_ == nullptr || objective_function_->IsRenewTreeOutput() ||
+      Network::num_machines() > 1 || !feature_view_datasets_.empty() || train_data_->num_features() <= 0) {
+    return false;
+  }
+  if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
+      !forced_splits_json_.is_null() || config_->nesterov || config_->langevin ||
+      config_->trees_per_gradient > 1 || gradient_batch_left_ > 1 || config_->model_shrink_rate > 0.0 ||
+      config_->pgbm_leaf_variance || oob_early_stopping_.enabled() || IsFeatureNeutralActive() ||
+      config_->feature_neutral_lambda > 0.0 || !next_iter_shared_feature_samples_.empty() ||
+      CostEfficientGradientBoosting::IsEnable(config_.get())) {
+    return false;
+  }
+  if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
+      data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
+      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange() ||
+      data_sample_strategy_->HasRowMult()) {
+    return false;
+  }
+  if (!std::all_of(class_need_train_.begin(), class_need_train_.end(), [](bool need) { return need; })) {
+    return false;
+  }
+  return objective_function_->GetDeviceGradientSpec(spec) &&
+         (metal_round_trainer_ != nullptr ||
+          MetalRoundTrainer::Supports(tree_learner_.get(), num_tree_per_iteration_));
+}
+
+bool GBDT::TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& spec) {
+  if (metal_round_trainer_ == nullptr) {
+    metal_multiclass_trainer_.reset();
+    metal_round_trainer_.reset(new MetalRoundTrainer(
+        config_.get(), train_data_, is_constant_hessian_, num_tree_per_iteration_, tree_learner_.get()));
+  }
+  std::vector<std::unique_ptr<Tree>> trees;
+  double mean_abs_gradient = 0.0;
+  if (!metal_round_trainer_->TrainRound(spec, TreeShrinkage(), std::max(1, config_->num_iterations - iter_),
+                                        train_score_updater_.get(), &trees, &mean_abs_gradient)) {
+    return false;
+  }
+  if (DivergenceCheckDue()) {
+    CheckMeanGradientForDivergence(mean_abs_gradient);
+  }
+  for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+    std::unique_ptr<Tree>& tree = trees[static_cast<size_t>(cur_tree_id)];
+    if (tree->num_leaves() > 1) {
+      tree->Shrinkage(TreeShrinkage());
+      for (auto& score_updater : valid_score_updater_) {
+        score_updater->AddScore(tree.get(), cur_tree_id);
+      }
+    } else {
+      tree->AsConstantTree(0, num_data_);
+    }
+    CheckLeafOutputsAreFinite(tree.get(), iter_, cur_tree_id);
+    PushModelTree(std::move(tree));
+  }
+  InvalidateFlatForest();
+  InvalidateGradientBatch();
+  objective_function_->OnCommitIter();
+  shrink_factors_.push_back(1.0);
+  iter_birth_views_.push_back(train_data_);
+  ++iter_;
+  return true;
+}
+
 bool GBDT::MetalMulticlassConcurrentUsable() const {
   if (!feature_view_datasets_.empty()) {
     return false;
@@ -5903,6 +5988,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
 #endif  // USE_CUDA
 #ifdef USE_METAL
   metal_multiclass_trainer_.reset();
+  metal_round_trainer_.reset();
 #endif  // USE_METAL
   InvalidateGradientBatch();
   if (cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr) {
@@ -6208,6 +6294,11 @@ void GBDT::OnBoostingOnGPUChanged(bool train_data_changes) {
 void GBDT::ResetConfig(const Config* config) {
   auto new_config = std::unique_ptr<Config>(new Config(*config));
   new_config->CheckMultiGPUBoostingSupport();
+#ifdef USE_METAL
+  if (metal_round_trainer_ != nullptr) {
+    metal_round_trainer_->DropQueued();
+  }
+#endif  // USE_METAL
   if (train_data_ != nullptr && config_ != nullptr &&
       new_config->device_type == std::string("cuda") &&
       new_config->num_gpu > 1 &&
@@ -6511,6 +6602,9 @@ void GBDT::ResetConfig(const Config* config) {
 #ifdef USE_METAL
   if (metal_multiclass_trainer_ != nullptr && !MetalMulticlassConcurrentUsable()) {
     metal_multiclass_trainer_.reset();
+  }
+  if (metal_round_trainer_ != nullptr && !metal_round_trainer_->ResetConfig(config_.get())) {
+    metal_round_trainer_.reset();
   }
 #endif  // USE_METAL
 }

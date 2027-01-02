@@ -19,6 +19,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 #include "distributional_math.hpp"
@@ -172,6 +173,17 @@ class RegressionL2loss: public ObjectiveFunction {
     *out = PointwiseLoss();
     out->kind = PointwiseLoss::Kind::kL2;
     out->sqrt_label = sqrt_;
+    return true;
+  }
+
+  bool GetDeviceGradientSpec(DeviceGradientSpec* out) const override {
+    if (typeid(*this) != typeid(RegressionL2loss)) {
+      return false;  // the losses that derive from this class have gradients of their own
+    }
+    *out = DeviceGradientSpec();
+    out->kind = DeviceGradientSpec::Kind::kL2;
+    out->label = label_;
+    out->weights = weights_;
     return true;
   }
 

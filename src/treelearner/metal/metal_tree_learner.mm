@@ -22,12 +22,14 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <queue>
@@ -62,6 +64,8 @@ constexpr double kMinUnditheredLevels = 256.0;
 // Below this many levels even unbiased rounding is too coarse: use 64-bit histograms.
 constexpr double kMinDitheredLevels = 4.0;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
+// The planning kernel holds one level's leaves, at most 1024, in threadgroup memory.
+constexpr int kMaxCompleteDeviceTreeDepth = 11;
 
 inline double ElapsedUs(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -458,6 +462,13 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_dev_part_scan{"dev_part_scan_and_advance"};
   LazyMetalPSO pso_dev_part_scatter{"dev_part_scatter_level"};
   LazyMetalPSO pso_dev_sync_terminal{"dev_sync_terminal_indices"};
+  LazyMetalPSO pso_round_gradients_pointwise{"round_gradients_pointwise"};
+  LazyMetalPSO pso_round_gradients_softmax{"round_gradients_softmax"};
+  LazyMetalPSO pso_round_gradient_stats{"round_gradient_stats"};
+  LazyMetalPSO pso_round_begin_tree{"round_begin_tree"};
+  LazyMetalPSO pso_round_quantize{"round_quantize"};
+  LazyMetalPSO pso_round_plan_scores{"round_plan_scores"};
+  LazyMetalPSO pso_round_add_scores{"round_add_scores"};
   LazyMetalPSO pso_hist_tiled_8feat_lw_i32{"hist_tiled_8feat_lw_i32"};
   LazyMetalPSO pso_hist_tiled_8feat_p16_lw_i32{"hist_tiled_8feat_p16_lw_i32"};
   LazyMetalPSO pso_hist_tiled_gather_lw_i32{"hist_tiled_gather_lw_i32"};
@@ -835,7 +846,7 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
     return false;
   }
   const bool complete_ok =
-      config_->max_depth > 0 && config_->max_depth <= 11 &&
+      config_->max_depth > 0 && config_->max_depth <= kMaxCompleteDeviceTreeDepth &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
   // Enforce the per-slot GPU watchdog budget (250B / 4 concurrent slots) up front so
   // very large selective trees fall back to sequential single-CB device-tree growth
@@ -857,6 +868,14 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
     return false;
   }
   return true;
+}
+
+bool MetalTreeLearner::RoundsSupported() const {
+  // int64 histograms, error feedback, and leaf values that need more than the split's own sums stay with Train().
+  return MulticlassConcurrentSupported() && config_->quant_mode == std::string("none") &&
+         !config_->use_quantized_grad && config_->path_smooth <= kEpsilon && config_->num_leaves > 1 &&
+         config_->post_prune_gamma <= 0.0 && num_data_ >= 2 * std::max(1, config_->min_data_in_leaf) &&
+         full_train_data_ == train_data_ && used_data_indices_ == nullptr;
 }
 
 bool MetalTreeLearner::ForestConcurrentSupported() const {
@@ -883,7 +902,7 @@ bool MetalTreeLearner::ForestConcurrentSupported() const {
     return false;
   }
   const bool complete_ok =
-      config_->max_depth > 0 && config_->max_depth <= 11 &&
+      config_->max_depth > 0 && config_->max_depth <= kMaxCompleteDeviceTreeDepth &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
   // Enforce the per-slot GPU watchdog budget (250B / 4 concurrent slots) up front so
   // very large selective trees fall back to sequential single-CB device-tree growth
@@ -6108,7 +6127,7 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
   PrepareTreeFeatureAndRootState(
       is_feat_used, &job.active_gpu_feats, &job.cat_act_indices, &active_wide_feats);
   const bool is_complete =
-      config_->max_depth > 0 && config_->max_depth <= 11 &&
+      config_->max_depth > 0 && config_->max_depth <= kMaxCompleteDeviceTreeDepth &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
   // Mirror Train()'s GPU command-buffer watchdog budget BEFORE PrepareTreeGradients so
   // bagged gh_by_pos layout always matches the actual execution path (#1216).
@@ -6221,7 +6240,7 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartDeviceTreeAsync(
   PrepareTreeFeatureAndRootState(
       is_feat_used, &job.active_gpu_feats, &job.cat_act_indices, &active_wide_feats);
   const bool is_complete =
-      config_->max_depth > 0 && config_->max_depth <= 11 &&
+      config_->max_depth > 0 && config_->max_depth <= kMaxCompleteDeviceTreeDepth &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
   // Compute single-CB watchdog budget BEFORE PrepareTreeGradients so bagged gh_by_pos
   // layout always matches the actual execution path (#1216).
@@ -6792,7 +6811,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       active_wide_feats.empty() &&
       has_gpu_active &&
       config_->max_depth > 0 &&
-      config_->max_depth <= 11 &&
+      config_->max_depth <= kMaxCompleteDeviceTreeDepth &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
 
   // Guard single-CB selective leaf-wise growth against macOS GPU command-buffer
@@ -7962,6 +7981,563 @@ void MetalMulticlassTrainer::TrainRound(
   main->SetErrorFeedbackClass(-1);
   main->SetTreeCounter(base_tc + static_cast<uint64_t>(num_active));
   main->AdvanceMissingPolicyTreeCounter(static_cast<uint64_t>(num_active));
+}
+
+// Everything below that a queued tree shares with the host: one set per class and queued round, because the
+// host writes the next round's set, and reads the last round's, while the GPU works on another.
+struct MetalRoundTreeIO {
+  id<MTLBuffer> dev_leaf_state = nil;
+  id<MTLBuffer> dev_tree_ctrl = nil;
+  id<MTLBuffer> dev_level_state = nil;
+  id<MTLBuffer> dev_frontier_a = nil;
+  id<MTLBuffer> hist_leaves = nil;
+  id<MTLBuffer> split_leaves = nil;
+  id<MTLBuffer> dev_tree_splits = nil;
+  id<MTLBuffer> dev_tree_cat_bitsets = nil;
+  id<MTLBuffer> dev_lw_eval_leaf_ids = nil;
+  id<MTLBuffer> active_feats = nil;
+  id<MTLBuffer> cat_act_indices = nil;
+  // Not part of the learner's buffers
+  id<MTLBuffer> params = nil;
+  id<MTLBuffer> stats = nil;
+  id<MTLBuffer> blocks = nil;
+};
+
+struct MetalRoundTrainer::Impl {
+  static constexpr int kScoreBuffers = kRoundsInFlight + 1;
+  static constexpr data_size_t kBlockRows = 4096;
+  static constexpr int kCalmRounds = 3;
+  // Rows x features x levels of one command buffer; macOS stops buffers that run for seconds.
+  static constexpr double kMaxCommandBufferWork = 4e10;
+
+  /*! \brief The newest finished scores, kept alive for a reader that comes after the trainer is gone. */
+  class RoundScores : public ScoreUpdater::DeviceScores {
+   public:
+    RoundScores(id<MTLBuffer> buffer, size_t size) : buffer_(buffer), size_(size) {}
+    void CopyToHost(double* out) override {
+      const float* in = reinterpret_cast<const float*>(buffer_.contents);
+      const int64_t n = static_cast<int64_t>(size_);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (n >= 4096)
+      for (int64_t i = 0; i < n; ++i) {
+        out[i] = static_cast<double>(in[2 * i]) + static_cast<double>(in[2 * i + 1]);
+      }
+    }
+
+   private:
+    id<MTLBuffer> buffer_;
+    size_t size_;
+  };
+
+  struct Round {
+    std::vector<MetalRoundTreeIO> io;             // per class
+    std::vector<uint64_t> tree_counter;           // per class
+    std::vector<id<MTLCommandBuffer>> cbs;
+    std::unique_ptr<ColSampler> sampler_before;   // set when trees sample their features
+  };
+
+  const Config* config;
+  const Dataset* train_data;
+  bool is_constant_hessian;
+  int num_class;
+  data_size_t num_data;
+  uint32_t num_blocks;
+  std::vector<MetalTreeLearner*> slots;
+  std::vector<std::unique_ptr<TreeLearner>> owned;
+  id<MTLDevice> dev = nil;
+  id<MTLCommandQueue> queue = nil;
+  id<MTLBuffer> score[kScoreBuffers];
+  id<MTLBuffer> grad = nil;
+  id<MTLBuffer> label = nil;
+  id<MTLBuffer> weight = nil;
+  std::array<Round, kRoundsInFlight> rounds;
+  // Rounds [next_collect, next_submit) are queued. Round r reads score[r % kScoreBuffers] and writes the next.
+  uint64_t next_collect = 0;
+  uint64_t next_submit = 0;
+  uint64_t next_tree_counter = 0;
+  const ScoreUpdater* score_owner = nullptr;
+  uint64_t score_version = 0;
+  uint64_t field_version = 0;
+  bool uploaded = false;
+  double queued_shrinkage = 0.0;
+  // Rounds since queued work was last thrown away. Training that changes something every round (a learning
+  // rate schedule, say) would throw all of it away, so queueing ahead waits for a calm stretch.
+  int calm_rounds = kCalmRounds;
+
+  MetalTreeLearner* main() const { return slots[0]; }
+  size_t total_scores() const { return static_cast<size_t>(num_data) * static_cast<size_t>(num_class); }
+
+  static bool IsComplete(const Config& config) {
+    return config.max_depth > 0 && config.max_depth <= kMaxCompleteDeviceTreeDepth &&
+           (1LL << config.max_depth) <= static_cast<int64_t>(config.num_leaves) + 1;
+  }
+
+  /*! \brief Exchange a set with the learner's buffers of the same names. */
+  static void Swap(MetalTreeLearner* learner, MetalRoundTreeIO* io) {
+    auto& m = *learner->metal_;
+    std::swap(m.dev_leaf_state, io->dev_leaf_state);
+    std::swap(m.dev_tree_ctrl, io->dev_tree_ctrl);
+    std::swap(m.dev_level_state, io->dev_level_state);
+    std::swap(m.dev_frontier_a, io->dev_frontier_a);
+    std::swap(m.hist_leaves, io->hist_leaves);
+    std::swap(m.split_leaves, io->split_leaves);
+    std::swap(m.dev_tree_splits, io->dev_tree_splits);
+    std::swap(m.dev_tree_cat_bitsets, io->dev_tree_cat_bitsets);
+    std::swap(m.dev_lw_eval_leaf_ids, io->dev_lw_eval_leaf_ids);
+    std::swap(m.active_feats, io->active_feats);
+    std::swap(m.cat_act_indices, io->cat_act_indices);
+  }
+
+  void AllocateIO(MetalRoundTreeIO* io) {
+    const auto& m = *main()->metal_;
+    const auto like = [&](id<MTLBuffer> buffer) {
+      return [dev newBufferWithLength:std::max<NSUInteger>(16, buffer.length) options:MTLResourceStorageModeShared];
+    };
+    io->dev_leaf_state = like(m.dev_leaf_state);
+    io->dev_tree_ctrl = like(m.dev_tree_ctrl);
+    io->dev_level_state = like(m.dev_level_state);
+    io->dev_frontier_a = like(m.dev_frontier_a);
+    io->hist_leaves = like(m.hist_leaves);
+    io->split_leaves = like(m.split_leaves);
+    io->dev_tree_splits = like(m.dev_tree_splits);
+    io->dev_tree_cat_bitsets = like(m.dev_tree_cat_bitsets);
+    io->dev_lw_eval_leaf_ids = like(m.dev_lw_eval_leaf_ids);
+    io->active_feats = like(m.active_feats);
+    io->cat_act_indices = like(m.cat_act_indices);
+    EnsureSharedBuffer(dev, io->params, sizeof(metal::MetalRoundTreeParams));
+    EnsureSharedBuffer(dev, io->stats, sizeof(metal::MetalRoundTreeStats));
+    EnsureSharedBuffer(dev, io->blocks, num_blocks * sizeof(metal::MetalRoundBlockStats));
+  }
+
+  void Allocate() {
+    for (MetalTreeLearner* slot : slots) {
+      PrepareSlot(slot);
+    }
+    for (auto& buffer : score) {
+      EnsureSharedBuffer(dev, buffer, total_scores() * 2 * sizeof(float));
+    }
+    EnsurePrivateBuffer(dev, grad, total_scores() * 2 * sizeof(float));
+    EnsureSharedBuffer(dev, label, static_cast<size_t>(num_data) * sizeof(float));
+    for (Round& round : rounds) {
+      round.io.resize(static_cast<size_t>(num_class));
+      round.tree_counter.resize(static_cast<size_t>(num_class));
+      for (auto& io : round.io) {
+        AllocateIO(&io);
+      }
+    }
+  }
+
+  static void PrepareSlot(MetalTreeLearner* slot) {
+    const int num_leaves = slot->config_->num_leaves;
+    slot->use_i32_hist_ = true;
+    if (slot->allocated_hist_leaves_ < num_leaves || !slot->allocated_hist_i32_) {
+      slot->AllocateHistBuffers(num_leaves);
+    }
+    slot->AllocateDeviceTreeBuffers(num_leaves, slot->num_data_);
+  }
+
+  void EnsureSlots() {
+    // Every slot grows one class tree at a time. More than a few only help while trees are small.
+    const int wanted = std::min(num_class, MetalMulticlassTrainer::kMaxConcurrentQueues * 4);
+    const size_t budget = metal::MetalContext::Instance().RecommendedMaxWorkingSetSize() / 4;
+    const size_t slot_bytes = std::max<size_t>(1, main()->EstimateMulticlassSlotBytes());
+    const int affordable = static_cast<int>(std::min<size_t>(static_cast<size_t>(wanted), budget / slot_bytes));
+    while (static_cast<int>(slots.size()) < affordable) {
+      std::unique_ptr<TreeLearner> created(
+          TreeLearner::CreateTreeLearner(config->tree_learner, config->device_type, config, false));
+      auto* slot = dynamic_cast<MetalTreeLearner*>(created.get());
+      CHECK_NOTNULL(slot);
+      slot->EnableSharedDatasetFrom(main());
+      slot->Init(train_data, is_constant_hessian);
+      slots.push_back(slot);
+      owned.push_back(std::move(created));
+    }
+  }
+
+  void WaitAll() {
+    for (Round& round : rounds) {
+      for (id<MTLCommandBuffer> cb : round.cbs) {
+        [cb waitUntilCompleted];
+      }
+      round.cbs.clear();
+    }
+  }
+
+  /*! \brief Forget the queued rounds; the scores and the feature sampler go back to the last collected round. */
+  void DropQueued() {
+    if (next_collect == next_submit) return;
+    WaitAll();
+    Round& first = rounds[next_collect % rounds.size()];
+    if (first.sampler_before != nullptr) {
+      *main()->mutable_col_sampler() = *first.sampler_before;
+    }
+    next_submit = next_collect;
+    next_tree_counter = main()->tree_counter();
+    calm_rounds = 0;
+  }
+
+  void Upload(const ObjectiveFunction::DeviceGradientSpec& spec, ScoreUpdater* scores) {
+    const double* host = scores->score();
+    float* out = reinterpret_cast<float*>(score[next_collect % kScoreBuffers].contents);
+    const int64_t total = static_cast<int64_t>(total_scores());
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (total >= 4096)
+    for (int64_t i = 0; i < total; ++i) {
+      DoubleToDD(host[i], &out[2 * i], &out[2 * i + 1]);
+    }
+    score_owner = scores;
+    score_version = scores->host_version();
+    if (!uploaded || field_version != train_data->field_version()) {
+      const size_t bytes = static_cast<size_t>(num_data) * sizeof(float);
+      std::memcpy(label.contents, spec.label, bytes);
+      if (spec.weights != nullptr) {
+        EnsureSharedBuffer(dev, weight, bytes);
+        std::memcpy(weight.contents, spec.weights, bytes);
+      }
+      field_version = train_data->field_version();
+      uploaded = true;
+    }
+  }
+
+  void Submit(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage) {
+    const uint64_t r = next_submit++;
+    Round& round = rounds[r % rounds.size()];
+    round.cbs.clear();
+    id<MTLBuffer> score_in = score[r % kScoreBuffers];
+    id<MTLBuffer> score_out = score[(r + 1) % kScoreBuffers];
+    id<MTLBuffer> weight_or_label = (spec.weights != nullptr) ? weight : label;
+    const auto& m = *main()->metal_;
+    const bool complete = IsComplete(*config);
+
+    metal::MetalRoundParams base{};
+    base.num_data = static_cast<uint32_t>(num_data);
+    base.num_class = static_cast<uint32_t>(num_class);
+    base.kind = static_cast<uint32_t>(spec.kind);
+    base.has_weight = (spec.weights != nullptr) ? 1u : 0u;
+    base.const_hess = is_constant_hessian ? 1u : 0u;
+    base.num_blocks = num_blocks;
+    base.sigmoid = static_cast<float>(spec.sigmoid);
+    base.negative_weight = static_cast<float>(spec.negative_weight);
+    base.positive_weight = static_cast<float>(spec.positive_weight);
+    base.factor = static_cast<float>(spec.factor);
+    DoubleToDD(shrinkage, &base.rate_hi, &base.rate_lo);
+    base.sum_budget = static_cast<float>(
+        std::max(1.0, static_cast<double>((1ULL << 31) - 16777216ULL) - static_cast<double>(num_data)));
+
+    ColSampler* sampler = main()->mutable_col_sampler();
+    const bool samples_features = config->feature_fraction < 1.0 - 1e-9;
+    round.sampler_before.reset(samples_features ? new ColSampler(*sampler) : nullptr);
+
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [queue commandBuffer];
+      ScopedComputeEncoder enc_guard(metal::NewComputeEncoder(cb, MTLDispatchTypeConcurrent));
+      const auto barrier = [&]() { [enc_guard.enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+      const MTLSize group = MTLSizeMake(256, 1, 1);
+      const MTLSize blocks = MTLSizeMake(num_blocks, 1, 1);
+
+      {
+        id<MTLComputeCommandEncoder> enc = enc_guard.enc;
+        const bool softmax = spec.kind == ObjectiveFunction::DeviceGradientSpec::Kind::kSoftmax;
+        [enc setComputePipelineState:softmax ? m.pso_round_gradients_softmax.get()
+                                             : m.pso_round_gradients_pointwise.get()];
+        [enc setBuffer:score_in offset:0 atIndex:0];
+        [enc setBuffer:label offset:0 atIndex:1];
+        [enc setBuffer:weight_or_label offset:0 atIndex:2];
+        [enc setBuffer:grad offset:0 atIndex:3];
+        if (softmax) {
+          [enc setBytes:&base length:sizeof(base) atIndex:4];
+          [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(num_data), 1, 1) threadsPerThreadgroup:group];
+          barrier();
+          [enc setComputePipelineState:m.pso_round_gradient_stats];
+          for (int k = 0; k < num_class; ++k) {
+            metal::MetalRoundParams p = base;
+            p.class_id = static_cast<uint32_t>(k);
+            [enc setBuffer:grad offset:0 atIndex:0];
+            [enc setBuffer:round.io[k].blocks offset:0 atIndex:1];
+            [enc setBytes:&p length:sizeof(p) atIndex:2];
+            [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+          }
+        } else {
+          [enc setBuffer:round.io[0].blocks offset:0 atIndex:4];
+          [enc setBytes:&base length:sizeof(base) atIndex:5];
+          [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+        }
+        barrier();
+      }
+
+      const int num_slots = static_cast<int>(slots.size());
+      const double tree_work = static_cast<double>(num_data) * static_cast<double>(main()->gpu_num_features_) *
+                               (complete ? static_cast<double>(config->max_depth)
+                                         : std::log2(static_cast<double>(std::max(2, config->num_leaves))) + 2.0);
+      double cb_work = 0.0;
+      for (int first = 0; first < num_class; first += num_slots) {
+        const int count = std::min(num_slots, num_class - first);
+        if (cb_work > 0.0 && cb_work + tree_work * count > kMaxCommandBufferWork) {
+          enc_guard.end();
+          [cb commit];
+          round.cbs.push_back(cb);
+          cb = [queue commandBuffer];
+          enc_guard.enc = metal::NewComputeEncoder(cb, MTLDispatchTypeConcurrent);
+          cb_work = 0.0;
+        }
+        cb_work += tree_work * count;
+        id<MTLComputeCommandEncoder> enc = enc_guard.enc;
+
+        std::vector<MetalTreeLearner::DeviceTreeLane> lanes(static_cast<size_t>(count));
+        std::vector<MetalTreeLearner::DeviceTreeLane*> lane_ptrs;
+        std::vector<metal::MetalRoundParams> params(static_cast<size_t>(count), base);
+        for (int i = 0; i < count; ++i) {
+          const int k = first + i;
+          MetalTreeLearner* learner = slots[i];
+          MetalRoundTreeIO& io = round.io[k];
+          const uint64_t counter = ++next_tree_counter;
+          round.tree_counter[k] = counter;
+          params[i].class_id = static_cast<uint32_t>(k);
+          params[i].dither_seed = DitherTreeSeed(counter);
+          Swap(learner, &io);
+          sampler->ResetByTree();
+          std::vector<uint32_t> active, cat_active;
+          std::vector<int> wide;
+          learner->PrepareTreeFeatureAndRootState(sampler->is_feature_used_bytree(), &active, &cat_active, &wide);
+          learner->use_packed16_ = false;
+          learner->inv_scale_g_ = 1.0;
+          learner->inv_scale_h_ = 1.0;
+          const uint64_t learner_counter = learner->tree_counter_;
+          learner->tree_counter_ = counter;
+          learner->SetupDeviceTreeLane(active, cat_active, &lanes[i]);
+          learner->tree_counter_ = learner_counter;
+          auto* host_params = reinterpret_cast<metal::MetalRoundTreeParams*>(io.params.contents);
+          host_params->cfg = lanes[i].dev_cfg;
+          host_params->sp = lanes[i].sp_dev;
+          lanes[i].params = io.params;
+          lane_ptrs.push_back(&lanes[i]);
+
+          [enc setComputePipelineState:m.pso_round_begin_tree];
+          [enc setBuffer:io.blocks offset:0 atIndex:0];
+          [enc setBuffer:io.stats offset:0 atIndex:1];
+          [enc setBuffer:io.params offset:0 atIndex:2];
+          [enc setBuffer:learner->metal_->split_leaves offset:0 atIndex:3];
+          [enc setBuffer:learner->metal_->dev_leaf_state offset:0 atIndex:4];
+          [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+        }
+        barrier();
+        [enc setComputePipelineState:m.pso_round_quantize];
+        for (int i = 0; i < count; ++i) {
+          [enc setBuffer:grad offset:0 atIndex:0];
+          [enc setBuffer:slots[i]->metal_->gh_a offset:0 atIndex:1];
+          [enc setBuffer:round.io[first + i].stats offset:0 atIndex:2];
+          [enc setBuffer:round.io[first + i].blocks offset:0 atIndex:3];
+          [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:4];
+          [enc dispatchThreadgroups:blocks threadsPerThreadgroup:group];
+        }
+        barrier();
+
+        MetalTreeLearner::EncodeDeviceTrees(enc, lane_ptrs, complete, true);
+
+        [enc setComputePipelineState:m.pso_round_plan_scores];
+        for (int i = 0; i < count; ++i) {
+          const auto& b = *slots[i]->metal_;
+          [enc setBuffer:b.dev_leaf_state offset:0 atIndex:0];
+          [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:1];
+          [enc setBuffer:b.dev_part_tiles offset:0 atIndex:2];
+          [enc setBuffer:b.dev_indirect_args offset:0 atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+        }
+        barrier();
+        [enc setComputePipelineState:m.pso_round_add_scores];
+        for (int i = 0; i < count; ++i) {
+          const auto& b = *slots[i]->metal_;
+          [enc setBuffer:score_in offset:0 atIndex:0];
+          [enc setBuffer:score_out offset:0 atIndex:1];
+          [enc setBuffer:b.indices_a offset:0 atIndex:2];
+          [enc setBuffer:b.indices_b offset:0 atIndex:3];
+          [enc setBuffer:b.dev_leaf_state offset:0 atIndex:4];
+          [enc setBuffer:b.dev_tree_ctrl offset:0 atIndex:5];
+          [enc setBuffer:b.dev_part_tiles offset:0 atIndex:6];
+          [enc setBytes:&params[i] length:sizeof(params[i]) atIndex:7];
+          [enc dispatchThreadgroupsWithIndirectBuffer:b.dev_indirect_args
+                                 indirectBufferOffset:0
+                                threadsPerThreadgroup:group];
+        }
+        barrier();
+        for (int i = 0; i < count; ++i) {
+          Swap(slots[i], &round.io[first + i]);
+        }
+      }
+      enc_guard.end();
+      [cb commit];
+      round.cbs.push_back(cb);
+    }
+    queued_shrinkage = shrinkage;
+  }
+
+  /*! \brief Whether int32 histograms kept enough levels for ordinary rows (see PrepareTreeGradients). */
+  bool EnoughLevels(const MetalRoundTreeIO& io) const {
+    const auto& st = *reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents);
+    const auto* blocks = reinterpret_cast<const metal::MetalRoundBlockStats*>(io.blocks.contents);
+    const double n = static_cast<double>(num_data);
+    const auto enough = [&](double sum_abs, double max_abs, double scale, bool dithered, double small_sum,
+                            double small_cnt) {
+      if (!std::isfinite(sum_abs) || !std::isfinite(max_abs)) return false;
+      if (sum_abs <= 0.0 || !dithered) return true;
+      double levels = scale * sum_abs / n;
+      if (num_data > 1 && max_abs > 16.0 * sum_abs / n) {
+        levels = std::min(levels, scale * ((small_cnt >= 0.01 * n && small_cnt > 0.0)
+                                               ? small_sum / small_cnt
+                                               : std::max(0.0, sum_abs - max_abs) / (n - 1.0)));
+      }
+      return levels <= 0.0 || levels >= kMinDitheredLevels;
+    };
+    double sum_g = 0.0, sum_h = 0.0, cnt_g = 0.0, cnt_h = 0.0;
+    if (st.dither_g != 0u || st.dither_h != 0u) {
+      for (uint32_t b = 0; b < num_blocks; ++b) {
+        sum_g += blocks[b].small_sum_g;
+        sum_h += blocks[b].small_sum_h;
+        cnt_g += blocks[b].small_cnt_g;
+        cnt_h += blocks[b].small_cnt_h;
+      }
+    }
+    return enough(st.sum_abs_g, st.max_abs_g, st.scale_g, st.dither_g != 0u, sum_g, cnt_g) &&
+           (is_constant_hessian || enough(st.sum_abs_h, st.max_abs_h, st.scale_h, st.dither_h != 0u, sum_h, cnt_h));
+  }
+
+  std::unique_ptr<Tree> BuildTree(MetalRoundTreeIO* io) {
+    MetalTreeLearner* learner = main();
+    const auto& st = *reinterpret_cast<const metal::MetalRoundTreeStats*>(io->stats.contents);
+    learner->constraints_->Reset();
+    learner->leaf_count_[0] = num_data;
+    learner->leaf_states_[0] = {};
+    learner->leaf_states_[0].sum_grad = static_cast<double>(st.sum_g_hi) + static_cast<double>(st.sum_g_lo);
+    learner->leaf_states_[0].sum_hess = static_cast<double>(st.sum_h_hi) + static_cast<double>(st.sum_h_lo);
+    learner->inv_scale_g_ = 1.0 / static_cast<double>(st.scale_g);
+    learner->inv_scale_h_ = is_constant_hessian ? 1.0 : 1.0 / static_cast<double>(st.scale_h);
+    Swap(learner, io);
+    std::unique_ptr<Tree> tree = learner->CreateInitializedRootTree();
+    int depth = 0;
+    learner->CommitCompleteDeviceTreeSplits(tree.get(), &depth);
+    Swap(learner, io);
+    return tree;
+  }
+};
+
+MetalRoundTrainer::MetalRoundTrainer(const Config* config, const Dataset* train_data, bool is_constant_hessian,
+                                     int num_class, TreeLearner* main_learner)
+    : impl_(new Impl()) {
+  auto* main = dynamic_cast<MetalTreeLearner*>(main_learner);
+  CHECK_NOTNULL(main);
+  Impl& s = *impl_;
+  s.config = config;
+  s.train_data = train_data;
+  s.is_constant_hessian = is_constant_hessian;
+  s.num_class = num_class;
+  s.num_data = train_data->num_data();
+  s.num_blocks = static_cast<uint32_t>((s.num_data + Impl::kBlockRows - 1) / Impl::kBlockRows);
+  s.slots.push_back(main);
+  s.dev = main->metal_->dev;
+  s.queue = main->metal_->queue;
+  s.EnsureSlots();
+  s.Allocate();
+  s.next_tree_counter = main->tree_counter();
+}
+
+MetalRoundTrainer::~MetalRoundTrainer() {
+  impl_->WaitAll();
+}
+
+void MetalRoundTrainer::DropQueued() {
+  impl_->DropQueued();
+}
+
+bool MetalRoundTrainer::ResetConfig(const Config* config) {
+  Impl& s = *impl_;
+  s.DropQueued();
+  if (!Supports(s.main(), s.num_class)) {
+    return false;
+  }
+  s.config = config;
+  for (size_t i = 1; i < s.slots.size(); ++i) {
+    s.slots[i]->ResetConfig(config);
+  }
+  // num_leaves and max_depth set the buffer sizes
+  for (Impl::Round& round : s.rounds) {
+    round.io.clear();
+  }
+  s.Allocate();
+  return true;
+}
+
+bool MetalRoundTrainer::Supports(TreeLearner* learner, int num_class) {
+  auto* metal = dynamic_cast<MetalTreeLearner*>(learner);
+  if (metal == nullptr || !metal->RoundsSupported()) {
+    return false;
+  }
+  // Scores and gradients: 8 bytes per row and class, in every score buffer and once for the gradients
+  const size_t bytes = static_cast<size_t>(metal->num_data_) * static_cast<size_t>(num_class) * 8ULL *
+                       (Impl::kScoreBuffers + 1);
+  return bytes < metal::MetalContext::Instance().RecommendedMaxWorkingSetSize() / 4;
+}
+
+bool MetalRoundTrainer::TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage,
+                                   int rounds_left, ScoreUpdater* scores,
+                                   std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient) {
+  Impl& s = *impl_;
+  if (s.score_owner != scores || s.score_version != scores->host_version() || !s.uploaded ||
+      s.field_version != s.train_data->field_version()) {
+    s.DropQueued();
+    s.Upload(spec, scores);
+    s.next_tree_counter = s.main()->tree_counter();
+  } else if (s.queued_shrinkage != shrinkage) {
+    s.DropQueued();
+  }
+  if (s.next_collect == s.next_submit) {
+    s.Submit(spec, shrinkage);
+  }
+  const auto queue_ahead = [&]() {
+    const int ahead = (s.calm_rounds >= Impl::kCalmRounds) ? kRoundsInFlight : 0;
+    while (s.next_submit - s.next_collect < static_cast<uint64_t>(std::min(ahead, rounds_left))) {
+      s.Submit(spec, shrinkage);
+    }
+  };
+  queue_ahead();
+
+  Impl::Round& round = s.rounds[s.next_collect % s.rounds.size()];
+  for (id<MTLCommandBuffer> cb : round.cbs) {
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      Log::Fatal("A Metal training round failed: %s",
+                 cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+    }
+  }
+  bool any_split = false;
+  bool usable = true;
+  for (const auto& io : round.io) {
+    usable = usable && s.EnoughLevels(io);
+    any_split = any_split ||
+                reinterpret_cast<const metal::MetalDevTreeCtrl*>(io.dev_tree_ctrl.contents)->did_any_split != 0u;
+  }
+  if (!usable || !any_split) {
+    s.DropQueued();
+    return false;
+  }
+  round.cbs.clear();
+  trees->clear();
+  double sum_abs = 0.0;
+  for (const auto& io : round.io) {
+    sum_abs += reinterpret_cast<const metal::MetalRoundTreeStats*>(io.stats.contents)->sum_abs_g;
+  }
+  *mean_abs_gradient = sum_abs / static_cast<double>(s.total_scores());
+  for (auto& io : round.io) {
+    trees->push_back(s.BuildTree(&io));
+  }
+  s.main()->SetTreeCounter(round.tree_counter.back());
+  s.main()->AdvanceMissingPolicyTreeCounter(static_cast<uint64_t>(s.num_class));
+  ++s.next_collect;
+  ++s.calm_rounds;
+  --rounds_left;
+  scores->SetDeviceScores(std::make_shared<Impl::RoundScores>(
+      s.score[s.next_collect % Impl::kScoreBuffers], s.total_scores()));
+  // The next round that is queued overwrites the scores from before this one, which nobody needs any more.
+  queue_ahead();
+  return true;
 }
 
 MetalForestTrainer::MetalForestTrainer(const Config* config,

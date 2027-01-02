@@ -6,6 +6,7 @@
 #define FALCATA_SRC_TREELEARNER_METAL_METAL_TREE_LEARNER_HPP_
 
 #include <Falcata/dataset.h>
+#include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
 
 #include <cstdint>
@@ -132,6 +133,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief True if Complete or Selective DeviceTree path is usable for concurrent RF execution. */
   bool ForestConcurrentSupported() const;
 
+  /*! \brief True if MetalRoundTrainer can grow this learner's trees. */
+  bool RoundsSupported() const;
+
   uint64_t tree_counter() const { return tree_counter_; }
   void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
   void AdvanceMissingPolicyTreeCounter(uint64_t delta) { missing_policy_tree_counter_ += delta; }
@@ -163,6 +167,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   bool IsCUDATreeLearner() const override { return true; }
 
  private:
+  friend class MetalRoundTrainer;
   struct MetalBuffers;
   struct DeviceTreeLane;
   std::unique_ptr<MetalBuffers> metal_;
@@ -405,6 +410,47 @@ class MetalMulticlassTrainer {
   bool is_constant_hessian_;
   std::vector<MetalTreeLearner*> slots_;
   std::vector<std::unique_ptr<TreeLearner>> owned_;
+};
+
+/*!
+ * \brief Gradient boosting rounds that stay on the GPU.
+ *
+ * Scores, gradients, quantization, tree growth and score updates of a round are one command buffer (or a
+ * few), and up to kRoundsInFlight rounds are queued ahead. The host only turns finished split records into
+ * Tree objects. Row-sized data returns to the host when somebody reads the scores.
+ */
+class MetalRoundTrainer {
+ public:
+  static constexpr int kRoundsInFlight = 2;
+
+  MetalRoundTrainer(const Config* config, const Dataset* train_data, bool is_constant_hessian,
+                    int num_class, TreeLearner* main_learner);
+  ~MetalRoundTrainer();
+
+  /*! \brief Whether the learner's configuration can grow its trees inside GPU rounds. */
+  static bool Supports(TreeLearner* learner, int num_class);
+
+  /*!
+   * \brief Train one tree per class and add them, times shrinkage, to the scores.
+   * \param spec The objective's gradient formula
+   * \param rounds_left Rounds that the training may still need, this one included: limits queueing ahead
+   * \param scores The training scores. On success they stay on the GPU until they are read
+   * \param trees Output: one tree per class, before shrinkage
+   * \param mean_abs_gradient Output: mean magnitude of the gradients that the trees were fitted to
+   * \return false if this round needs the host path; scores and learner are as before the call
+   */
+  bool TrainRound(const ObjectiveFunction::DeviceGradientSpec& spec, double shrinkage, int rounds_left,
+                  ScoreUpdater* scores, std::vector<std::unique_ptr<Tree>>* trees, double* mean_abs_gradient);
+
+  /*! \brief Take over a new configuration that the main learner already has. false: make a new trainer. */
+  bool ResetConfig(const Config* config);
+
+  /*! \brief Drop the rounds that are queued ahead. Call before changing the learner that they use. */
+  void DropQueued();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 /*!

@@ -257,6 +257,56 @@ struct MetalRoundTreeParams {
   MetalSplitDispatchParams sp;
 };
 
+/*! \brief GPU rounds: what one tree's gradient, quantization and score kernels need. */
+struct MetalRoundParams {
+  uint32_t num_data;
+  uint32_t num_class;
+  uint32_t class_id;
+  uint32_t kind;          // ObjectiveFunction::DeviceGradientSpec::Kind
+  uint32_t has_weight;
+  uint32_t const_hess;
+  uint32_t dither_seed;
+  uint32_t num_blocks;
+  float sigmoid;
+  float negative_weight;
+  float positive_weight;
+  float factor;
+  float rate_hi;
+  float rate_lo;
+  float sum_budget;       // bound of sum |q| that keeps int32 histograms from overflowing
+  float pad0;
+};
+
+/*! \brief GPU rounds: gradient sums of a block of rows. */
+struct MetalRoundBlockStats {
+  float sum_g;
+  float sum_h;
+  float sum_abs_g;
+  float sum_abs_h;
+  float max_abs_g;
+  float max_abs_h;
+  float small_sum_g;
+  float small_sum_h;
+  uint32_t small_cnt_g;
+  uint32_t small_cnt_h;
+};
+
+/*! \brief GPU rounds: gradient sums and scales of one tree, read by the host. */
+struct MetalRoundTreeStats {
+  float sum_g_hi;
+  float sum_g_lo;
+  float sum_h_hi;
+  float sum_h_lo;
+  float sum_abs_g;
+  float sum_abs_h;
+  float max_abs_g;
+  float max_abs_h;
+  float scale_g;
+  float scale_h;
+  uint32_t dither_g;
+  uint32_t dither_h;
+};
+
 struct MetalDevPartTask {
   uint32_t leaf_id;
   uint32_t right_id;
@@ -6354,6 +6404,391 @@ kernel void hist_subbyte_cols_long(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ============================================================================
+// 5. GPU ROUNDS: GRADIENTS, QUANTIZATION AND SCORES WITHOUT THE HOST
+// ============================================================================
+// Scores are double-floats (hi, lo), one plane per class. Blocks of kRoundBlockRows rows give fixed
+// summation orders, so that runs repeat exactly.
+
+struct MetalRoundTreeParams {
+  MetalDevTreeConfig cfg;
+  MetalSplitDispatchParams sp;
+};
+
+struct MetalRoundParams {
+  uint num_data;
+  uint num_class;
+  uint class_id;
+  uint kind;
+  uint has_weight;
+  uint const_hess;
+  uint dither_seed;
+  uint num_blocks;
+  float sigmoid;
+  float negative_weight;
+  float positive_weight;
+  float factor;
+  float rate_hi;
+  float rate_lo;
+  float sum_budget;
+  float pad0;
+};
+
+struct MetalRoundBlockStats {
+  float sum_g;
+  float sum_h;
+  float sum_abs_g;
+  float sum_abs_h;
+  float max_abs_g;
+  float max_abs_h;
+  float small_sum_g;
+  float small_sum_h;
+  uint small_cnt_g;
+  uint small_cnt_h;
+};
+
+struct MetalRoundTreeStats {
+  float sum_g_hi;
+  float sum_g_lo;
+  float sum_h_hi;
+  float sum_h_lo;
+  float sum_abs_g;
+  float sum_abs_h;
+  float max_abs_g;
+  float max_abs_h;
+  float scale_g;
+  float scale_h;
+  uint dither_g;
+  uint dither_h;
+};
+
+constant uint kRoundBlockRows = 4096u;
+
+inline float2 round_pointwise_gradient(float2 score, float label, constant MetalRoundParams& p) {
+  if (p.kind == 0u) {
+    return float2((score.x - label) + score.y, 1.0f);
+  }
+  const bool pos = label > 0.0f;
+  const float t = (pos ? p.sigmoid : -p.sigmoid) * score.x;
+  const float a = p.sigmoid / (1.0f + exp(t));   // |response|
+  const float b = p.sigmoid / (1.0f + exp(-t));  // sigmoid - |response|, without cancellation
+  const float w = pos ? p.positive_weight : p.negative_weight;
+  return float2((pos ? -a : a) * w, a * b * w);
+}
+
+// Sums of (g, h) pairs over one block, by a threadgroup of 256 threads in 8 simdgroups.
+struct RoundSums {
+  float4 sums;  // sum_g, sum_h, sum_abs_g, sum_abs_h
+  float2 maxs;
+};
+
+inline void round_add(thread RoundSums& s, float2 gh) {
+  s.sums += float4(gh, abs(gh));
+  s.maxs = max(s.maxs, abs(gh));
+}
+
+inline void round_store_block(RoundSums s, uint tid, threadgroup float4* tg_sums, threadgroup float2* tg_maxs,
+                              device MetalRoundBlockStats* out) {
+  const float4 ss = simd_sum(s.sums);
+  const float2 sm = simd_max(s.maxs);
+  if ((tid & 31u) == 0u) {
+    tg_sums[tid >> 5] = ss;
+    tg_maxs[tid >> 5] = sm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float4 a = tg_sums[0];
+    float2 m = tg_maxs[0];
+    for (uint i = 1u; i < 8u; ++i) {
+      a += tg_sums[i];
+      m = max(m, tg_maxs[i]);
+    }
+    *out = {a.x, a.y, a.z, a.w, m.x, m.y, 0.0f, 0.0f, 0u, 0u};
+  }
+}
+
+kernel void round_gradients_pointwise(
+    device const float2* score [[buffer(0)]],
+    device const float* label [[buffer(1)]],
+    device const float* weight [[buffer(2)]],
+    device float2* grad [[buffer(3)]],
+    device MetalRoundBlockStats* blocks [[buffer(4)]],
+    constant MetalRoundParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup float4 tg_sums[8];
+  threadgroup float2 tg_maxs[8];
+  RoundSums s = {float4(0.0f), float2(0.0f)};
+  const uint begin = tgid * kRoundBlockRows;
+  const uint end = min(begin + kRoundBlockRows, p.num_data);
+  for (uint i = begin + tid; i < end; i += 256u) {
+    float2 gh = round_pointwise_gradient(score[i], label[i], p);
+    if (p.has_weight != 0u) gh *= weight[i];
+    grad[i] = gh;
+    round_add(s, gh);
+  }
+  round_store_block(s, tid, tg_sums, tg_maxs, &blocks[tgid]);
+}
+
+kernel void round_gradients_softmax(
+    device const float2* score [[buffer(0)]],
+    device const float* label [[buffer(1)]],
+    device const float* weight [[buffer(2)]],
+    device float2* grad [[buffer(3)]],
+    constant MetalRoundParams& p [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+  const uint K = p.num_class;
+  const ulong N = p.num_data;
+  float top = -INFINITY;
+  uint top_k = 0u;
+  for (uint k = 0u; k < K; ++k) {
+    const float v = score[k * N + i].x;
+    if (v > top) {
+      top = v;
+      top_k = k;
+    }
+  }
+  float rest = 0.0f;  // all classes but the largest, whose term is exactly 1
+  for (uint k = 0u; k < K; ++k) {
+    if (k != top_k) rest += exp(score[k * N + i].x - top);
+  }
+  const float inv = 1.0f / (1.0f + rest);
+  const uint y = (uint)label[i];
+  const float w = (p.has_weight != 0u) ? weight[i] : 1.0f;
+  for (uint k = 0u; k < K; ++k) {
+    const float prob = (k == top_k) ? inv : exp(score[k * N + i].x - top) * inv;
+    const float other = (k == top_k) ? rest * inv : 1.0f - prob;
+    grad[k * N + i] = float2((k == y) ? -other : prob, p.factor * prob * other) * w;
+  }
+}
+
+kernel void round_gradient_stats(
+    device const float2* grad [[buffer(0)]],
+    device MetalRoundBlockStats* blocks [[buffer(1)]],
+    constant MetalRoundParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup float4 tg_sums[8];
+  threadgroup float2 tg_maxs[8];
+  RoundSums s = {float4(0.0f), float2(0.0f)};
+  device const float2* plane = grad + (ulong)p.class_id * p.num_data;
+  const uint begin = tgid * kRoundBlockRows;
+  const uint end = min(begin + kRoundBlockRows, p.num_data);
+  for (uint i = begin + tid; i < end; i += 256u) {
+    round_add(s, plane[i]);
+  }
+  round_store_block(s, tid, tg_sums, tg_maxs, &blocks[tgid]);
+}
+
+// Scale of one of the two columns, as MetalTreeLearner::PrepareTreeGradients picks it on the host.
+inline float round_scale(float sum_abs, float max_abs, uint n, float budget, thread uint& dither) {
+  dither = 0u;
+  if (!(sum_abs > 0.0f) || !isfinite(sum_abs)) return 1.0f;
+  const float mean = sum_abs / (float)n;
+  const float scale = min(budget / sum_abs, 65536.0f / mean);
+  dither = (scale * mean < 256.0f || max_abs > 16.0f * mean) ? 1u : 0u;
+  return scale;
+}
+
+kernel void round_begin_tree(
+    device const MetalRoundBlockStats* blocks [[buffer(0)]],
+    device MetalRoundTreeStats* stats [[buffer(1)]],
+    device MetalRoundTreeParams* params [[buffer(2)]],
+    device MetalSplitLeafDesc* split_leaves [[buffer(3)]],
+    device MetalDevLeafState* leaf_state [[buffer(4)]],
+    constant MetalRoundParams& p [[buffer(5)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup dd tg_g[256];
+  threadgroup dd tg_h[256];
+  threadgroup float4 tg_m[256];
+  dd sg = {0.0f, 0.0f};
+  dd sh = {0.0f, 0.0f};
+  float4 m = float4(0.0f);  // sum_abs_g, sum_abs_h, max_abs_g, max_abs_h
+  for (uint b = tid; b < p.num_blocks; b += 256u) {
+    MetalRoundBlockStats s = blocks[b];
+    sg = dd_add(sg, dd_make(s.sum_g));
+    sh = dd_add(sh, dd_make(s.sum_h));
+    m.xy += float2(s.sum_abs_g, s.sum_abs_h);
+    m.zw = max(m.zw, float2(s.max_abs_g, s.max_abs_h));
+  }
+  tg_g[tid] = sg;
+  tg_h[tid] = sh;
+  tg_m[tid] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0u) return;
+  const uint used = min(p.num_blocks, 256u);
+  for (uint i = 1u; i < used; ++i) {
+    sg = dd_add(sg, tg_g[i]);
+    sh = dd_add(sh, tg_h[i]);
+    m.xy += tg_m[i].xy;
+    m.zw = max(m.zw, tg_m[i].zw);
+  }
+  uint dither_g, dither_h;
+  const float scale_g = round_scale(m.x, m.z, p.num_data, p.sum_budget, dither_g);
+  float scale_h = round_scale(m.y, m.w, p.num_data, p.sum_budget, dither_h);
+  if (p.const_hess != 0u) {
+    scale_h = 1.0f;
+    dither_h = 0u;
+  }
+  *stats = {sg.hi, sg.lo, sh.hi, sh.lo, m.x, m.y, m.z, m.w, scale_g, scale_h, dither_g, dither_h};
+  const dd inv_g = dd_div(dd_make(1.0f), dd_make(scale_g));
+  const dd inv_h = dd_div(dd_make(1.0f), dd_make(scale_h));
+  params->cfg.inv_scale_g_hi = inv_g.hi;
+  params->cfg.inv_scale_g_lo = inv_g.lo;
+  params->cfg.inv_scale_h_hi = inv_h.hi;
+  params->cfg.inv_scale_h_lo = inv_h.lo;
+  params->sp.inv_scale_g_hi = inv_g.hi;
+  params->sp.inv_scale_g_lo = inv_g.lo;
+  params->sp.inv_scale_h_hi = inv_h.hi;
+  params->sp.inv_scale_h_lo = inv_h.lo;
+  const dd root_out = dd_leaf_output(sg, sh, params->cfg.lambda_l1, params->cfg.lambda_l2,
+                                     params->cfg.max_delta_step, 0.0f, p.num_data, {0.0f, 0.0f});
+  split_leaves[0].tot_g_hi = sg.hi;
+  split_leaves[0].tot_g_lo = sg.lo;
+  split_leaves[0].tot_h_hi = sh.hi;
+  split_leaves[0].tot_h_lo = sh.lo;
+  split_leaves[0].parent_out_hi = root_out.hi;
+  split_leaves[0].parent_out_lo = root_out.lo;
+  leaf_state[0].sum_g_hi = sg.hi;
+  leaf_state[0].sum_g_lo = sg.lo;
+  leaf_state[0].sum_h_hi = sh.hi;
+  leaf_state[0].sum_h_lo = sh.lo;
+  leaf_state[0].parent_out_hi = root_out.hi;
+  leaf_state[0].parent_out_lo = root_out.lo;
+}
+
+inline uint round_dither_hash(uint x) {
+  x = (x ^ (x >> 16)) * 0x7FEB352Du;
+  x = (x ^ (x >> 15)) * 0x846CA68Bu;
+  return x ^ (x >> 16);
+}
+
+kernel void round_quantize(
+    device const float2* grad [[buffer(0)]],
+    device int2* gh [[buffer(1)]],
+    device const MetalRoundTreeStats* stats [[buffer(2)]],
+    device MetalRoundBlockStats* blocks [[buffer(3)]],
+    constant MetalRoundParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  threadgroup float2 tg_sums[8];
+  threadgroup uint2 tg_cnts[8];
+  const MetalRoundTreeStats st = *stats;
+  const float2 scale = float2(st.scale_g, st.scale_h);
+  const bool2 dither = bool2(st.dither_g != 0u, st.dither_h != 0u);
+  const float2 small = 0.01f * float2(st.max_abs_g, st.max_abs_h);
+  device const float2* plane = grad + (ulong)p.class_id * p.num_data;
+  const uint begin = tgid * kRoundBlockRows;
+  const uint end = min(begin + kRoundBlockRows, p.num_data);
+  float2 sums = float2(0.0f);
+  uint2 cnts = uint2(0u);
+  for (uint i = begin + tid; i < end; i += 256u) {
+    const float2 v = plane[i];
+    const float2 x = v * scale;
+    int2 q;
+    if (any(dither)) {
+      const uint u = round_dither_hash(i ^ p.dither_seed);
+      const float2 r = float2((float)(u >> 16), (float)(u & 0xFFFFu)) * 0x1p-16f;
+      q = int2(select(rint(x), floor(x + r), dither));
+      const bool2 is_small = (v != 0.0f) && (abs(v) < small);
+      sums += select(float2(0.0f), abs(v), is_small);
+      cnts += uint2(is_small);
+    } else {
+      q = int2(rint(x));
+    }
+    if (p.const_hess != 0u) q.y = 1;
+    gh[i] = q;
+  }
+  if (!any(dither)) return;
+  const float2 ss = simd_sum(sums);
+  const uint2 sc = simd_sum(cnts);
+  if ((tid & 31u) == 0u) {
+    tg_sums[tid >> 5] = ss;
+    tg_cnts[tid >> 5] = sc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float2 a = tg_sums[0];
+    uint2 c = tg_cnts[0];
+    for (uint i = 1u; i < 8u; ++i) {
+      a += tg_sums[i];
+      c += tg_cnts[i];
+    }
+    blocks[tgid].small_sum_g = a.x;
+    blocks[tgid].small_sum_h = a.y;
+    blocks[tgid].small_cnt_g = c.x;
+    blocks[tgid].small_cnt_h = c.y;
+  }
+}
+
+// Cuts the rows of the finished leaves into tiles for round_add_scores.
+kernel void round_plan_scores(
+    device MetalDevLeafState* leaf_state [[buffer(0)]],
+    device const MetalDevTreeCtrl* ctrl [[buffer(1)]],
+    device MetalDevPartTile* tiles [[buffer(2)]],
+    device MetalIndirectEntry* indirect [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup uint tg_total;
+  const uint num_leaves = ctrl->num_leaves;
+  if (tid == 0u) {
+    uint total = 0u;
+    for (uint l = 0u; l < num_leaves; ++l) {
+      leaf_state[l].pad0 = total;
+      total += (leaf_state[l].count + kPartTileSize - 1u) / kPartTileSize;
+    }
+    tg_total = total;
+    indirect[0] = {total, 1u, 1u, 0u};
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const uint total = tg_total;
+  for (uint t = tid; t < total; t += tg_size) {
+    uint lo = 0u;
+    uint hi = num_leaves;
+    while (lo + 1u < hi) {
+      const uint mid = (lo + hi) >> 1;
+      if (leaf_state[mid].pad0 <= t) lo = mid;
+      else hi = mid;
+    }
+    const MetalDevLeafState st = leaf_state[lo];
+    const uint begin = st.begin + (t - st.pad0) * kPartTileSize;
+    tiles[t] = {lo, begin, min(begin + kPartTileSize, st.begin + st.count), 0u, 0u, 0u, 0u, 0u};
+  }
+}
+
+kernel void round_add_scores(
+    device const float2* score_in [[buffer(0)]],
+    device float2* score_out [[buffer(1)]],
+    device const int* indices_a [[buffer(2)]],
+    device const int* indices_b [[buffer(3)]],
+    device const MetalDevLeafState* leaf_state [[buffer(4)]],
+    device const MetalDevTreeCtrl* ctrl [[buffer(5)]],
+    device const MetalDevPartTile* tiles [[buffer(6)]],
+    constant MetalRoundParams& p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  const MetalDevPartTile tile = tiles[tgid];
+  const MetalDevLeafState st = leaf_state[tile.task_idx];
+  const bool split = ctrl->did_any_split != 0u;
+  const dd add = split ? dd_mul({st.parent_out_hi, st.parent_out_lo}, {p.rate_hi, p.rate_lo}) : dd{0.0f, 0.0f};
+  device const int* indices = (st.buf_parity == 0u) ? indices_a : indices_b;
+  const ulong plane = (ulong)p.class_id * p.num_data;
+  for (uint i = tile.tile_start + tid; i < tile.tile_end; i += tg_size) {
+    const ulong row = plane + (split ? (uint)indices[i] : i);
+    const float2 v = score_in[row];
+    const dd s = dd_add({v.x, v.y}, add);
+    score_out[row] = float2(s.hi, s.lo);
   }
 }
 )MSL";

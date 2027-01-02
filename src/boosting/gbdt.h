@@ -51,6 +51,7 @@ class CUDAOOBLoss;
 #ifdef USE_METAL
 namespace Falcata {
 class MetalMulticlassTrainer;
+class MetalRoundTrainer;
 }  // namespace Falcata
 #endif  // USE_METAL
 
@@ -1592,6 +1593,10 @@ class GBDT : public GBDTBase {
   *  its run minimum: the model is getting worse on its own training data
   *  (see the divergence constants in gbdt.cpp). */
   void CheckGradientNormForDivergence(const score_t* gradients);
+  /*! \brief Whether the iteration about to run is one that the divergence monitor looks at */
+  bool DivergenceCheckDue() const;
+  /*! \brief The monitor itself, given the mean gradient magnitude */
+  void CheckMeanGradientForDivergence(double mean_abs);
 
   /*! \brief Synchronize forest-wide CEGB coupled (first-use) feature history across learners from models_. */
   void SyncCEGBUsedFeaturesFromModels(bool reset_existing);
@@ -1745,6 +1750,10 @@ class GBDT : public GBDTBase {
   /*! \brief Concurrent Metal multiclass body of TrainOneIter. */
   bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
                                              std::vector<double>* init_scores);
+  /*! \brief Whether the next iteration can run as a GPU round (MetalRoundTrainer); fills in the gradient formula. */
+  bool MetalRoundsUsable(ObjectiveFunction::DeviceGradientSpec* spec) const;
+  /*! \brief TrainOneIter as a GPU round. Returns false, with nothing changed, if the host path must run it. */
+  bool TrainOneIterMetalRound(const ObjectiveFunction::DeviceGradientSpec& spec);
   /*! \brief Optional non-owning donor TreeLearner whose immutable Metal dataset buffers are shared. */
   const TreeLearner* shared_metal_dataset_donor_ = nullptr;
   #endif  // USE_METAL
@@ -2269,6 +2278,7 @@ class GBDT : public GBDTBase {
 #ifdef USE_METAL
   /*! \brief Declared after tree_learner_ so secondary slots destroy before slot 0 */
   std::unique_ptr<MetalMulticlassTrainer> metal_multiclass_trainer_;
+  std::unique_ptr<MetalRoundTrainer> metal_round_trainer_;
 #endif  // USE_METAL
 };
 
