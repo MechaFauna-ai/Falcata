@@ -136,6 +136,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief Whether one kernel may do histogram, subtraction and split search of a level (hist_and_split_pair_i32) */
   bool FusesSplit(uint32_t num_active) const;
 
+  /*! \brief Whether nodes search random features that the GPU can draw (feature_fraction_bynode and nothing else) */
+  bool SamplesFeaturesByNode() const;
+
   /*! \brief True if MetalRoundTrainer can grow this learner's trees. */
   bool RoundsSupported() const;
 

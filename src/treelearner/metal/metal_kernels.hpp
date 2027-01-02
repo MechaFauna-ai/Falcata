@@ -171,7 +171,7 @@ struct MetalSplitDispatchParams {
   uint32_t tree_ctr_hi;
   uint32_t cat_random_search;
   uint32_t defer_gain;        // 1 -> reduce_and_rescore_best_split_per_leaf computes the exact gains
-  uint32_t pad_sp2;
+  uint32_t sample_features;   // > 0: each node searches this many of the active features (node_masks)
 };
 
 // Complete & Selective Leaf-Wise Device Tree structures (1 MTLCommandBuffer per tree)
@@ -500,7 +500,7 @@ struct MetalSplitDispatchParams {
   uint tree_ctr_hi;
   uint cat_random_search;
   uint defer_gain;
-  uint pad_sp2;
+  uint sample_features;
 };
 
 struct MetalDevLeafState {
@@ -2381,6 +2381,55 @@ kernel void split_find_numerical_simdgroup_i32(
   }
 }
 
+// feature_fraction_bynode: a bit per active feature for each leaf that is searched on this level
+inline uint node_mask_words(uint num_active) {
+  return (num_active + 31u) >> 5;
+}
+
+inline bool node_has_feature(device const atomic_uint* node_masks, constant MetalSplitDispatchParams& p,
+                             uint eval_idx, uint act_idx) {
+  if (p.sample_features == 0u) return true;
+  const uint word = atomic_load_explicit(&node_masks[eval_idx * node_mask_words(p.num_active) + (act_idx >> 5)],
+                                         memory_order_relaxed);
+  return ((word >> (act_idx & 31u)) & 1u) != 0u;
+}
+
+inline uint hash_mix(uint x) {
+  x = (x ^ (x >> 16)) * 0x7FEB352Du;
+  x = (x ^ (x >> 15)) * 0x846CA68Bu;
+  return x ^ (x >> 16);
+}
+
+// Draws sample_features of the active features without replacement (Floyd's algorithm) from a hash of the seed, the
+// tree and the node, so that neither the order nor the batches in which nodes are grown matter. One threadgroup per
+// leaf; a single thread draws, since every draw depends on the ones before.
+kernel void sample_node_features(
+    device const MetalSplitLeafDesc* leaves [[buffer(0)]],
+    device atomic_uint* node_masks [[buffer(1)]],
+    constant MetalSplitDispatchParams& p [[buffer(2)]],
+    constant uint& seed [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  if (tid != 0u) return;
+  const uint n = p.num_active;
+  const uint words = node_mask_words(n);
+  device atomic_uint* mask = node_masks + tgid * words;
+  // More than half: draw the features to leave out.
+  const bool invert = p.sample_features > n / 2u;
+  const uint draws = invert ? n - p.sample_features : p.sample_features;
+  for (uint w = 0u; w < words; ++w) {
+    atomic_store_explicit(&mask[w], invert ? ~0u : 0u, memory_order_relaxed);
+  }
+  const uint state = hash_mix(hash_mix(hash_mix(seed + 0x9E3779B9u) ^ p.tree_ctr_lo) ^ leaves[tgid].pad0);
+  for (uint j = n - draws; j < n; ++j) {
+    uint pick = mulhi(hash_mix(state + (j + 1u) * 0x9E3779B9u), j + 1u);
+    const uint word = atomic_load_explicit(&mask[pick >> 5], memory_order_relaxed);
+    if ((((invert ? ~word : word) >> (pick & 31u)) & 1u) != 0u) pick = j;
+    atomic_fetch_xor_explicit(&mask[pick >> 5], 1u << (pick & 31u), memory_order_relaxed);
+  }
+}
+
 kernel void hist_sub_and_split_pair_i32(
     device int* hist_g [[buffer(0)]],
     device int* hist_h [[buffer(1)]],
@@ -2502,6 +2551,7 @@ kernel void hist_and_split_pair_i32(
     device MetalSplitOut* out_splits [[buffer(13)]],
     constant MetalSplitDispatchParams& sp [[buffer(14)]],
     constant uint& is_last_level [[buffer(15)]],
+    device const atomic_uint* node_masks [[buffer(16)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
@@ -2567,7 +2617,7 @@ kernel void hist_and_split_pair_i32(
       if (child == 0u ? !has_small : !has_large) continue;
       const uint eval_idx = (child == 0u) ? pair.eval_idx_small : pair.eval_idx_large;
       device MetalSplitOut* out = &out_splits[(ulong)eval_idx * p.num_active + act_idx];
-      if (categorical || fm.num_bin <= 1u) {
+      if (categorical || fm.num_bin <= 1u || !node_has_feature(node_masks, sp, eval_idx, act_idx)) {
         if (lane == 0u) *out = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, 0L, 0L};
         continue;
       }
@@ -3708,6 +3758,7 @@ kernel void reduce_and_rescore_best_split_per_leaf(
     constant uint& num_active [[buffer(4)]],
     device const MetalSplitLeafDesc* leaves [[buffer(5)]],
     constant MetalSplitDispatchParams& p [[buffer(6)]],
+    device const atomic_uint* node_masks [[buffer(7)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
@@ -3724,7 +3775,7 @@ kernel void reduce_and_rescore_best_split_per_leaf(
   // among those this close to the largest.
   float top = -INFINITY;
   for (uint a = tid; a < num_active; a += tg_size) {
-    if ((row[a].bin_and_flag & kSplitGainDeferred) != 0u) top = max(top, row[a].gain_hi);
+    if ((row[a].bin_and_flag & kSplitGainDeferred) != 0u && node_has_feature(node_masks, p, tgid, a)) top = max(top, row[a].gain_hi);
   }
   top = simd_max(top);
   if ((tid & 31u) == 0u) sg_ghi[tid >> 5] = top;
@@ -3741,7 +3792,7 @@ kernel void reduce_and_rescore_best_split_per_leaf(
 
   for (uint a = tid; a < num_active; a += tg_size) {
     MetalSplitOut so = row[a];
-    if ((so.bin_and_flag & (1u << 17)) == 0u) continue;
+    if ((so.bin_and_flag & (1u << 17)) == 0u || !node_has_feature(node_masks, p, tgid, a)) continue;
     uint feat = active_feats[a];
     MetalFeatMeta fm = feat_meta[feat];
     dd g = {so.gain_hi, so.gain_lo};
@@ -4242,10 +4293,11 @@ kernel void dev_part_scan_and_advance(
     uint l_slot = (lc < rc) ? actual_right : parent_slot;
     uint r_slot = (lc < rc) ? parent_slot : actual_right;
 
-    leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, 0u,
+    // The last word names the node: left children after all right ones, whose name is their leaf
+    leaf_state[lid] = {t.begin, lc, l_slot, child_depth, dst_parity, ctrl->max_leaves + rec_idx,
                        lg_d.hi, lg_d.lo, lh_eff.hi, lh_eff.lo, l_out.hi, l_out.lo,
                        l_min.hi, l_min.lo, l_max.hi, l_max.lo};
-    leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, 0u,
+    leaf_state[actual_right] = {t.begin + lc, rc, r_slot, child_depth, dst_parity, actual_right,
                                 rg_d.hi, rg_d.lo, rh_eff.hi, rh_eff.lo, r_out.hi, r_out.lo,
                                 r_min.hi, r_min.lo, r_max.hi, r_max.lo};
   }
@@ -4303,7 +4355,7 @@ kernel void dev_part_scan_and_advance(
       next_split_leaves[at] = {st[c].hist_slot, st[c].count, st[c].sum_g_hi, st[c].sum_g_lo,
                                st[c].sum_h_hi, st[c].sum_h_lo, st[c].parent_out_hi, st[c].parent_out_lo,
                                st[c].min_out_hi, st[c].min_out_lo, st[c].max_out_hi, st[c].max_out_lo,
-                               child_mpen, ids[c], 0u, 0u};
+                               child_mpen, ids[c], st[c].pad0, 0u};
       ++at;
     }
   }
