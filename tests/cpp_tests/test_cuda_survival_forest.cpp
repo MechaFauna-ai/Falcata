@@ -7,10 +7,12 @@
 #include <Falcata/survival_forest.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <vector>
@@ -282,6 +284,66 @@ TEST(CUDASurvivalForest, TiedGroupsAcross256RowTileBoundariesParity) {
       for (size_t k = 0; k < m_cpu->leaf_chf.size(); ++k) {
         EXPECT_NEAR(m_cpu->leaf_chf[k], m_gpu->leaf_chf[k], 1e-6)
             << "crit=" << crit << " weighted=" << weighted;
+      }
+    }
+  }
+}
+
+TEST(CUDASurvivalForest, FewToManyEventTimesParity) {
+  // The CUDA log-rank scorer goes group by group with few event times per row and row by row with many (#1626).
+  // Cover one event time up to distinct times, with nodes on both sides of the switch in the same forest.
+  const int32_t nrow = 3000;
+  const int32_t ncol = 5;
+  for (bool add_nans : {false, true}) {
+    std::vector<float> X;
+    std::vector<double> raw_time;
+    std::vector<uint8_t> event;
+    MakeData(nrow, ncol, 1626, add_nans, &X, &raw_time, &event);
+    std::vector<double> weights(static_cast<size_t>(nrow));
+    for (int32_t i = 0; i < nrow; ++i) weights[static_cast<size_t>(i)] = 0.5 + 0.3 * static_cast<double>(i % 5);
+    std::vector<int32_t> order(static_cast<size_t>(nrow));
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+      return raw_time[static_cast<size_t>(a)] < raw_time[static_cast<size_t>(b)];
+    });
+    for (int32_t num_times : {1, 2, 30, 700, 1500, 3000}) {
+      std::vector<double> time(static_cast<size_t>(nrow));
+      for (int32_t k = 0; k < nrow; ++k) {
+        time[static_cast<size_t>(order[static_cast<size_t>(k)])] =
+            1.0 + static_cast<double>(static_cast<int64_t>(k) * num_times / nrow);
+      }
+      for (int32_t crit : {Falcata::kSurvivalCriterionLogRank, Falcata::kSurvivalCriterionBreslow}) {
+        for (bool weighted : {false, true}) {
+          Falcata::SurvivalForestConfig cfg;
+          cfg.num_trees = 4;
+          cfg.max_depth = 7;
+          cfg.max_leaves = 40;
+          cfg.min_samples_leaf = 10;
+          cfg.min_events_leaf = 2;
+          cfg.criterion = crit;
+          cfg.seed = 7;
+          cfg.num_threads = 4;
+          const double* sw = weighted ? weights.data() : nullptr;
+          std::unique_ptr<Falcata::SurvivalForestModel> m_cpu;
+          std::unique_ptr<Falcata::SurvivalForestModel> m_gpu;
+          cfg.use_cuda = 0;
+          Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), sw, cfg, &m_cpu);
+          cfg.use_cuda = 1;
+          Falcata::FitSurvivalForest(X.data(), nrow, ncol, time.data(), event.data(), sw, cfg, &m_gpu);
+
+          SCOPED_TRACE(::testing::Message() << "num_times=" << num_times << " crit=" << crit
+                                            << " weighted=" << weighted << " nans=" << add_nans);
+          if (num_times > 2) {
+            EXPECT_GT(m_cpu->node_feature.size(), static_cast<size_t>(cfg.num_trees) * 10);
+          }
+          EXPECT_EQ(m_cpu->node_feature, m_gpu->node_feature);
+          EXPECT_EQ(m_cpu->node_threshold, m_gpu->node_threshold);
+          EXPECT_EQ(m_cpu->node_default_left, m_gpu->node_default_left);
+          for (int32_t f = 0; f < ncol; ++f) {
+            const double ref = m_cpu->feature_importances[static_cast<size_t>(f)];
+            EXPECT_NEAR(ref, m_gpu->feature_importances[static_cast<size_t>(f)], 1e-10 * (1.0 + ref));
+          }
+        }
       }
     }
   }
