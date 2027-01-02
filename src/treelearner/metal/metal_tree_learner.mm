@@ -3762,6 +3762,9 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
 
   const uint32_t is_last_lvl_u = (d + 1u == max_d) ? 1u : 0u;
   const bool best_first = lane.dev_cfg.best_first_splits > 0u;
+  // dev_part_scan_and_advance splits no histogram of a level into pieces while the smaller children have fewer than
+  // 32768 rows together, and then gives all work to hist_and_split_pair_i32.
+  const bool always_fused = d > 0u && lane.dev_cfg.fuse_split != 0u && num_data_ < 65536;
   // Kernels that run once per level: not at all once a best-first tree has stopped growing
   const auto dispatch_level_kernel = [&]() {
     if (best_first && d > 0u) {
@@ -3801,6 +3804,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
                              indirectBufferOffset:ind_base + metal::kIndirectFused * sizeof(metal::MetalIndirectEntry)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+    if (always_fused) return true;
     // 1. Histogram + optional partial reduction
     if (d == 0u && root_implicit_iota_ && has_col_bins_ && !TilesRoot(num_active)) {
       metal::MetalHistDispatchParams hp0{
@@ -3880,6 +3884,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       return true;
     }
     case 1: {
+      if (always_fused) return false;
       if (d == 0u) {
         if (B0 <= 1u) return false;
         EncodeReducePartials(enc, lane, lstate_off, -1);
@@ -3890,6 +3895,7 @@ bool MetalTreeLearner::EncodeCompleteLevelStage(id<MTLComputeCommandEncoder> enc
       return true;
     }
     case 2: {
+    if (always_fused) return false;
     // 2 & 3. Sibling Subtraction + Numerical Split Find + GPU Argmax
     if (d == 0u) {
       [enc setComputePipelineState:metal_->pso_split_sg_i32];
