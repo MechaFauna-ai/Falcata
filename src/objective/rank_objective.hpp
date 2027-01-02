@@ -781,7 +781,7 @@ class LambdarankNDCG : public RankingObjective {
   double min_sigmoid_input_ = -50;
   /*! \brief Maximal input of Sigmoid table */
   double max_sigmoid_input_ = 50;
-  /*! \brief Factor that covert score to bin in Sigmoid table */
+  /*! \brief Factor that converts score to bin in Sigmoid table */
   double sigmoid_table_idx_factor_;
 };
 

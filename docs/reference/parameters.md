@@ -1028,7 +1028,7 @@ default = `false`, type = bool
 - setting this, to `true` or `false`, chooses the mode: on `cuda`, `deterministic=true` then does not switch quantization on by itself
 - an explicit `quant_mode` (other than `auto`) takes precedence; a warning is logged when the two contradict each other
 - enabling this will discretize (quantize) the gradients and hessians into bins of `num_grad_quant_bins`
-- with quantized training, most arithmetics in the training process will be integer operations
+- with quantized training, most arithmetic in the training process will be integer operations
 - gradient quantization can accelerate training, with little accuracy drop in most cases
 - **Note**: supported on `cuda`, `metal`, and `cpu` device types
 - *New in version 4.0.0*
@@ -1857,7 +1857,7 @@ default = `None`, type = multi-double
 - used only with `auc_mu` metric
 - list representing flattened matrix (in row-major order) giving loss weights for classification errors
 - list should have `n * n` elements, where `n` is the number of classes
-- the matrix co-ordinate `[i, j]` should correspond to the `i * n + j`-th element of the list
+- the matrix coordinate `[i, j]` should correspond to the `i * n + j`-th element of the list
 - if not specified, will use equal weights for all classes
 
 ## Network Parameters

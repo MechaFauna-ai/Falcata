@@ -1103,7 +1103,7 @@ Learning Control Parameters
 
    -  enabling this will discretize (quantize) the gradients and hessians into bins of ``num_grad_quant_bins``
 
-   -  with quantized training, most arithmetics in the training process will be integer operations
+   -  with quantized training, most arithmetic in the training process will be integer operations
 
    -  gradient quantization can accelerate training, with little accuracy drop in most cases
 
@@ -1987,7 +1987,7 @@ Metric Parameters
 
    -  list should have ``n * n`` elements, where ``n`` is the number of classes
 
-   -  the matrix co-ordinate ``[i, j]`` should correspond to the ``i * n + j``-th element of the list
+   -  the matrix coordinate ``[i, j]`` should correspond to the ``i * n + j``-th element of the list
 
    -  if not specified, will use equal weights for all classes
 

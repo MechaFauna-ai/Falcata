@@ -959,7 +959,7 @@ struct Config {
   // desc = setting this, to ``true`` or ``false``, chooses the mode: on ``cuda``, ``deterministic=true`` then does not switch quantization on by itself
   // desc = an explicit ``quant_mode`` (other than ``auto``) takes precedence; a warning is logged when the two contradict each other
   // desc = enabling this will discretize (quantize) the gradients and hessians into bins of ``num_grad_quant_bins``
-  // desc = with quantized training, most arithmetics in the training process will be integer operations
+  // desc = with quantized training, most arithmetic in the training process will be integer operations
   // desc = gradient quantization can accelerate training, with little accuracy drop in most cases
   // desc = **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
   // desc = *New in version 4.0.0*
@@ -1646,7 +1646,7 @@ struct Config {
   // desc = used only with ``auc_mu`` metric
   // desc = list representing flattened matrix (in row-major order) giving loss weights for classification errors
   // desc = list should have ``n * n`` elements, where ``n`` is the number of classes
-  // desc = the matrix co-ordinate ``[i, j]`` should correspond to the ``i * n + j``-th element of the list
+  // desc = the matrix coordinate ``[i, j]`` should correspond to the ``i * n + j``-th element of the list
   // desc = if not specified, will use equal weights for all classes
   std::vector<double> auc_mu_weights;
 
