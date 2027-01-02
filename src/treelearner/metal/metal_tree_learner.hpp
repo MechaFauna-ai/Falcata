@@ -235,7 +235,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   int allocated_num_leaves_ = 0;
   bool last_config_oblivious_ = false;
   int allocated_hist_leaves_ = 0;
-  uint32_t best_first_levels_ = 12u;
+  uint32_t best_first_levels_ = 0u;  // 0: no tree grown yet
   int best_first_calm_trees_ = 0;
   std::shared_ptr<DeviceTreeLane> unfinished_lane_;  // best-first tree in the queue, in case it needs more levels
   bool allocated_hist_i32_ = true;

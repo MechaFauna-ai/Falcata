@@ -3572,6 +3572,9 @@ void MetalTreeLearner::SetupDeviceTreeLane(const std::vector<uint32_t>& active_g
   // By levels, no limit is a limit that no tree reaches.
   dev_cfg.max_depth = (best_first && max_d == 0u) ? std::numeric_limits<uint32_t>::max() : max_d;
   dev_cfg.best_first_splits = best_first ? static_cast<uint32_t>(config_->num_leaves - 1) : 0u;
+  if (best_first_levels_ == 0u) {
+    best_first_levels_ = 6u + 2u * static_cast<uint32_t>(std::ceil(std::log2(static_cast<double>(config_->num_leaves))));
+  }
   lane->num_levels = best_first ? std::min(MaxLevels(), best_first_levels_) : max_d;
   dev_cfg.min_data_in_leaf = static_cast<uint32_t>(std::max(1, config_->min_data_in_leaf));
   dev_cfg.num_active = num_active;
