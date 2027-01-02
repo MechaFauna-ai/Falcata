@@ -155,6 +155,26 @@ __device__ __forceinline__ double SFFromFixedPoint(int64_t high, int64_t low, do
   return static_cast<double>(high) * inv_scale + static_cast<double>(low) * (inv_scale * 0x1p-30);
 }
 
+// Weight and event weight of a node from the same fixed-point sums as the left children, so that the right children,
+// total minus left, have no error of their own. The last bin is the one of missing values: its thread has the totals.
+struct SFTotals {
+  double w, ev;
+};
+
+__device__ __forceinline__ SFTotals SFBroadcastTotals(double pref_w, double pref_ev, int32_t tid, int64_t* s_warp) {
+  static_assert(kSurvivalMissingBin == kSFBlock - 1, "the last thread must have the bin of missing values");
+  double* s_total = reinterpret_cast<double*>(s_warp);
+  __syncthreads();
+  if (tid == kSFBlock - 1) {
+    s_total[0] = pref_w;
+    s_total[1] = pref_ev;
+  }
+  __syncthreads();
+  const SFTotals totals = {s_total[0], s_total[1]};
+  __syncthreads();
+  return totals;
+}
+
 // Replaces each coefficient of a node's rows by the fixed-point value of (row weight * coefficient), stored in the
 // same 8 bytes. All candidate features of the node then add the same integers.
 __device__ __forceinline__ void SFFixedPointRowTerms(
@@ -593,6 +613,9 @@ __global__ void ScoreExactLogRankKernel(
   const double nan_ev = SFFromFixedPoint(s_ev[kSurvivalMissingBin], nan_ev_low, w_inv);
   const double pref_w = SFFromFixedPoint(SFBlockInclusiveScan<int64_t>(s_w[tid], tid, s_lwarp), w_low, w_inv);
   const double pref_ev = SFFromFixedPoint(SFBlockInclusiveScan<int64_t>(s_ev[tid], tid, s_lwarp), ev_low, w_inv);
+  const SFTotals totals = SFBroadcastTotals(pref_w, pref_ev, tid, s_lwarp);
+  const double total_w = totals.w;
+  const double total_ev = totals.ev;
   const int64_t pref_wu = SFBlockInclusiveScan<int64_t>(s_wu[tid], tid, s_lwarp);
   const int64_t pref_u_low = SFBlockInclusiveScan<int64_t>(s_u_low[tid], tid, s_lwarp);
   const int64_t pref_ws = SFBlockInclusiveScan<int64_t>(s_ws[tid], tid, s_lwarp);
@@ -740,7 +763,7 @@ __global__ void ScoreExactLogRankKernel(
   if (eval_bin) {
     {
       const double raw_sc = SurvivalMath::FinalizeLogRankScore(
-          U_dr, V_dr, S_dr, pref_w, node_w_total - pref_w, pref_ev, node_ev_total - pref_ev,
+          U_dr, V_dr, S_dr, pref_w, total_w - pref_w, pref_ev, total_ev - pref_ev,
           min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
@@ -755,7 +778,7 @@ __global__ void ScoreExactLogRankKernel(
       const double w_l = pref_w + nan_w;
       const double e_l = pref_ev + nan_ev;
       const double raw_sc = SurvivalMath::FinalizeLogRankScore(
-          U_dl, V_dl, S_dl, w_l, node_w_total - w_l, e_l, node_ev_total - e_l,
+          U_dl, V_dl, S_dl, w_l, total_w - w_l, e_l, total_ev - e_l,
           min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
@@ -999,6 +1022,7 @@ __global__ void ComputeNodeMartingaleResidualsKernel(
 struct SFLinearSums {
   double pref_w, pref_ev, pref_m;  // bins <= tid
   double nan_w, nan_ev;            // rows with a missing value
+  double total_w, total_ev;        // all rows
   double pref_nan_m;               // bins <= tid and missing values
   bool has_nan;
   bool eval_bin;
@@ -1048,6 +1072,9 @@ __device__ __forceinline__ SFLinearSums SFLinearHistogram(
   const int64_t ev_low = SFBlockInclusiveScan<int64_t>(s_ev_low[tid], tid, s_lwarp);
   out.pref_w = SFFromFixedPoint(SFBlockInclusiveScan<int64_t>(s_w[tid], tid, s_lwarp), w_low, w_inv);
   out.pref_ev = SFFromFixedPoint(SFBlockInclusiveScan<int64_t>(s_ev[tid], tid, s_lwarp), ev_low, w_inv);
+  const SFTotals totals = SFBroadcastTotals(out.pref_w, out.pref_ev, tid, s_lwarp);
+  out.total_w = totals.w;
+  out.total_ev = totals.ev;
   const int64_t pref_m = SFBlockInclusiveScan<int64_t>(s_m[tid], tid, s_lwarp);
   out.pref_m = static_cast<double>(pref_m) * m_inv;
   out.pref_nan_m = static_cast<double>(pref_m + nan_m) * m_inv;
@@ -1120,6 +1147,8 @@ __global__ void ScoreLogRankScoreKernel(
   const bool eval_bin = sums.eval_bin;
   const double nan_w = sums.nan_w;
   const double nan_ev = sums.nan_ev;
+  const double total_w = sums.total_w;
+  const double total_ev = sums.total_ev;
   const double pref_w = sums.pref_w;
   const double pref_ev = sums.pref_ev;
   const double pref_wm = sums.pref_m;
@@ -1131,8 +1160,8 @@ __global__ void ScoreLogRankScoreKernel(
   if (eval_bin) {
     {
       const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
-          pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
-          pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+          pref_wm, m_abs_scale, pref_w, total_w - pref_w, node_w_total, parent_var_m,
+          pref_ev, total_ev - pref_ev, min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, dl,
@@ -1147,8 +1176,8 @@ __global__ void ScoreLogRankScoreKernel(
       const double e_l = pref_ev + nan_ev;
       const double wm_l = sums.pref_nan_m;
       const double raw_sc = SurvivalMath::FinalizeLogRankScoreStat(
-          wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
-          e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+          wm_l, m_abs_scale, w_l, total_w - w_l, node_w_total, parent_var_m,
+          e_l, total_ev - e_l, min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
@@ -1455,6 +1484,8 @@ __global__ void ScoreCIndexKernel(
   const bool eval_bin = sums.eval_bin;
   const double nan_w = sums.nan_w;
   const double nan_ev = sums.nan_ev;
+  const double total_w = sums.total_w;
+  const double total_ev = sums.total_ev;
   const double pref_w = sums.pref_w;
   const double pref_ev = sums.pref_ev;
   const double pref_wc = sums.pref_m;
@@ -1466,8 +1497,8 @@ __global__ void ScoreCIndexKernel(
   if (eval_bin) {
     {
       const double raw_sc = SurvivalMath::FinalizeCIndexScore(
-          pref_wc, c_abs_scale, c_total, pref_w, node_w_total - pref_w,
-          pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+          pref_wc, c_abs_scale, c_total, pref_w, total_w - pref_w,
+          pref_ev, total_ev - pref_ev, min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       const uint8_t dl = has_nan ? 0u : 1u;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, dl,
@@ -1482,8 +1513,8 @@ __global__ void ScoreCIndexKernel(
       const double e_l = pref_ev + nan_ev;
       const double wc_l = sums.pref_nan_m;
       const double raw_sc = SurvivalMath::FinalizeCIndexScore(
-          wc_l, c_abs_scale, c_total, w_l, node_w_total - w_l,
-          e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+          wc_l, c_abs_scale, c_total, w_l, total_w - w_l,
+          e_l, total_ev - e_l, min_samples_leaf, min_events_leaf);
       const double sc = (raw_sc > 0.0) ? (raw_sc * fw) : -1.0;
       if (SurvivalMath::IsBetterSplit(sc, feat, tid, 1u,
                                       best_sc, (best_bin >= 0) ? feat : -1, best_bin, best_dl)) {
@@ -1596,6 +1627,8 @@ __global__ void ScoreMaxstatKernel(
   const bool eval_bin = sums.eval_bin;
   const double nan_w = sums.nan_w;
   const double nan_ev = sums.nan_ev;
+  const double total_w = sums.total_w;
+  const double total_ev = sums.total_ev;
   const double pref_w = sums.pref_w;
   const double pref_ev = sums.pref_ev;
   const double pref_wm = sums.pref_m;
@@ -1614,8 +1647,8 @@ __global__ void ScoreMaxstatKernel(
       const double prop = pref_w / node_w_total;
       if (prop >= prop_lo && prop <= prop_hi) {
         const double z = SurvivalMath::FinalizeLogRankScoreStat(
-            pref_wm, m_abs_scale, pref_w, node_w_total - pref_w, node_w_total, parent_var_m,
-            pref_ev, node_ev_total - pref_ev, min_samples_leaf, min_events_leaf);
+            pref_wm, m_abs_scale, pref_w, total_w - pref_w, node_w_total, parent_var_m,
+            pref_ev, total_ev - pref_ev, min_samples_leaf, min_events_leaf);
         if (z > 0.0) {
           ++local_cuts;
           if (prop < local_eps1) local_eps1 = prop;
@@ -1637,8 +1670,8 @@ __global__ void ScoreMaxstatKernel(
         const double e_l = pref_ev + nan_ev;
         const double wm_l = sums.pref_nan_m;
         const double z = SurvivalMath::FinalizeLogRankScoreStat(
-            wm_l, m_abs_scale, w_l, node_w_total - w_l, node_w_total, parent_var_m,
-            e_l, node_ev_total - e_l, min_samples_leaf, min_events_leaf);
+            wm_l, m_abs_scale, w_l, total_w - w_l, node_w_total, parent_var_m,
+            e_l, total_ev - e_l, min_samples_leaf, min_events_leaf);
         if (z > 0.0) {
           ++local_cuts;
           if (prop < local_eps1) local_eps1 = prop;

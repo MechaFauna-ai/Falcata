@@ -434,6 +434,20 @@ TEST(CUDASurvivalForest, RoundingNeitherAddsNorBlocksSplits) {
     auto edge_cpu = fit(X, time, event, weight.data(), criterion, 0);
     auto edge_gpu = fit(X, time, event, weight.data(), criterion, 1);
     EXPECT_EQ(edge_cpu->node_feature.size(), edge_gpu->node_feature.size()) << "smallest leaf, criterion " << criterion;
+
+    // The same for a light right child.
+    X.assign(10000, 0.0f);
+    time.assign(10000, 1.0);
+    event.assign(10000, 1u);
+    weight.assign(10000, 999.0 / 500.0);
+    for (int32_t i = 0; i < 5000; ++i) {
+      X[i] = 1.0f;
+      time[i] = 2.0;
+      weight[i] = 1.0 / 500.0;
+    }
+    auto right_cpu = fit(X, time, event, weight.data(), criterion, 0);
+    auto right_gpu = fit(X, time, event, weight.data(), criterion, 1);
+    EXPECT_EQ(right_cpu->node_feature.size(), right_gpu->node_feature.size()) << "right leaf, criterion " << criterion;
   }
 }
 
